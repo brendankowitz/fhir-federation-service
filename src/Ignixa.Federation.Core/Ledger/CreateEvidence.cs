@@ -135,13 +135,19 @@ public static class CreateEvidence
     public static IReadOnlyList<ReservedCreate> PairsOf(LedgerIntent intent)
     {
         ArgumentNullException.ThrowIfNull(intent);
-        ClaimFacts facts = intent.ClaimFacts;
+        return PairsOfClaim(intent.ClaimFacts, intent.Binding.LedgerKey);
+    }
+
+    // The pairs of a claim's facts under its ledger key: the winning claim's, or a claim rebuilt from evidence
+    // (ClaimEvidence.RebuildUnit), so both derive the same pairs.
+    internal static IReadOnlyList<ReservedCreate> PairsOfClaim(ClaimFacts facts, string ledgerKey)
+    {
         if (facts.Placements.Count == 0)
         {
             return [];
         }
 
-        ReservationOwner owner = ReservationOwners.OfLedgerEntry(intent.Binding.LedgerKey);
+        ReservationOwner owner = ReservationOwners.OfLedgerEntry(ledgerKey);
         return [.. facts.Placements.Select(create =>
             Pair(facts.EntryIdentity(create.Entry), create.Sentinel, create.Key, facts.TargetOf(create.Entry).PlacementEpoch, owner))];
     }

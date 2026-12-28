@@ -7,7 +7,8 @@ namespace Ignixa.Federation.Core.Evidence;
 
 /// <summary>
 /// The canonical JSON text shared by the evidence documents: the raw writer the encoders use and the strict reader
-/// steps the decoders use. See <see cref="EvidenceFormat"/>; version 1 is NOT FROZEN.
+/// steps the decoders use. See <see cref="EvidenceFormat"/>; version 1 is a stable candidate, changed only by an explicit
+/// design ruling with updated vectors and an impact assessment.
 /// </summary>
 /// <remarks>
 /// <para>

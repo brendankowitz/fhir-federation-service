@@ -54,8 +54,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// algorithm or key-version header. AES-256-GCM adds 28.
     /// </summary>
     /// <remarks>
-    /// A crypto-shredding erasure decision with a per-record wrapped key may need more overhead than this; evidence
-    /// format v1 is not frozen, so the bound can still change.
+    /// A crypto-shredding erasure decision with a per-record wrapped key may need more overhead than this. Under Astra
+    /// Addendum 13 an erasure profile must fit v1's bounds or come in a later format version, and the bound changes only
+    /// by an explicit design ruling.
     /// </remarks>
     public const int MaxSealOverheadBytes = 256;
 

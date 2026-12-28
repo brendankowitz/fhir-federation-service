@@ -58,13 +58,28 @@ public sealed class ClaimEvidenceRebuildTests
     }
 
     // A create claim's evidence is complete only with the reserved pair its catalog records hold, which a rebuild from the
-    // ledger records alone does not have (#164 PR2). LedgerRecord.Restore now admits a create, so the refusal is
-    // ClaimEvidence's own: an otherwise valid, sealed create claim is unavailable, without detail.
+    // ledger records alone does not have: that is ClaimEvidence.RebuildUnit. LedgerRecord.Restore admits a create, so the
+    // refusal is ClaimEvidence's own: an otherwise valid, sealed create claim is unavailable, without detail.
     [Fact]
     public void Rebuild_ACreateClaimsSealedEvidence_IsRefusedWithoutDetail()
     {
         var unit = new ClaimUnit(new LedgerFixture(interactionKind: "create"));
         Inputs inputs = unit.Commit();
+
+        PlacementUnavailableException failure = Should.Throw<PlacementUnavailableException>(() => Rebuild(inputs, unit.Protector));
+
+        failure.InnerException.ShouldBeNull();
+    }
+
+    // An update claim whose unit also wrote a catalog member, sealed with the version its range gave it: the claim alone
+    // would rebuild, but the unit's catalog state would be silently lost, so the single-claim rebuild refuses the unit.
+    [Fact]
+    public void Rebuild_AManifestWithCatalogMembers_IsRefusedWithoutDetail()
+    {
+        var unit = new ClaimUnit(new LedgerFixture()) { WithCatalogMember = true };
+        Inputs inputs = unit.Commit();
+        inputs.Manifest.CatalogMutations.ShouldHaveSingleItem();
+        inputs.Seal.Range.First.ShouldBe(41);
 
         PlacementUnavailableException failure = Should.Throw<PlacementUnavailableException>(() => Rebuild(inputs, unit.Protector));
 
@@ -282,6 +297,9 @@ public sealed class ClaimEvidenceRebuildTests
         // The index into the claim's locks (ClaimEvidence.ClaimLocks) of the one the manifest leaves out.
         public int? DroppedLock { get; init; }
 
+        // Adds a catalog member (another create's target Reserved genesis) to the unit, sealed at version 41.
+        public bool WithCatalogMember { get; init; }
+
         public Inputs Commit()
         {
             LedgerReplayFacts replay = Fixture.Facts();
@@ -312,7 +330,13 @@ public sealed class ClaimEvidenceRebuildTests
                 new(EvidenceStream.Ledger, claimFactsKey, EvidenceTransitions.ClaimFacts, ClaimFactsTarget ?? Fixture.Target, recordActivation, 1, Utc, facts, payload);
             EvidenceDraft ClaimedDraft(IReadOnlyDictionary<string, string> facts) =>
                 new(EvidenceStream.Ledger, ledgerKey, EvidenceTransitions.Claimed, ClaimedTarget ?? Fixture.Target, recordActivation, ClaimedSequence, Utc, facts);
-            string unitBinding = EvidenceManifest.ComputeUnitBinding([ClaimFactsDraft(common), ClaimedDraft(claimed)]);
+            var stranger = new LedgerFixture("9", "create");
+            GenesisChange catalog = CreateEvidence.Reserved(
+                LedgerFixture.Keys, CreateEvidence.Pair(stranger.Identities[0], stranger.Sentinel, stranger.Key, 7, ReservationOwners.OfLedgerEntry(stranger.LedgerKey))).Target;
+            EvidenceDraft CatalogDraft(IReadOnlyDictionary<string, string> facts) =>
+                new(EvidenceStream.Placement, catalog.RecordKey, catalog.Transition, catalog.Target, recordActivation, 1, Utc, facts);
+            string unitBinding = EvidenceManifest.ComputeUnitBinding(
+                WithCatalogMember ? [ClaimFactsDraft(common), ClaimedDraft(claimed), CatalogDraft(new Dictionary<string, string>())] : [ClaimFactsDraft(common), ClaimedDraft(claimed)]);
             Dictionary<string, string> envelopeFacts = WithBinding(common, unitBinding);
             ClaimFactsFacts?.Invoke(envelopeFacts);
             claimed = WithBinding(claimed, unitBinding);
@@ -338,6 +362,15 @@ public sealed class ClaimEvidenceRebuildTests
                 members.Add(new ManifestMember(claimedReceipt, predecessor));
             }
 
+            if (WithCatalogMember)
+            {
+                byte[] catalogBytes = CatalogDraft(WithBinding(new Dictionary<string, string>(), unitBinding)).Bind(Attempt, null).Encode();
+                members.Add(new ManifestMember(
+                    EvidenceReceipt.ForRecord(
+                        Attempt, EvidenceStream.Placement, Convert.FromHexString(catalog.RecordKey), 1, Convert.ToHexStringLower(SHA256.HashData(catalogBytes))),
+                    null));
+            }
+
             PlacementLockKey[] locks = ClaimEvidence.ClaimLocks(LedgerFixture.Federation, LedgerFixture.Keys, KeysFor ?? replay);
             if (DroppedLock is int dropped)
             {
@@ -347,7 +380,8 @@ public sealed class ClaimEvidenceRebuildTests
             ManifestReceipt[] dependencies = predecessor is null ? [] : [new ManifestReceipt(priorAttempt, new string('b', 64))];
             var manifest = new EvidenceManifest(Attempt, Activation, unitBinding, members, PlacementLockSet.Create(locks).Keys, dependencies);
             var manifestReceipt = new ManifestReceipt(Attempt, Convert.ToHexStringLower(SHA256.HashData(manifest.Encode())));
-            var seal = new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(Activation));
+            CommitSeal seal = CommitSeal.FromCommitted(manifest, manifestReceipt, manifest.CatalogMutations.Count, WithCatalogMember ? 41 : null)
+                ?? throw new InvalidOperationException("The fixture's range must cover the catalog members.");
             return new Inputs(manifest, manifestReceipt, seal, claimedBytes, claimedReceipt, envelopeBytes, envelopeReceipt, hash);
         }
 
