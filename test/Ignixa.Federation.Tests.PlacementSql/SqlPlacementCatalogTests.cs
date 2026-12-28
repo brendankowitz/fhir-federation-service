@@ -527,6 +527,8 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     [InlineData("shard-mismatch", nameof(PlacementRejectReason.ShardMismatch))]
     [InlineData("occupied", nameof(PlacementRejectReason.Occupied))]
     [InlineData("complete-pair", nameof(PlacementRejectReason.Occupied))]
+    [InlineData("complete-pair-retired", nameof(PlacementRejectReason.Retired))]
+    [InlineData("sentinel-with-another-resource-key", "503")]
     [InlineData("retired", nameof(PlacementRejectReason.Retired))]
     public async Task AReservation_IsDecidedFromItsLockedRead_AndARefusalWritesNothing(string held, string expected)
     {
@@ -563,6 +565,23 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             case "complete-pair":
                 await SeedIdentityAsync(db, target, KeyA, IdentityState.Reserved, OtherOwner);
                 await SeedIdentityAsync(db, sentinel, KeyA, IdentityState.Reserved, OtherOwner);
+                await SeedPairAsync(db, target, sentinel, OtherOwner);
+                break;
+            case "complete-pair-retired":
+                // #190: a complete pair whose target is retired takes the target's outcome, Retired, and writes nothing.
+                await SeedIdentityAsync(db, target, KeyA, IdentityState.Retired, OtherOwner);
+                await SeedIdentityAsync(db, sentinel, KeyA, IdentityState.Reserved, OtherOwner);
+                await SeedPairAsync(db, target, sentinel, OtherOwner);
+                break;
+            case "sentinel-with-another-resource-key":
+                // #190: the row at sentinel.For(target) matches the target row in every way but its resource key, which
+                // names another id. Without the key check this would be a complete pair, so Occupied; it is a 503.
+                PlacementKey targetKey = PlacementKey.CreateResource(PlacementScope.Parse("east"), Patient, target.Id);
+                PlacementKey otherKey = PlacementKey.CreateResource(PlacementScope.Parse("east"), Patient, ResourceId.Parse("p2"));
+                await SeedAssignmentAsync(db, targetKey, East);
+                await SeedAssignmentAsync(db, otherKey, East);
+                await SeedIdentityAsync(db, target, targetKey, IdentityState.Reserved, OtherOwner);
+                await SeedIdentityAsync(db, sentinel, otherKey, IdentityState.Reserved, OtherOwner);
                 await SeedPairAsync(db, target, sentinel, OtherOwner);
                 break;
             case "retired":
@@ -678,6 +697,118 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await Should.ThrowAsync<ArgumentException>(
             () => catalog.TransitionAsync(new IdentityRecord(Sentinel, KeyA, 1, IdentityState.Reserved, Owner), IdentityState.Committed, unit, Ct));
         await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+    }
+
+    public static TheoryData<IdentityState, string> SentinelTransitionProofs => new()
+    {
+        { IdentityState.Reserved, "partition" },
+        { IdentityState.Committed, "partition" },
+        { IdentityState.Retired, "partition" },
+        { IdentityState.Quarantined, "partition" },
+        { IdentityState.Reserved, "resource" },
+        { IdentityState.Committed, "resource" },
+        { IdentityState.Retired, "resource" },
+        { IdentityState.Quarantined, "resource" },
+    };
+
+    // #190: a sentinel has no lifecycle transition, whatever proof is offered. The proof here is the strongest there is:
+    // the expected row is exactly the stored sentinel, with a chain head, under the unit's locks, partition- or
+    // resource-keyed, so without the sentinel rule Reserved to Committed would be a legal step and would write. Every next
+    // state is refused as an argument error naming the expected row (the sentinel rule, ahead of the successor check that
+    // names the next state), before any read: the unit is doomed and the row is unchanged.
+    [Theory]
+    [MemberData(nameof(SentinelTransitionProofs))]
+    public async Task ATransitionOfASentinel_IsRefusedWhateverProofIsOffered(IdentityState next, string keying)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        PlacementKey key = keying == "resource" ? PlacementKey.CreateResource(PlacementScope.Parse("east"), Patient, Target.Id) : KeyA;
+        await SeedAssignmentAsync(db, key, East);
+        await SeedIdentityAsync(db, Sentinel, key, IdentityState.Reserved, Owner);
+        await SeedHeadAsync(db, Sentinel, 1);
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var expected = new IdentityRecord(Sentinel, key, 1, IdentityState.Reserved, Owner);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(TransitionLocks(Sentinel), Ct))
+        {
+            ISqlUnitContext context = unit;
+            (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
+            ArgumentException refusal = await Should.ThrowAsync<ArgumentException>(() => catalog.TransitionAsync(expected, next, unit, Ct));
+
+            refusal.ParamName.ShouldBe("expected", "the sentinel rule, not the successor check");
+            unit.Changes.ShouldBeEmpty();
+            (await CountInAsync(connection, transaction, "Identity")).ShouldBe(1);
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
+
+        (await catalog.FindIdentityAsync(Sentinel, cancellationToken: Ct)).ShouldBe(expected);
+    }
+
+    public static TheoryData<string> ReserveLockOmissions => ["target", "sentinel", "target head", "sentinel head"];
+
+    // #190: both identities and both chain heads must be in the unit's declared K. A reserve whose K misses any of them
+    // asks to widen (PlacementLockWideningRequiredException, naming the missing lock) and dooms the unit before any read
+    // or write. The key is assigned and nothing is held, so with the lock check removed this reserve would succeed and
+    // write both rows and the pair.
+    [Theory]
+    [MemberData(nameof(ReserveLockOmissions))]
+    public async Task AReservationOutsideItsLocks_RequiresWidening_DoomsTheUnit_AndWritesNothing(string omitted)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+        PlacementLockKey missing = omitted switch
+        {
+            "target" => IdentityLock(Target),
+            "sentinel" => IdentityLock(Sentinel),
+            "target head" => Head(IdentityChain(Target)),
+            _ => Head(IdentityChain(Sentinel)),
+        };
+        PlacementLockSet locks = PlacementLockSet.Create([.. ReserveLocks(Target, Sentinel).Keys.Where(key => key != missing)]);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
+        {
+            ISqlUnitContext context = unit;
+            (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
+            PlacementLockWideningRequiredException widen =
+                await Should.ThrowAsync<PlacementLockWideningRequiredException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct));
+
+            widen.Required.Covers(missing).ShouldBeTrue(omitted);
+            unit.Changes.ShouldBeEmpty();
+            (await CountInAsync(connection, transaction, "Identity")).ShouldBe(0);
+            (await CountInAsync(connection, transaction, "CreatePair")).ShouldBe(0);
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
+
+        (await CountAsync(db, "Identity")).ShouldBe(0);
+        (await CountAsync(db, "CreatePair")).ShouldBe(0);
+    }
+
+    // #190: a stored sentinel in any state but Reserved (here retired, which only a disabled constraint lets in) is
+    // inconsistent data. A lookup reads it as unavailable, never as a retired row, and a reservation of its target is a
+    // 503, never a Retired conflict; nothing is written.
+    [Fact]
+    public async Task AStoredRetiredSentinel_IsReadAsUnavailable_NeverAsRetired()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        await db.ExecuteAsync("ALTER TABLE [placement].[Identity] NOCHECK CONSTRAINT [CK_Identity_Root];");
+        await SeedIdentityAsync(db, Sentinel, KeyA, IdentityState.Retired, Owner);
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.FindIdentityAsync(Sentinel, cancellationToken: Ct));
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct))
+        {
+            ISqlUnitContext context = unit;
+            (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
+            await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct));
+            (await CountInAsync(connection, transaction, "Identity")).ShouldBe(1, "only the seeded sentinel");
+            (await CountInAsync(connection, transaction, "CreatePair")).ShouldBe(0);
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
     }
 
     [Fact]
