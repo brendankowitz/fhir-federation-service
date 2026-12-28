@@ -215,6 +215,19 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `FederationLedgerEncryptionRefused` pages on; every refusal reason now starts at 0 per key version (#131).
   `ReplayFactSealing` refuses a take its last-seen capacity cannot cover before any refill, and a taker whose refill
   failed takes an allotment returned meanwhile.
+- **Placement SQL: the catalog schema and `SqlPlacementCatalog` (vNext A3.3b; not wired into the host).** The new
+  migration `placement/0002_catalog` creates `[placement].[Assignment]`, `[Identity]`, `[CreatePair]` and
+  `[CatalogCounter]`, and inserts the counter's one seed row; the embedded schema manifest is regenerated for it.
+  `SqlPlacementCatalog` implements `IPlacementCatalog`. It reads standalone (shared F, one snapshot per statement, no lock
+  hint) or enlisted in a unit (latest-committed), and claims, reserves a create pair or transitions an identity only
+  enlisted. Each write is decided from its locked read and confirmed by the keys its `OUTPUT` returns, never a row
+  count, and any failure after the decision dooms the unit. Every read checks pending membership on each key it
+  decides on, found or not, and asks for an unsealed attempt's settlement rather than return its rows. The runtime
+  identity needs `SELECT` and `INSERT` on `Assignment`, `Identity` and `CreatePair` and `UPDATE ([State])` on
+  `Identity`. `[placement].[CatalogCounter]`: runtime: SELECT only; it advances the counter through EXECUTE on the
+  catalog advance procedure, added in A3.3c. Catalog commits stay refused (C1): a unit with an effective catalog change
+  rolls back at commit with a payload-free 503 until A3.3c allocates the catalog version range its seal needs. See
+  [placement-sql](docs/vnext/placement-sql.md).
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
