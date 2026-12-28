@@ -246,7 +246,7 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   lists are read-only. The identity map is capped at 1,000 elements in total, references included; dispatch must refuse
   a larger request with a client error. Replay-fact sealing and opening clear the final encoded buffer, the opened
   buffer and the canonical check's re-encoding; the per-field arrays and the decoded values are not cleared.
-  `PlacementTimeouts` (Core, public) is the one bound on every placement timeout (more than zero, at most ten minutes),
+  `PlacementTimeouts` (Core, public) is the one bound on the lock, evidence and refill timeouts (more than zero, at most ten minutes),
   checked at construction: the units' lock and evidence timeouts, the ledger's evidence timeout and the refill timeout.
   The refill's deadline runs from before the counter call, and a grant completing after it is refused with its block
   counted. `PlacementSqlFailures.Translate` is the one failure mapping of the placement SQL paths (ledger claim and
