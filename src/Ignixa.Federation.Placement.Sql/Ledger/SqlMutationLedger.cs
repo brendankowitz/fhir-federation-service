@@ -383,14 +383,15 @@ internal sealed class SqlMutationLedger : IMutationLedger
         // Before anything is written: the intent must be this store's, or ReadAsync could never verify what it wrote.
         intent.RequireBuiltWith(_federation, _keys);
 
-        // This store's own capability limit: no create can be claimed until the catalog slice, as the claim facts cannot
-        // carry a create's assigned IDs or reservations yet (#118 covers update and delete). Only the frozen interactions
-        // that cannot create are admitted (upserts are rejected, V1), and neither binds a sentinel; this check runs before
-        // any encryption. LedgerIntent.Create admits no other interaction today, so it stays unreachable until that
+        // This store's own capability limit: an update, a delete or a single standalone create, whose claim facts carry
+        // its one CreatePair (#164). A create's unit must still reserve exactly that pair, which the freeze match checks
+        // before anything is appended. An interaction that may create inside a bundle or transaction stays refused until
+        // its claim facts can name every create it makes (#170); upserts are rejected (V1). This check runs before any
+        // encryption. LedgerIntent.Create admits no other interaction today, so it stays unreachable until that
         // vocabulary widens.
-        if (binding.Interaction is not (DispatchInteraction.Update or DispatchInteraction.Delete))
+        if (binding.Interaction is not (DispatchInteraction.Update or DispatchInteraction.Delete or DispatchInteraction.Create))
         {
-            throw new ArgumentException("The ledger cannot claim a create, or an interaction that may create, until the catalog slice.", nameof(intent));
+            throw new ArgumentException("The ledger cannot claim an interaction that may create more than one resource until its claim facts can name them (#170).", nameof(intent));
         }
 
         // Both encryptions, counted, before any SQL: the claim facts once, carrying the image of the replay facts (#152),

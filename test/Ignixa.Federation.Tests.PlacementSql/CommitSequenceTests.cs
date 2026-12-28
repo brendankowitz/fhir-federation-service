@@ -421,11 +421,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     public static TheoryData<string> ReservedPairOwners => ["no claim", "the winning claim's owner", "another claim's owner"];
 
     // A3.3c-1 (Addendum 9 R3), through the real catalog: a reservation records its pair in the unit before it writes, so
-    // the freeze-time match sees it. The ledger admits only update and delete claims, which bind no sentinel, so no
-    // winning claim in this slice has a create entry for a pair to match: a reserved pair is unmatched whatever its owner,
-    // with no claim, beside a winning update claim whose owner it carries, or beside one with another claim's owner. The
-    // unit is refused at the match (CreatePairsMatched false), before the catalog refusal (R2) is reached. A pair that
-    // matches becomes reachable only once creates can be claimed (#118's catalog slice).
+    // the freeze-time match sees it. An update claim binds no sentinel and owes no pair, so a reserved pair is unmatched
+    // whatever its owner: with no claim, beside a winning update claim whose owner it carries, or beside one with another
+    // claim's owner. The unit is refused at the match (CreatePairsMatched false), before the catalog refusal (R2) is
+    // reached. A create claim's own pair, which does match, is below.
     [Theory]
     [MemberData(nameof(ReservedPairOwners))]
     public async Task AReservationThroughTheCatalog_WithNoCreateClaimToMatch_IsRefusedAtFreeze(string owner)
@@ -481,6 +480,70 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }
 
         (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Record).ShouldBe(0);
+    }
+
+    // #164: the ledger claims a single standalone create, whose claim facts name the pair its unit must reserve. With no
+    // reservation the unit has no catalog change, so R2 has nothing to refuse: the freeze-time match is what refuses it,
+    // before any evidence is appended, and the rollback leaves no row in any table.
+    [Fact]
+    public async Task ASingleCreateClaim_WithNoReservation_IsRefusedAtFreeze_AndLeavesNoRows()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        LedgerIntent intent = CreateIntentFor(new LedgerFixture(interactionKind: "create"), new Target(CatalogShard, 1, 1));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        IReadOnlyList<string> before = await RowCountsAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            unit.CreatePairsMatched.ShouldBe(false, "the create's pair was never reserved");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        (await RowCountsAsync(db)).ShouldBe(before, "the rollback leaves no row in any table");
+        store.Count(Boundary.Record).ShouldBe(0);
+    }
+
+    // #164: a create claim beside the reservation of exactly its pair (its target, sentinel, key, the key's epoch and its
+    // ledger key's owner) passes the freeze-time match. The catalog commit refusal (Addendum 9 R2), which stays until the
+    // catalog's commit is wired, then refuses the unit, and the rollback leaves no row in any table.
+    [Fact]
+    public async Task ASingleCreateClaim_WithItsMatchingReservation_PassesTheMatch_AndIsRefusedByR2()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var fixture = new LedgerFixture(interactionKind: "create");
+        QualifiedIdentity target = fixture.Identities[0];
+
+        // The key's first assignment is at epoch 1, so the claim pins epoch 1.
+        LedgerIntent intent = CreateIntentFor(fixture, new Target(CatalogShard, 1, 1));
+        PlacementLockSet locks = CatalogLocks(fixture.Key, target, fixture.Sentinel).Union(ClaimLocks(intent));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        IReadOnlyList<string> before = await RowCountsAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
+            await catalog.ClaimAsync(fixture.Key, CatalogShard, 0, unit, Ct);
+            await catalog.ReserveCreateAsync(target, fixture.Sentinel, fixture.Key, ReservationOwners.OfLedgerEntry(fixture.LedgerKey), unit, Ct);
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            unit.CreatePairsMatched.ShouldBe(true, "the reserved pair is the one the claim names");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        (await RowCountsAsync(db)).ShouldBe(before, "the rollback leaves no row in any table");
         store.Count(Boundary.Record).ShouldBe(0);
     }
 
@@ -1377,17 +1440,19 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
     // The catalog claim's and the reservation's locks: CatalogKey's placement lock and assignment chain head, and the
     // target's and its sentinel's identity locks and chain heads.
-    private static PlacementLockSet CatalogLocks()
+    private static PlacementLockSet CatalogLocks() => CatalogLocks(CatalogKey, CatalogTarget, CatalogSentinel);
+
+    private static PlacementLockSet CatalogLocks(PlacementKey key, QualifiedIdentity target, SentinelId sentinelId)
     {
-        QualifiedIdentity sentinel = CatalogSentinel.For(CatalogTarget);
-        PlacementFrame placement = PlacementFrame.Placement(CatalogKey);
+        QualifiedIdentity sentinel = sentinelId.For(target);
+        PlacementFrame placement = PlacementFrame.Placement(key);
         return PlacementLockSet.Create(
         [
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.Placement, placement),
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Assignment, placement)),
-            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(CatalogTarget)),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(target)),
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(sentinel)),
-            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(CatalogTarget))),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(target))),
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(sentinel))),
         ]);
     }
@@ -1413,6 +1478,21 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, identities),
             fixture.Facts(admissionId: admission, identities: identities),
             fixture.ClaimFactsFor(admission, identities),
+            LedgerFixture.Keys);
+    }
+
+    // A "create" fixture's standalone create under a new admission, pinned to the given target: its one CreatePair names
+    // the fixture's identity, sentinel and placement key, at the target's placement epoch.
+    private static LedgerIntent CreateIntentFor(LedgerFixture fixture, Target target)
+    {
+        Guid admission = Guid.NewGuid();
+        return LedgerIntent.Create(
+            LedgerFixture.Federation,
+            new AdmissionBinding(
+                fixture.LedgerKey, admission, fixture.Fingerprint, target, DispatchInteraction.Create, fixture.Identities,
+                new Dictionary<QualifiedIdentity, SentinelId> { [fixture.Identities[0]] = fixture.Sentinel }),
+            fixture.Facts(admissionId: admission),
+            fixture.ClaimFactsFor(admission, target: target),
             LedgerFixture.Keys);
     }
 
@@ -1444,6 +1524,17 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
                 ' membership=', (SELECT COUNT(*) FROM [unit].[PendingMembership]),
                 ' seal=', (SELECT COUNT(*) FROM [unit].[Seal]));
             """);
+
+    // Every user table's row count, as "schema.table=count" in ordinal order.
+    private static async Task<IReadOnlyList<string>> RowCountsAsync(TestDatabase db) =>
+        [.. (await db.ColumnAsync(
+            """
+            DECLARE @counts nvarchar(max) = (
+                SELECT STRING_AGG(CAST(CONCAT('SELECT N''', s.[name], '.', t.[name], '='' + CAST(COUNT_BIG(*) AS nvarchar(20)) FROM ', QUOTENAME(s.[name]), '.', QUOTENAME(t.[name])) AS nvarchar(max)), N' UNION ALL ')
+                FROM sys.tables t JOIN sys.schemas s ON s.[schema_id] = t.[schema_id]
+                WHERE t.[is_ms_shipped] = 0);
+            EXEC sp_executesql @counts;
+            """)).Order(StringComparer.Ordinal)];
 
     private static async Task<IReadOnlyList<Guid>> AttemptsAsync(TestDatabase db) =>
         [.. (await db.ColumnAsync("SELECT CONVERT(varchar(36), [AttemptId]) FROM [unit].[Attempt] ORDER BY [AttemptSeq];")).Select(Guid.Parse)];

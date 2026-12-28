@@ -462,8 +462,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `ClaimFacts.FormatVersion` stays 1 and the associated-data label `Ignixa.Federation/claimFacts/v1` is unchanged: the
   layout changed in place because evidence format v1 is not frozen: no create claim was ever sealed (the ledger
   refused creates), but an update or delete claim's payload sealed before this change no longer decodes, so reading or
-  rebuilding that claim is `503`. Discard pre-release ledger evidence and SQL rather than carry it across. The constructor takes the list as a new last parameter (breaking; only tests call
-  it). The placement key, which can name a resource id, is held only inside the sealed payload. `LedgerIntent.Create`
+  rebuilding that claim is `503`. Discard pre-release ledger evidence and SQL rather than carry it across. The
+  constructor takes the list as a new last parameter (breaking; only tests call it). The placement key, which can name
+  a resource id, is held only inside the sealed payload. `LedgerIntent.Create`
   now admits the interaction kind `create` and requires the binding's sentinel to be the placement's, and
   `ClaimEvidence.Rebuild` refuses a claim with placements (`503`): rebuilding a create from evidence alone is #164's
   next part. See [Claim facts](docs/vnext/write-placement.md#claim-facts).
@@ -474,6 +475,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   another key, is now refused at freeze (`503`). `SqlPlacementCatalog` derives a create's lock keys, keyed ids and
   genesis records through Core's `CreateEvidence` instead of inline copies; the rows and records it writes are
   unchanged.
+- **Placement ledger: a single standalone create can be claimed (#164).** `SqlMutationLedger` now admits a claim whose
+  binding's frozen interaction is create, as well as update and delete. The create's claim facts carry its one
+  `CreatePair` in the `placements` list added in place to claim facts format v1 (above), so evidence sealed before
+  that change does not decode. A transaction, which may create more than one resource, is still refused before any SQL
+  (#170). Nothing with a create commits yet: a unit that does not reserve exactly the pair its claim names is refused
+  at the freeze-time match, and one that does has a catalog change, which the catalog commit refusal still refuses.
+  Both roll back with `503` and leave no rows.
 - **Placement: the facts of transitions after genesis are pinned, contract only (#168).**
   [Write placement](docs/vnext/write-placement.md#replay-facts) pins, as a contract only (not implemented), the
   plaintext facts each placement transition after genesis must carry: `Committed` names its create proof's ledger
