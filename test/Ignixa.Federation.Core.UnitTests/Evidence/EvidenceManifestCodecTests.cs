@@ -208,6 +208,7 @@ public sealed class EvidenceManifestCodecTests
         var receipt = new ManifestReceipt(Attempt, Hash(bytes));
         EvidenceManifest decoded = EvidenceManifest.Decode(bytes, receipt);
         decoded.Members.Count.ShouldBe(EvidenceManifest.MaxMembers);
+        decoded.Encode().ShouldBe(bytes);
         var seal = new CommitSeal(decoded, receipt, new VersionRange(Activation, long.MaxValue - EvidenceManifest.MaxMembers, EvidenceManifest.MaxMembers));
         byte[] sealBytes = seal.Encode();
         sealBytes.Length.ShouldBeLessThanOrEqualTo(CommitSeal.MaxSealBytes);
