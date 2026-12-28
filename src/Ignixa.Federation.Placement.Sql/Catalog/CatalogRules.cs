@@ -139,6 +139,7 @@ internal static class CatalogRules
     /// <param name="sentinelRow">The row held at the target's sentinel, or null.</param>
     /// <param name="sentinelKeyId">The keyed id of the target's sentinel.</param>
     /// <param name="owner">The reserving admission.</param>
+    /// <param name="pinnedEpoch">The placement epoch the create's claim pinned.</param>
     /// <param name="registry">The pinned registry.</param>
     /// <returns>The epoch both new rows take: the key's assignment's.</returns>
     /// <exception cref="PlacementUnavailableException">
@@ -156,6 +157,7 @@ internal static class CatalogRules
         CatalogIdentity? sentinelRow,
         string sentinelKeyId,
         ReservationOwner owner,
+        long pinnedEpoch,
         ShardRegistry registry)
     {
         if (keyAssignment is null || !registry.TryGetByAlias(target.ShardAlias, out _) || !registry.TryGetByAlias(keyAssignment.ShardAlias, out _))

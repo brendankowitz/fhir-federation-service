@@ -124,7 +124,7 @@ public sealed partial class CommitSequenceTests
 
         (object? result, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync<object?>(async () => read == "a lookup"
             ? await catalog.FindIdentityAsync(CatalogTarget, unit, Ct)
-            : await catalog.ReserveCreateAsync(reserved, sentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct));
+            : await catalog.ReserveCreateAsync(reserved, sentinel, CatalogKey, 1, ReservationOwner.Parse(new string('a', 64)), unit, Ct));
 
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
         if (read == "a lookup")

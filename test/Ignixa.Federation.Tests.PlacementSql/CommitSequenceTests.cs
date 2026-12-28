@@ -451,7 +451,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
             }
 
             await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
-            await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, reservationOwner, unit, Ct);
+            await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, 1, reservationOwner, unit, Ct);
 
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
             unit.CatalogRowsVerified.ShouldBe(true, "A3.3c-2b: the untampered rows read back as recorded, before the match");
@@ -527,7 +527,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
             else
             {
                 await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
-                await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
+                await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, 1, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
             }
 
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
@@ -561,8 +561,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct))
         {
             await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
-            ReservedCreate reserved = await catalog.ReserveCreateAsync(
-                CatalogTarget, CatalogSentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
+            ReservedCreate reserved = await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, 1, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
 
             await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.TransitionAsync(reserved.Target, IdentityState.Committed, unit, Ct));
             await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
@@ -714,7 +713,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
                     break;
                 case "a create reservation":
                     await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
-                    await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
+                    await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, 1, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
                     break;
                 default:
                     unit.RecordEffectiveChange();
@@ -802,7 +801,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         {
             (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
             await catalog.ClaimAsync(fixture.Key, CatalogShard, 0, unit, Ct);
-            await catalog.ReserveCreateAsync(target, fixture.Sentinel, fixture.Key, ReservationOwners.OfLedgerEntry(fixture.LedgerKey), unit, Ct);
+            await catalog.ReserveCreateAsync(target, fixture.Sentinel, fixture.Key, 1, ReservationOwners.OfLedgerEntry(fixture.LedgerKey), unit, Ct);
             unit.Changes.Select(change => (change.Stream, change.Transition)).ShouldBe(
             [
                 (EvidenceStream.Ledger, EvidenceTransitions.ClaimFacts),
@@ -844,6 +843,53 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
             .ShouldBe(3, "Assigned and two Reserved");
         manifest.CatalogMutations.Count.ShouldBe(3, "n = 3: Assigned, Reserved, Reserved");
         manifest.CatalogMutations.ShouldAllBe(receipt => receipt.Chain.StartsWith("placement/", StringComparison.Ordinal));
+    }
+
+    // A3.3c-2c-1: a standalone create under an existing assignment, at epoch 2. Its claim pins epoch 2, the reservation pins
+    // the same and reads epoch 2 under the unit's locks, and the unit writes no Assigned. It passes the pair match and the
+    // placement coverage (a key with no Assigned, one common shard and epoch), appends its evidence, allocates n = 2 and is
+    // refused by R2, which stays until A3.3c-2c-2. Every SQL write rolls back.
+    [Fact]
+    public async Task ACreateUnderAnExistingAssignment_PinningItsEpoch_PassesFreeze_AndIsRefusedByR2()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var fixture = new LedgerFixture(interactionKind: "create");
+        QualifiedIdentity target = fixture.Identities[0];
+        await db.ExecuteAsync(
+            "INSERT INTO [placement].[Assignment] ([PlacementKeyId], [PlacementKey], [ShardAlias], [PlacementEpoch], [Version]) VALUES (@id, @key, @alias, 2, 3);",
+            new SqlParameter("@id", Convert.FromHexString(CreateEvidence.PlacementKeyId(LedgerFixture.Keys, fixture.Key))),
+            new SqlParameter("@key", Convert.FromHexString(fixture.Key.Value)),
+            new SqlParameter("@alias", CatalogShard.Value));
+        LedgerIntent intent = CreateIntentFor(fixture, new Target(CatalogShard, 1, 2));
+        PlacementLockSet locks = CatalogLocks(fixture.Key, target, fixture.Sentinel).Union(ClaimLocks(intent));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        IReadOnlyList<string> before = await RowCountsAsync(db);
+        long counterBefore = await CounterAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
+            await catalog.ReserveCreateAsync(target, fixture.Sentinel, fixture.Key, 2, ReservationOwners.OfLedgerEntry(fixture.LedgerKey), unit, Ct);
+            EvidenceDraft[] drafts =
+            [
+                .. ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow),
+                .. UnitDrafts.Of(unit).Where(draft => draft.Stream != EvidenceStream.Ledger),
+            ];
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(drafts, Ct));
+            unit.CreatePairsMatched.ShouldBe(true);
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, after the match and the placement coverage");
+            unit.AllocatedCatalogFirst.ShouldBe(1L, "n = 2, the two Reserved, from version 1");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        (await RowCountsAsync(db)).ShouldBe(before, "every SQL write rolled back");
+        (await CounterAsync(db)).ShouldBe(counterBefore);
+        store.Count(Boundary.Record).ShouldBe(4, "the orphan ClaimFacts, Claimed and two Reserved records");
     }
 
     // #161 (Copilot): settlement reads a ledger-only attempt's empty range and later inserts its seal, in one transaction.

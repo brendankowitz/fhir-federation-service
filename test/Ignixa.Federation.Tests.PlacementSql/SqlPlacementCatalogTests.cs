@@ -212,7 +212,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct))
         {
-            await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, 1, Owner, unit, Ct));
 
             // R6.2: doomed, so the commit refuses without reaching the store.
             await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
@@ -504,7 +504,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct))
         {
-            ReservedCreate reserved = await catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct);
+            ReservedCreate reserved = await catalog.ReserveCreateAsync(Target, Sid, KeyA, 4, Owner, unit, Ct);
 
             reserved.Target.ShouldBe(new IdentityRecord(Target, KeyA, 4, IdentityState.Reserved, Owner));
             reserved.Sentinel.ShouldBe(new IdentityRecord(Sentinel, KeyA, 4, IdentityState.Reserved, Owner));
@@ -599,7 +599,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(target, sentinel), Ct);
         ISqlUnitContext context = unit;
         (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
-        Exception? refusal = await Record.ExceptionAsync(() => catalog.ReserveCreateAsync(target, Sid, KeyA, Owner, unit, Ct));
+        Exception? refusal = await Record.ExceptionAsync(() => catalog.ReserveCreateAsync(target, Sid, KeyA, 1, Owner, unit, Ct));
 
         if (expected == "503")
         {
@@ -616,6 +616,48 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
     }
 
+    // A3.3c-2c-1: a reservation pins the epoch its claim placed under. The key's assignment is at epoch 2. Pinning 1 (the
+    // key was reassigned after the claim) is a payload-free 503 before anything is recorded: no catalog write, no change,
+    // no row, and the unit doomed, so the caller retries with a fresh admission. Pinning 2 passes the reserve and writes
+    // the pair; its unit is then refused at the freeze-time match, since no create claim owes the pair.
+    [Theory]
+    [InlineData(1L)]
+    [InlineData(2L)]
+    public async Task AReservation_PinsItsClaimsEpoch_AndAStaleOneRecordsNothing(long pinned)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East, epoch: 2);
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct))
+        {
+            ISqlUnitContext context = unit;
+            (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
+            if (pinned == 1)
+            {
+                await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, pinned, Owner, unit, Ct));
+                unit.CatalogWrites.ShouldBeEmpty();
+                unit.Changes.ShouldBeEmpty();
+                (await CountInAsync(connection, transaction, "Identity")).ShouldBe(0);
+                (await CountInAsync(connection, transaction, "CreatePair")).ShouldBe(0);
+                await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+            }
+            else
+            {
+                ReservedCreate reserved = await catalog.ReserveCreateAsync(Target, Sid, KeyA, pinned, Owner, unit, Ct);
+                reserved.Target.PlacementEpoch.ShouldBe(2);
+                unit.CatalogWrites.Count.ShouldBe(1);
+                unit.Changes.Count.ShouldBe(2);
+                await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
+                unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch, "no create claim owes the pair");
+            }
+        }
+
+        (await CountAsync(db, "Identity")).ShouldBe(0);
+        (await CountAsync(db, "CreatePair")).ShouldBe(0);
+    }
+
     [Fact]
     public async Task AReservationOfAReservedRootTarget_IsAnArgumentError_AndDoomsTheUnit()
     {
@@ -625,7 +667,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         SqlPlacementCatalog catalog = Catalog(units);
 
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct);
-        await Should.ThrowAsync<ArgumentException>(() => catalog.ReserveCreateAsync(Sentinel, Sid, KeyA, Owner, unit, Ct));
+        await Should.ThrowAsync<ArgumentException>(() => catalog.ReserveCreateAsync(Sentinel, Sid, KeyA, 1, Owner, unit, Ct));
         await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
     }
 
@@ -778,7 +820,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             ISqlUnitContext context = unit;
             (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
             PlacementLockWideningRequiredException widen =
-                await Should.ThrowAsync<PlacementLockWideningRequiredException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct));
+                await Should.ThrowAsync<PlacementLockWideningRequiredException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, 1, Owner, unit, Ct));
 
             widen.Required.Covers(missing).ShouldBeTrue(omitted);
             unit.CatalogWrites.ShouldBeEmpty("refused before the reservation records anything");
@@ -811,7 +853,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         {
             ISqlUnitContext context = unit;
             (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
-            await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, 1, Owner, unit, Ct));
             (await CountInAsync(connection, transaction, "Identity")).ShouldBe(1, "only the seeded sentinel");
             (await CountInAsync(connection, transaction, "CreatePair")).ShouldBe(0);
             await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
@@ -929,7 +971,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
                 "find" => () => catalog.FindIdentityAsync(Target, unit, Ct),
                 "replace" => () => catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct),
                 "create" => () => catalog.ReadAsync(new CreatePlacement(Patient, Target.Id, KeyA, null), unit, Ct),
-                _ => () => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit!, Ct),
+                _ => () => catalog.ReserveCreateAsync(Target, Sid, KeyA, 1, Owner, unit!, Ct),
             };
             (await Should.ThrowAsync<PlacementSettlementRequiredException>(act)).PredecessorAttemptId.ShouldBe(attempt);
             if (unit is not null)
@@ -988,7 +1030,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct);
         ISqlUnitContext context = unit;
         (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
-        (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct)))
+        (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, 1, Owner, unit, Ct)))
             .PredecessorAttemptId.ShouldBe(attempt);
         (await CountInAsync(connection, transaction, "Identity")).ShouldBe(0);
         await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
@@ -1278,7 +1320,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct))
         {
             await SetSessionAsync(unit, "SET ROWCOUNT " + rowcount.ToString(CultureInfo.InvariantCulture) + ";");
-            await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, 1, Owner, unit, Ct));
             await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
         }
 
@@ -1324,7 +1366,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
                     (await InUnitCountAsync(unit, "Assignment")).ShouldBe(2);
                     break;
                 case "reserve":
-                    await catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct);
+                    await catalog.ReserveCreateAsync(Target, Sid, KeyA, 1, Owner, unit, Ct);
                     (await InUnitCountAsync(unit, "CreatePair")).ShouldBe(1);
                     break;
                 default:
@@ -1448,7 +1490,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         (await SqlStateAsync(db)).ShouldBe(before);
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(created, Sid.For(created)), Ct))
         {
-            await catalog.ReserveCreateAsync(created, Sid, KeyA, Owner, unit, Ct);
+            await catalog.ReserveCreateAsync(created, Sid, KeyA, 1, Owner, unit, Ct);
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
             unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch, "the match, not R2");
         }

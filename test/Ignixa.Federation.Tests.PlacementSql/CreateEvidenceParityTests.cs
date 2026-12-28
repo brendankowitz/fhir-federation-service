@@ -72,7 +72,7 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
         {
             await catalog.ClaimAsync(key, East, 0, unit, Ct);
-            ReservedCreate reserved = await catalog.ReserveCreateAsync(Target, Sentinel, key, Owner, unit, Ct);
+            ReservedCreate reserved = await catalog.ReserveCreateAsync(Target, Sentinel, key, 1, Owner, unit, Ct);
 
             ReservedCreate pair = CreateEvidence.Pair(Target, Sentinel, key, 1, Owner);
             reserved.ShouldBe(pair);
@@ -116,7 +116,7 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
         {
-            ReservedCreate reserved = await catalog.ReserveCreateAsync(Target, Sentinel, key, Owner, unit, Ct);
+            ReservedCreate reserved = await catalog.ReserveCreateAsync(Target, Sentinel, key, epoch, Owner, unit, Ct);
 
             ReservedCreate pair = CreateEvidence.Pair(Target, Sentinel, key, epoch, Owner);
             reserved.ShouldBe(pair);
