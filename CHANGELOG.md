@@ -270,7 +270,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   [placement-sql](docs/vnext/placement-sql.md#permission-sets); #167 tracks the write-activation check). A unit now
   inserts its attempt through the procedure with n from its manifest, holding C from that insert through COMMIT, and the
   catalog commit refusal moves to just before COMMIT: a refused catalog unit leaves orphan evidence, noncanonical, and
-  consumes no version. A unit with an effective change but no evidence is refused at freeze. The embedded schema
+  consumes no version on the verified schema, which has no DML triggers (the procedures' read-backs are defense in depth
+  against triggers, not a guarantee; `VerifyAsync` reports any trigger as schema drift). A unit with an effective change
+  but no evidence is refused at freeze. The embedded schema
   manifest is regenerated for the migration.
 - **Placement SQL: the catalog advance procedure (vNext A3.3c-1; catalog commits still refused).** Migration
   `placement/0003_advance_catalog_counter` adds `[placement].[AdvanceCatalogCounter]`, the runtime's only way to advance

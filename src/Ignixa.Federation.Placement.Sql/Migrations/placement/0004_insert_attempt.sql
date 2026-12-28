@@ -9,12 +9,21 @@
 -- either table can return one), both NULL until every check has passed: @attemptSeq is never NULL on success, and
 -- @catalogFirst is NULL exactly when n is 0. A caller uses ExecuteNonQuery, ignores any result set, and treats a NULL
 -- @attemptSeq as a failure. The insert is decided by its OUTPUT row, never a row count, and then read back with a locking
--- read in the same batch: the row must be exactly the one asked for, with exactly the allocated range, so a trigger that
--- swallows the insert or sets a range on it is refused (51013, 51015, or the advance's 51004). Anything else THROWs a
--- fixed message, and XACT_ABORT rolls the whole transaction back, the counter included, so a refused or rolled-back unit
--- consumes no catalog version. It refuses a call outside a transaction (51011), a NULL or negative count (51012), a
--- duplicate attempt id (the primary key, 2627; an id another open transaction inserted waits for it), and every refusal
--- of the advance (51001-51006).
+-- read in the same batch: the row must be exactly the one asked for, with exactly the allocated range. Anything else
+-- THROWs a fixed message, and XACT_ABORT rolls the whole transaction back. It refuses a call outside a transaction
+-- (51011), a NULL or negative count (51012), an insert its OUTPUT does not confirm (51013), an allocation with no first
+-- version (51014), a row that does not read back (51015), a duplicate attempt id (the primary key, 2627; an id another
+-- open transaction inserted waits for it), and every refusal of the advance (51001-51006).
+-- Supported boundary: the verified schema has no DML trigger on any table in [unit] or [placement]. On that schema a
+-- refused or rolled-back unit consumes no catalog version, and an allocated range follows the counter exactly. Only the
+-- schema owner, db_owner or db_ddladmin can create a trigger, and they could as well alter these procedures, so the
+-- read-backs are defense in depth against some triggers (one that swallows the insert or sets a range on it is refused,
+-- 51013, 51015 or the advance's 51004), not a guarantee against all. A trigger that changes the counter during a
+-- ledger-only insert, or during the insert before the advance takes its baseline, is undetectable here: catching it would
+-- need every ledger-only insert to take C, which is rejected (a ledger-only insert never touches the counter). Should one
+-- run, the counter moves past versions no sealed range covers: the contiguous published watermark cannot pass that gap,
+-- and recovery stays closed on it (docs/vnext/write-placement.md, "Watermarks and lossy restore"). VerifyAsync reports any
+-- such trigger as schema drift, and a write activation is to refuse enabled DML triggers (#167).
 -- One attempt per unit is the unit's rule, not this procedure's: two calls in one transaction with different ids insert
 -- two attempts, each with its own range.
 EXEC (N'
