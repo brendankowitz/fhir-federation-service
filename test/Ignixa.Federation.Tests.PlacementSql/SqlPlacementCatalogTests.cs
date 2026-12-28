@@ -91,7 +91,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyA), Ct);
         (await catalog.ClaimAsync(KeyA, East, 0, unit, Ct)).ShouldBe(new Assignment(KeyA, West, 2, 3));
 
-        // JR41B: a loss is decided from the locked read, so it is no effective change and no false 503.
+        // A loss is decided from the locked read, so it is no effective change and no false 503.
         await unit.CommitAsync([], Ct);
         unit.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
         unit.Commit.ShouldBe(SqlUnitCommit.Committed);

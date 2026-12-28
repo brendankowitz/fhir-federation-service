@@ -44,7 +44,7 @@ public sealed class DurableEvidenceStoreTests
         (await store.ReadRecordAsync(adopted, Ct)).Utc.ShouldBe(DateTimeOffset.UnixEpoch);
     }
 
-    // #118 follow-up (Copilot Ja9qM): as production's writer does, a ledger record adopts only when it and the stored one
+    // #118 follow-up: as production's writer does, a ledger record adopts only when it and the stored one
     // both carry the common ledger facts (fingerprint, caller scope, grant digest, interaction kind): an identical
     // retry missing any of them is refused, never adopted.
     [Theory]

@@ -512,7 +512,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
         PlacementFrame frame = PlacementFrame.Ledger(_federation, stableCaller, interactionKind, idempotencyToken);
         try
         {
-            // Every key the SQL half needs is derived from the frame before any SQL (Jb39R): L, the ledger lock K (whose
+            // Every key the SQL half needs is derived from the frame before any SQL: L, the ledger lock K (whose
             // keyed value is also the key the settlement check reads), and the record keys of the claim's two records.
             ReadKeys keys = new(
                 _keys.ProtectLedgerLookup(frame),
@@ -523,7 +523,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
             // Every SQL read first, under F and K, in a transaction committed and on a connection closed before anything
             // else: no protector call and no evidence read runs while F or K is held, so a protector (a remote KMS, say) or
-            // an evidence store that stalls holds no pooled connection and no SQL lock (#151, Jb39R).
+            // an evidence store that stalls holds no pooled connection and no SQL lock (#151).
             LockedRow? locked = await ReadRowAsync(keys, cancellationToken).ConfigureAwait(false);
             if (locked is null)
             {
@@ -628,7 +628,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
     // The read itself, on the fenced connection and transaction: K shared, the locked reads, then COMMIT, which releases F
     // and K before ReadRowAsync disposes the transaction and the connection. SQL only: every key was derived before, and the
-    // row is opened after, so no protector call runs while F or K is held (Jb39R).
+    // row is opened after, so no protector call runs while F or K is held.
     private async Task<LockedRow?> ReadUnderLocksAsync(ReadKeys keys, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
         object? locked = await PlacementSqlBoundary.RunAsync(

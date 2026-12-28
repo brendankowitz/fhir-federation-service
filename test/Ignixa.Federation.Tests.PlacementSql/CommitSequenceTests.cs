@@ -742,7 +742,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         "a dependency manifest stored with another hash",
     ];
 
-    // 31 (PR #121 _1K, _2c, JTODG): the second of two attempts on one chain is committed but unsealed, then one piece of
+    // 31 (PR #121): the second of two attempts on one chain is committed but unsealed, then one piece of
     // what settlement checks is corrupted. Settlement is Uncertain, writes no seal and no seal row, and the attempt stays pending.
     [Theory]
     [MemberData(nameof(Corruptions))]
@@ -813,7 +813,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
     public static TheoryData<string> HeadCorruptions => ["the head's hash", "the head's receipt row hash"];
 
-    // 32 (PR #121 JTODU): a chain head that is not its position's canonical receipt row fails the next unit on the chain
+    // 32 (PR #121): a chain head that is not its position's canonical receipt row fails the next unit on the chain
     // before any evidence is appended, with nothing committed.
     [Theory]
     [MemberData(nameof(HeadCorruptions))]

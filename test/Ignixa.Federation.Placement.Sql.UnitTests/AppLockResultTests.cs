@@ -4,7 +4,7 @@ using Shouldly;
 namespace Ignixa.Federation.Placement.Sql.UnitTests;
 
 /// <summary>
-/// An <c>sp_getapplock</c> result is read null-safe (#118 follow-up, Copilot Ja9p3): only an int is a result. A null, a
+/// An <c>sp_getapplock</c> result is read null-safe (#118 follow-up): only an int is a result. A null, a
 /// DBNull or any other value is no result, which every caller refuses (503), never reads as 0 (acquired).
 /// </summary>
 public sealed class AppLockResultTests

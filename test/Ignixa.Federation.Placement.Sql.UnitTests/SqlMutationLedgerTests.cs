@@ -48,7 +48,7 @@ public sealed class SqlMutationLedgerTests
         Should.Throw<ArgumentNullException>(() => new SqlMutationLedger(Units, "federation", Keys, sealing, evidence: null!));
     }
 
-    // #118 follow-up (Ja9p3): the ledger reads through its units' open-and-fence path and claims in their units, so its key
+    // #118 follow-up: the ledger reads through its units' open-and-fence path and claims in their units, so its key
     // protector must be of the units' key lineage, or it would derive locks and record keys no unit of them holds.
     [Fact]
     public void AKeyProtectorOfAnotherLineage_IsRefused()
@@ -59,7 +59,7 @@ public sealed class SqlMutationLedgerTests
         Should.Throw<ArgumentException>(() => new SqlMutationLedger(Units, "federation", other, sealing, Evidence)).ParamName.ShouldBe("keys");
     }
 
-    // #151 (Copilot JagkD): an evidence timeout outside the placement timeout bound (above zero, at most ten minutes) is
+    // #151: an evidence timeout outside the placement timeout bound (above zero, at most ten minutes) is
     // refused at construction, never when a read first uses it, where TimeSpan.MaxValue would escape as
     // ArgumentOutOfRangeException instead of the 503.
     [Theory]
@@ -226,7 +226,7 @@ public sealed class SqlMutationLedgerTests
         late.SetException(new InvalidOperationException(marker));
     }
 
-    // #151 (Copilot JaJL1): before a read returns a record, the Claimed record's admission, fingerprint, caller scope, grant
+    // #151: before a read returns a record, the Claimed record's admission, fingerprint, caller scope, grant
     // digest, interaction kind and target, and the ClaimFacts record's target, must equal the opened replay facts and the SQL
     // row. Each differing field alone is 503; the agreeing pair passes.
     public static TheoryData<string> ClaimRecordDisagreements =>

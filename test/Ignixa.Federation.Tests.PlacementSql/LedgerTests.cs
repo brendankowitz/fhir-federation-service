@@ -761,7 +761,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
-    // #151 (Copilot JaJMc): only the caller's own cancellation is cancellation. A protector that cancels itself while opening
+    // #151: only the caller's own cancellation is cancellation. A protector that cancels itself while opening
     // the replay facts or the claim facts, with the caller's token still live, is the payload-free 503.
     [Theory]
     [InlineData("the replay facts")]
@@ -776,7 +776,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
     }
 
-    // #151 (Copilot JaJMm): a read closes its SQL connection before either evidence read, so an evidence store that stalls
+    // #151: a read closes its SQL connection before either evidence read, so an evidence store that stalls
     // holds no connection and no lock. Every unit here (the claim's and the read's) is unpooled, so a closed connection
     // leaves no session; at each evidence read the server shows neither a session nor a lock of the units' application in
     // this database.
@@ -796,7 +796,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         evidence.Observed.ShouldBe([(0, 0), (0, 0)], "both evidence reads ran with the ledger's connection closed and no lock of it held");
     }
 
-    // #151 (Copilot JagkR): a seal whose protector cancels itself, with the caller's token still live, is the payload-free
+    // #151: a seal whose protector cancels itself, with the caller's token still live, is the payload-free
     // 503, never the caller's cancellation; the claim writes nothing and its unit cannot commit.
     [Fact]
     public async Task AClaimWhoseSealCancelsItself_Is503_AndWritesNothing()
@@ -816,7 +816,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
     }
 
-    // #151 (Copilot Jagkf): SqlClient's InvalidOperationException (here an exhausted pool: the read's units have one pooled
+    // #151: SqlClient's InvalidOperationException (here an exhausted pool: the read's units have one pooled
     // connection, held by an open unit, so the read's open times out waiting) is the payload-free 503, never its message.
     [Fact]
     public async Task AReadThatCannotGetAPooledConnection_Is503()
@@ -873,7 +873,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         public string ProtectIdempotencyKey(ReadOnlySpan<byte> idempotencyKey) => inner.ProtectIdempotencyKey(idempotencyKey);
     }
 
-    // #118 follow-up (Copilot Ja9p3): a claim holds its ledger lock K exclusively while it seals, before any Intent row
+    // #118 follow-up: a claim holds its ledger lock K exclusively while it seals, before any Intent row
     // exists. A replay of the same frame takes F and then K shared before its SQL reads, so it waits for that claim, and
     // then returns the record (or 503 while its attempt is unsettled), never null for the operation in flight.
     [Fact]
@@ -911,7 +911,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
-    // #154 (Copilot Jb39R): a read derives every key from its frame before any SQL and opens the sealed facts only after
+    // #154: a read derives every key from its frame before any SQL and opens the sealed facts only after
     // it has committed, releasing F and K, and closed its connection. A protector that stalls (a remote KMS, say) then holds
     // no placement lock: while it blocks, no session holds F or an application lock, a session takes F exclusively and the
     // frame's K at once, and a claim on the same frame opens its unit under F and K and decides.
@@ -972,7 +972,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     public static TheoryData<string> FenceFailures => ["another activation", "another database", "a closed gate", "no activation row"];
 
-    // #118 follow-up (parent, Ja9p3): a read opens through the units' one open-and-fence path, so every check F makes holds
+    // #118 follow-up (parent): a read opens through the units' one open-and-fence path, so every check F makes holds
     // for it too. Under another activation, with another expected database, behind a closed gate or with no activation row
     // at all, the read is 503 and reads nothing: no evidence record is read, so no record can be returned.
     [Theory]
@@ -1014,7 +1014,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
-    // #118 follow-up (Ja9p3): a read takes F shared before K shared, the order a unit takes them, so it cannot deadlock
+    // #118 follow-up: a read takes F shared before K shared, the order a unit takes them, so it cannot deadlock
     // with a holder of F that then takes K. Here a session holds F exclusively (as reconciliation does) while the read
     // waits at F holding nothing; the session then takes the same ledger lock K at once, commits, and the read completes.
     // A read that took K before F would hold K while waiting at F, and the session's K request would deadlock with it.
@@ -1260,7 +1260,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         EarlierClaimFactsWrite.Adopted.ShouldBeGreaterThan(0, "the unit's ClaimFacts append adopted the earlier write");
     }
 
-    // #118 follow-up (Copilot Ja9qM): the ClaimFacts record carries the common ledger facts (fingerprint, caller scope,
+    // #118 follow-up: the ClaimFacts record carries the common ledger facts (fingerprint, caller scope,
     // grant digest, interaction kind), equal to its Claimed record's, so a writer that requires them on every ledger
     // record (IEvidenceWriter's adoption rule) can adopt it on 412.
     [Fact]
@@ -1332,7 +1332,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
     public static TheoryData<string> ClaimRecordDisagreements =>
         ["admission", "fingerprint", "caller scope", "grant digest", "interaction kind", "Claimed target", "ClaimFacts target"];
 
-    // #151 (Copilot JaJL1): through the real read, a Claimed record whose admission, fingerprint, caller scope, grant digest,
+    // #151: through the real read, a Claimed record whose admission, fingerprint, caller scope, grant digest,
     // interaction kind or target differs from the opened replay facts and the row, or a ClaimFacts record on another target,
     // is 503, while the stored evidence itself still reads.
     [Theory]
