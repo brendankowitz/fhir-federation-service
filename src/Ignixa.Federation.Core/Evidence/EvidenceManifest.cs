@@ -139,7 +139,12 @@ public sealed class EvidenceManifest
             throw new ArgumentException(
                 $"A manifest relies on at most {MaxReliedOnDependencies} attempts besides its external predecessors'.", nameof(dependencies));
         }
+
+        CatalogMutations = Array.AsReadOnly(Members.Select(m => m.Receipt).Where(r => r.Chain.StartsWith(CatalogChainPrefix, StringComparison.Ordinal)).ToArray());
     }
+
+    // The chain prefix of the Placement stream's records: the catalog's effective changes.
+    private const string CatalogChainPrefix = "placement/";
 
     /// <summary>Gets the physical attempt.</summary>
     public Guid AttemptId { get; }
@@ -169,6 +174,13 @@ public sealed class EvidenceManifest
     /// predecessors' attempts; nothing else marks them.
     /// </summary>
     public IReadOnlyList<ManifestReceipt> Dependencies { get; }
+
+    /// <summary>
+    /// Gets the receipts of the Placement-stream members, the catalog's effective changes, in manifest order. Their count
+    /// is n, the number of catalog versions the unit's committed range must cover (version First + i maps to the i-th);
+    /// it is derived here, never supplied by a caller. Empty for a ledger-only unit.
+    /// </summary>
+    public IReadOnlyList<EvidenceReceipt> CatalogMutations { get; }
 
     /// <summary>
     /// Orders dependencies canonically for <see cref="Dependencies"/>: ascending by

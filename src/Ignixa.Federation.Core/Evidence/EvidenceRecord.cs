@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 
@@ -14,6 +15,12 @@ public sealed record EvidenceRecord
     /// longer document before reading it.
     /// </summary>
     public const int MaxRecordBytes = 2 * 1024 * 1024;
+
+    /// <summary>
+    /// The fact every record of a unit carries, in both streams: the unit binding
+    /// (<see cref="EvidenceManifest.ComputeUnitBinding"/>), which equals the unit's <see cref="EvidenceManifest.UnitBinding"/>.
+    /// </summary>
+    public const string UnitBindingFact = "unitBinding";
 
     /// <summary>Checks the durable shape. The unit must also verify the locked head or earlier adopted receipt.</summary>
     public EvidenceRecord(EvidenceDraft draft, Guid attemptId, string prevHash)
@@ -73,7 +80,11 @@ public sealed record EvidenceRecord
     /// target, writing activation, predecessor hash and each fact (ordinal). A retry whose time differs is the same
     /// decision, which is why adoption compares fields and never the stored bytes, which hold the time. A payload adopts
     /// only when <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it against the candidate's own ciphertext
-    /// hash: byte-identical, never decrypted. See <see cref="IEvidenceWriter"/>.
+    /// hash: byte-identical, never decrypted. Every record, in both streams, adopts only when both records carry a
+    /// non-empty <see cref="UnitBindingFact"/>, and a ledger-stream record only when both carry each common ledger fact
+    /// non-empty as well (<see cref="ClaimedFactNames.Fingerprint"/>, <see cref="ClaimedFactNames.CallerScopeHash"/>,
+    /// <see cref="ClaimedFactNames.GrantDigest"/> and <see cref="ClaimedFactNames.InteractionKind"/>): one missing on
+    /// both sides is still never adopted. See <see cref="IEvidenceWriter"/>.
     /// </remarks>
     /// <param name="stored">The record decoded from the blob already at the path.</param>
     /// <param name="candidate">The record being appended.</param>
@@ -86,12 +97,14 @@ public sealed record EvidenceRecord
         bool payloadAdopts = (stored.Payload, candidate.Payload) switch
         {
             (null, null) => true,
-            ({ } kept, { } frozen) => ProtectedPayload.CanAdoptClaimFacts(kept, frozen, frozen.ComputeCiphertextHash()),
+            ({ } kept, { } frozen) => ProtectedPayload.CanAdoptClaimFacts(kept, frozen, frozen.ComputePayloadHash()),
             _ => false,
         };
 
         // Utc is the one field left out: a retry at another time is the same decision.
         return payloadAdopts
+            && HasFact(stored, UnitBindingFact) && HasFact(candidate, UnitBindingFact)
+            && (stored.Stream != EvidenceStream.Ledger || (HasCommonLedgerFacts(stored) && HasCommonLedgerFacts(candidate)))
             && stored.AttemptId == candidate.AttemptId
             && string.Equals(stored.PrevHash, candidate.PrevHash, StringComparison.Ordinal)
             && stored.Stream == candidate.Stream
@@ -103,6 +116,15 @@ public sealed record EvidenceRecord
             && stored.Facts.Count == candidate.Facts.Count
             && stored.Facts.All(f => candidate.Facts.TryGetValue(f.Key, out string? value) && string.Equals(f.Value, value, StringComparison.Ordinal));
     }
+
+    private static bool HasCommonLedgerFacts(EvidenceRecord record) =>
+        HasFact(record, ClaimedFactNames.Fingerprint)
+        && HasFact(record, ClaimedFactNames.CallerScopeHash)
+        && HasFact(record, ClaimedFactNames.GrantDigest)
+        && HasFact(record, ClaimedFactNames.InteractionKind);
+
+    private static bool HasFact(EvidenceRecord record, string name) =>
+        record.Facts.TryGetValue(name, out string? value) && value.Length > 0;
 
     /// <summary>Encodes the record as its canonical bytes, whose SHA-256 is its content hash.</summary>
     /// <remarks>

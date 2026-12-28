@@ -181,6 +181,39 @@ public sealed class SqlMutationLedgerTests
         error.ShouldBeAssignableTo<OperationCanceledException>();
     }
 
+    // #161: a store that fails with the payload-free 503 after the caller has cancelled still surfaces as the caller's
+    // cancellation: the caller's token is checked before any failure is mapped, the store's own 503 included.
+    [Fact]
+    public async Task AnEvidenceReadThatFailsUnavailable_AfterTheCallerCancelled_IsCancellation()
+    {
+        using var caller = new CancellationTokenSource();
+
+        // The store's task is already faulted with the 503 when it returns, so the bound's wait sees that failure, not the
+        // cancelled token.
+        Exception error = await Should.ThrowAsync<Exception>(() => SqlMutationLedger.ReadEvidenceBoundedAsync(
+            _ =>
+            {
+#pragma warning disable CA1849 // Cancelled synchronously, inside the store call, so the task it returns is already faulted.
+                caller.Cancel();
+#pragma warning restore CA1849
+                return Task.FromException<int>(new PlacementUnavailableException());
+            },
+            Long,
+            caller.Token).WaitAsync(Long, Ct));
+        error.ShouldBeAssignableTo<OperationCanceledException>();
+    }
+
+    // Without the caller's cancellation, the store's own 503 passes through unchanged, the same instance.
+    [Fact]
+    public async Task AnEvidenceReadThatFailsUnavailable_PassesThroughUnchanged()
+    {
+        var unavailable = new PlacementUnavailableException();
+
+        (await Should.ThrowAsync<PlacementUnavailableException>(
+            () => SqlMutationLedger.ReadEvidenceBoundedAsync<int>(_ => Task.FromException<int>(unavailable), Long, Ct)))
+            .ShouldBeSameAs(unavailable);
+    }
+
     // #151: a read abandoned at the bound that faults afterwards is still observed, so its fault never surfaces as an
     // UnobservedTaskException once the task is collected.
     [Fact]
@@ -272,11 +305,111 @@ public sealed class SqlMutationLedgerTests
         Should.Throw<PlacementUnavailableException>(() => SqlMutationLedger.Agree(missing, envelope, stored, facts, Target));
     }
 
+    // #152, design §4: a read opens the claim facts under associated data rebuilt from the ClaimFacts record (its record key
+    // and activation) and the row's admission, and requires the image they carry to be the row's replay facts in every
+    // field but the claim-facts hash. A claim sealed with the row's image opens to the claim.
+    [Fact]
+    public void ClaimFactsSealedWithTheRowsImage_OpenToTheClaim()
+    {
+        ClaimFacts claim = UpdateClaim();
+        (EvidenceRecord envelope, LedgerReplayFacts facts) = SealedClaim(claim, ReplayImage());
+
+        ClaimFacts opened = SqlMutationLedger.OpenClaimFacts(BindingProtector.Instance, envelope, envelope.Payload!, facts);
+
+        opened.AdmissionId.ShouldBe(claim.AdmissionId);
+        opened.InteractionKind.ShouldBe(claim.InteractionKind);
+        opened.IdentityMap.ShouldBe(claim.IdentityMap);
+        opened.Targets.ShouldBe(claim.Targets);
+        opened.Expectations.ShouldBe(claim.Expectations);
+    }
+
+    // An image that differs from the row's replay facts in any field but the claim-facts hash is 503, though the AEAD
+    // opens: the read would otherwise restore claim facts sealed for another claim's facts.
+    public static TheoryData<string> ImageDisagreements => ["stable caller", "fingerprint", "caller scope", "grant digest", "token"];
+
+    [Theory]
+    [MemberData(nameof(ImageDisagreements))]
+    public void ClaimFactsWhoseImageIsNotTheRowsFacts_Are503(string field)
+    {
+        ClaimFacts claim = UpdateClaim();
+        (EvidenceRecord envelope, LedgerReplayFacts sealedFacts) = SealedClaim(claim, ReplayImage());
+        LedgerReplayFacts other = field switch
+        {
+            "stable caller" => ReplayImage(stableCaller: "another caller"),
+            "fingerprint" => ReplayImage(fingerprint: new string('f', 64)),
+            "caller scope" => ReplayImage(callerScopeHash: new string('f', 64)),
+            "grant digest" => ReplayImage(grantDigest: new string('f', 64)),
+            "token" => ReplayImage(token: new string('9', 64)),
+            _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
+        };
+        LedgerReplayFacts rowFacts = other.WithClaimFactsHash(sealedFacts.ClaimFactsHash!);
+
+        Should.Throw<PlacementUnavailableException>(() => SqlMutationLedger.OpenClaimFacts(BindingProtector.Instance, envelope, envelope.Payload!, rowFacts));
+    }
+
+    // The associated data comes from the ClaimFacts record that carries the payload: the same payload under another record
+    // key or activation does not open, and is 503.
+    [Theory]
+    [InlineData("record key")]
+    [InlineData("activation")]
+    public void ClaimFactsOpenedUnderAnotherRecordsBinding_Are503(string field)
+    {
+        (EvidenceRecord envelope, LedgerReplayFacts facts) = SealedClaim(UpdateClaim(), ReplayImage());
+        EvidenceRecord moved = field == "record key"
+            ? ClaimFactsRecord(new string('3', 64), envelope.ActivationId, envelope.Payload!)
+            : ClaimFactsRecord(envelope.RecordKey, Guid.NewGuid(), envelope.Payload!);
+
+        Should.Throw<PlacementUnavailableException>(() => SqlMutationLedger.OpenClaimFacts(BindingProtector.Instance, moved, moved.Payload!, facts));
+    }
+
+    private static readonly Guid ClaimActivation = Guid.NewGuid();
+
+    private static ClaimFacts UpdateClaim() =>
+        new(Admission, "update", [new IdentityMapEntry(0, 0, Identity)], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
+
+    // The row's replay facts as a claim's image: no claim-facts hash.
+    private static LedgerReplayFacts ReplayImage(
+        string? stableCaller = null, string? fingerprint = null, string? callerScopeHash = null, string? grantDigest = null, string? token = null) =>
+        new(
+            stableCaller ?? StableCaller,
+            "update",
+            token ?? Token,
+            fingerprint ?? new string('b', 64),
+            callerScopeHash ?? new string('c', 64),
+            grantDigest ?? new string('d', 64),
+            Admission,
+            [Identity],
+            claimFactsHash: null);
+
+    // A claim's ClaimFacts record, sealed with the given image, and the replay facts the claim stores: the image with the
+    // hash of the sealed payload.
+    private static (EvidenceRecord Envelope, LedgerReplayFacts Facts) SealedClaim(ClaimFacts claim, LedgerReplayFacts image)
+    {
+        string recordKey = new('2', 64);
+        ProtectedPayload payload = claim.Seal(BindingProtector.Instance, recordKey, ClaimActivation, image);
+        return (ClaimFactsRecord(recordKey, ClaimActivation, payload), image.WithClaimFactsHash(payload.ComputePayloadHash()));
+    }
+
+    private static EvidenceRecord ClaimFactsRecord(string recordKey, Guid activation, ProtectedPayload payload) =>
+        new(
+            new EvidenceDraft(
+                EvidenceStream.Ledger,
+                recordKey,
+                EvidenceTransitions.ClaimFacts,
+                Target,
+                activation,
+                1,
+                DateTimeOffset.UnixEpoch,
+                new Dictionary<string, string>(StringComparer.Ordinal),
+                payload),
+            ClaimAttempt,
+            new string('0', 64));
+
     // An update claim's two records as a claim writes them, agreeing with its sealed replay facts and its SQL row.
     private static (SqlMutationLedger.StoredIntent Stored, LedgerReplayFacts Facts, EvidenceRecord Claimed, EvidenceRecord ClaimFacts) AgreeingClaim()
     {
         ProtectedPayload payload = ProtectedPayload.Seal(PassThrough.Instance, 1, "claim facts"u8, "associated data"u8);
-        string claimFactsHash = payload.ComputeCiphertextHash();
+        string claimFactsHash = payload.ComputePayloadHash();
         var facts = new LedgerReplayFacts(
             StableCaller, "update", Token, new string('b', 64), new string('c', 64), new string('d', 64), Admission, [Identity], claimFactsHash);
         (SqlMutationLedger.StoredIntent stored, _) = Row("update");
@@ -338,6 +471,34 @@ public sealed class SqlMutationLedgerTests
         (LedgerReplayFacts facts, Target target) = SqlMutationLedger.Open(PassThrough.Instance, LedgerKey(kind), stored, identities);
         var claimFacts = new ClaimFacts(Admission, kind, [new IdentityMapEntry(0, 0, Identity)], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
         return SqlMutationLedger.Verify(Federation, Keys, LedgerKey(kind), stored, facts, target, claimFacts, identities);
+    }
+
+    /// <summary>
+    /// TEST ONLY. Encrypts nothing, but binds the associated data: the sealed bytes are the associated data's length, the
+    /// associated data and the plaintext, and opening under any other associated data fails as an AEAD would.
+    /// </summary>
+    private sealed class BindingProtector : IReplayFactProtector
+    {
+        public static readonly BindingProtector Instance = new();
+
+        public int CurrentKeyVersion => 1;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData)
+        {
+            var sealedBytes = new byte[4 + associatedData.Length + plaintext.Length];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(sealedBytes, associatedData.Length);
+            associatedData.CopyTo(sealedBytes.AsSpan(4));
+            plaintext.CopyTo(sealedBytes.AsSpan(4 + associatedData.Length));
+            return sealedBytes;
+        }
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData)
+        {
+            int length = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(sealedFacts);
+            return length == associatedData.Length && sealedFacts.Slice(4, length).SequenceEqual(associatedData)
+                ? sealedFacts[(4 + length)..].ToArray()
+                : throw new System.Security.Cryptography.CryptographicException();
+        }
     }
 
     /// <summary>TEST ONLY. Seals nothing: these tests verify the stored kind, not the AEAD.</summary>

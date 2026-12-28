@@ -1,9 +1,11 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Buffers.Text;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Ignixa.Federation.Core.Ledger;
+using Ignixa.Federation.Core.Placement;
 
 namespace Ignixa.Federation.Core.Evidence;
 
@@ -21,8 +23,18 @@ namespace Ignixa.Federation.Core.Evidence;
 /// itself. Instances are immutable and own a private copy of the ciphertext.
 /// </para>
 /// <para>
-/// The plaintext is at most <see cref="MaxPlaintextBytes"/>, checked before sealing. The ciphertext is at most
-/// <see cref="MaxCiphertextBytes"/>, checked on the protector's output and on read, before the stored text is decoded.
+/// The stored value is a list of segments (addendum 11, T1), each sealed under one key: a scope, a key id, the key
+/// version and the ciphertext. The scope is <see cref="ServiceScope"/> (the federation's replay-fact key) or the
+/// reserved <c>subject</c> (a per-subject key, so erasing one subject's key shreds only that segment). Segments are in
+/// strictly increasing ordinal order of scope, then key id, and each segment's associated data is the record's binding
+/// followed by the segment's own frame: scope, key id, key version, index and count. This build writes and reads one
+/// profile only, a single service segment with the key id <see cref="ServiceKeyId"/>; a stored payload with any other
+/// well-formed segment list is refused as unsupported, never skipped, because no subject plaintext layout is specified.
+/// </para>
+/// <para>
+/// The plaintext is at most <see cref="MaxPlaintextBytes"/> in total across segments, checked before sealing. The
+/// ciphertext is at most <see cref="MaxCiphertextBytes"/>, checked on the protector's output and on read, before the
+/// stored text is decoded.
 /// </para>
 /// <para>
 /// <see cref="ToString"/>, the debugger display and every exception message name only the key version and the length;
@@ -56,8 +68,29 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <summary>The most digits a positive key version has: those of <see cref="int.MaxValue"/>.</summary>
     internal const int MaxKeyVersionDigits = 10;
 
+    /// <summary>The scope of the segment sealed under the federation's replay-fact key.</summary>
+    public const string ServiceScope = "service";
+
+    /// <summary>The key id of the service segment: the replay-fact protector is one key, versioned by key version.</summary>
+    public const string ServiceKeyId = "service";
+
+    /// <summary>
+    /// The scope reserved for a segment sealed under a per-subject key. It is well formed but unsupported: no subject
+    /// plaintext layout is specified yet.
+    /// </summary>
+    internal const string SubjectScope = "subject";
+
+    /// <summary>The longest key id, in UTF-8 bytes; bounded before it is compared.</summary>
+    internal const int MaxKeyIdLength = 256;
+
     /// <summary>The one message of every stored-payload read failure.</summary>
     internal const string MalformedMessage = "The stored protected payload is malformed or out of bounds.";
+
+    /// <summary>
+    /// The message of a well-formed stored payload whose segments are not the one profile this build reads: a subject
+    /// segment, another key id or a second segment. It fails the record closed.
+    /// </summary>
+    internal const string UnsupportedMessage = "The stored protected payload uses a segment profile this build does not support.";
 
     /// <summary>The one message of every protector failure while sealing.</summary>
     internal const string SealFailedMessage = "The replay fact protector could not seal the protected payload.";
@@ -94,11 +127,17 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <summary>Gets the ciphertext length in bytes.</summary>
     public int Length => ciphertext.Length;
 
-    /// <summary>Seals <paramref name="plaintext"/> through <paramref name="protector"/> under <paramref name="keyVersion"/>.</summary>
+    /// <summary>
+    /// Seals <paramref name="plaintext"/> through <paramref name="protector"/> under <paramref name="keyVersion"/> as the
+    /// payload's one service segment.
+    /// </summary>
     /// <param name="protector">The replay fact protector; the only source of ciphertext.</param>
     /// <param name="keyVersion">The positive key version to seal under, normally the protector's current version.</param>
     /// <param name="plaintext">The encoded claim facts, at most <see cref="MaxPlaintextBytes"/>; never stored.</param>
-    /// <param name="associatedData">The data the payload is bound to; not stored.</param>
+    /// <param name="recordBinding">
+    /// The record's binding, which the segment's frame follows in the associated data; not stored. It must itself be a
+    /// placement frame (or otherwise self-delimiting) for the concatenation to be unambiguous.
+    /// </param>
     /// <returns>The sealed payload, owning a copy of the protector's output.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="protector"/> is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="keyVersion"/> is not positive.</exception>
@@ -115,7 +154,7 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
         IReplayFactProtector protector,
         int keyVersion,
         ReadOnlySpan<byte> plaintext,
-        ReadOnlySpan<byte> associatedData)
+        ReadOnlySpan<byte> recordBinding)
     {
         ArgumentNullException.ThrowIfNull(protector);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(keyVersion);
@@ -127,7 +166,7 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
         byte[]? sealedBytes;
         try
         {
-            sealedBytes = protector.Seal(keyVersion, plaintext, associatedData);
+            sealedBytes = protector.Seal(keyVersion, plaintext, [.. recordBinding, .. ServiceSegmentBinding(keyVersion)]);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -154,18 +193,19 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <remarks>
     /// <para>
     /// In addition to every condition of the general adoption rule (see <see cref="IEvidenceWriter"/>), the payload
-    /// adopts only when the stored payload equals the candidate (<see cref="Equals(ProtectedPayload)"/>: the same key
-    /// version and byte-identical ciphertext) and the stored ciphertext's SHA-256 (lowercase hex, see
-    /// <see cref="ComputeCiphertextHash"/>) equals <paramref name="claimFactsHash"/>. Differing ciphertexts never adopt,
-    /// whatever they decrypt to. The key version is compared because the hash covers only the ciphertext.
+    /// adopts only when the stored payload equals the candidate (<see cref="Equals(ProtectedPayload)"/>: the same
+    /// segments, key version and byte-identical ciphertext) and the SHA-256 of the stored payload's canonical text
+    /// (lowercase hex, see <see cref="ComputePayloadHash"/>) equals <paramref name="claimFactsHash"/>. Differing
+    /// ciphertexts never adopt, whatever they decrypt to. The hash covers every segment's scope, key id and key version
+    /// as well as its ciphertext, so equality and the hash refuse a relabelled payload independently.
     /// </para>
     /// <para>
     /// <paramref name="claimFactsHash"/> is the expected hash. The writer passes the candidate's frozen payload's
-    /// <see cref="ComputeCiphertextHash"/>: the payload is sealed once, before the freeze, and every retry within the
+    /// <see cref="ComputePayloadHash"/>: the payload is sealed once, before the freeze, and every retry within the
     /// attempt writes those frozen bytes, so that hash equals the frozen <see cref="EvidenceTransitions.Claimed"/>
     /// draft's <c>claimFactsHash</c>, which the placement unit checks before the first append. It is never recomputed
     /// from the stored blob, which would make the check vacuous, and never read from a stored <c>Claimed</c> record.
-    /// With the write rule, the durable <c>ClaimFacts</c> ciphertext, created or adopted, always hashes to the frozen
+    /// With the write rule, the durable <c>ClaimFacts</c> payload, created or adopted, always hashes to the frozen
     /// <c>Claimed</c> draft's <c>claimFactsHash</c>.
     /// </para>
     /// <para>
@@ -190,7 +230,7 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// freeze.
     /// </param>
     /// <param name="claimFactsHash">
-    /// The expected hash: the writer passes the candidate's frozen payload's <see cref="ComputeCiphertextHash"/>, which
+    /// The expected hash: the writer passes the candidate's frozen payload's <see cref="ComputePayloadHash"/>, which
     /// equals the frozen <c>Claimed</c> draft's <c>claimFactsHash</c>.
     /// </param>
     /// <returns>
@@ -206,12 +246,12 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
         ArgumentNullException.ThrowIfNull(candidate);
         EvidenceGuard.Sha256Hex(claimFactsHash, nameof(claimFactsHash));
         return stored.Equals(candidate)
-            && string.Equals(stored.ComputeCiphertextHash(), claimFactsHash, StringComparison.Ordinal);
+            && string.Equals(stored.ComputePayloadHash(), claimFactsHash, StringComparison.Ordinal);
     }
 
-    /// <summary>Authenticates and decrypts the payload.</summary>
+    /// <summary>Authenticates and decrypts the payload's service segment.</summary>
     /// <param name="protector">The replay fact protector.</param>
-    /// <param name="associatedData">The associated data the payload was sealed with.</param>
+    /// <param name="recordBinding">The record binding the payload was sealed with; the segment's frame is appended.</param>
     /// <returns>The plaintext, owned by the caller, who should clear it when done.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="protector"/> is null.</exception>
     /// <exception cref="CryptographicException">
@@ -219,12 +259,12 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// does not tell these apart, so the exception carries one fixed message and no inner exception.
     /// </exception>
     /// <exception cref="OperationCanceledException">The protector was cancelled; propagated unchanged.</exception>
-    public byte[] Open(IReplayFactProtector protector, ReadOnlySpan<byte> associatedData)
+    public byte[] Open(IReplayFactProtector protector, ReadOnlySpan<byte> recordBinding)
     {
         ArgumentNullException.ThrowIfNull(protector);
         try
         {
-            return protector.Open(KeyVersion, ciphertext, associatedData);
+            return protector.Open(KeyVersion, ciphertext, [.. recordBinding, .. ServiceSegmentBinding(KeyVersion)]);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -234,15 +274,18 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     }
 
     /// <summary>
-    /// Computes the SHA-256 of the ciphertext as 64 lowercase hex characters: the <c>claimFactsHash</c> a
-    /// <see cref="EvidenceTransitions.Claimed"/> record carries for this payload.
+    /// Computes the SHA-256 of the whole canonical payload, the segment array's canonical stored text
+    /// (<see cref="WriteTo"/>), as 64 lowercase hex characters: the <c>claimFactsHash</c> a
+    /// <see cref="EvidenceTransitions.Claimed"/> record carries for this payload. It hashes the segments, not the
+    /// ciphertext alone, so it covers every segment's scope, key id, key version and ciphertext (addendum 11, T1).
     /// </summary>
     /// <returns>The lowercase hex digest.</returns>
-    public string ComputeCiphertextHash() => Convert.ToHexStringLower(SHA256.HashData(ciphertext));
+    public string ComputePayloadHash() => Convert.ToHexStringLower(SHA256.HashData(CanonicalBytes()));
 
     /// <summary>
-    /// Writes the canonical <c>protectedPayload</c> value: <c>{"keyVersion":n,"ciphertext":"base64"}</c>, members in
-    /// that order, the ciphertext as padded standard base64 with no escapes.
+    /// Writes the canonical <c>protectedPayload</c> value: an array of one segment,
+    /// <c>[{"scope":"service","keyId":"service","keyVersion":n,"ciphertext":"base64"}]</c>, members in that order, the
+    /// ciphertext as padded standard base64 with no escapes.
     /// </summary>
     /// <remarks>
     /// The value is built as its exact canonical bytes and written raw, so the writer's encoder cannot escape a name or
@@ -270,31 +313,45 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// </summary>
     /// <remarks>
     /// <para>
-    /// This is the only path that builds a payload from bytes. It enforces the canonical text of the value: exactly the
-    /// two members in canonical order with unescaped names, a positive integer key version, unescaped canonical base64
-    /// whose encoded length is checked before it is decoded, and nothing between tokens but the required punctuation.
-    /// Whitespace, or a comment the caller's reader skips, moves a token from its canonical position and is refused. The
-    /// record's content hash cannot give this guarantee: it proves the stored bytes are the bytes that were hashed, not
-    /// that they are canonical. The record reader owns the same obligation for the rest of the record: it compares the
-    /// raw stored bytes with their canonical re-encoding before accepting them. This method does not authenticate;
-    /// <see cref="Open"/> authenticates the ciphertext.
+    /// This is the only path that builds a payload from bytes. It enforces the canonical text of the value: a non-empty
+    /// array of segments, each exactly the four members in canonical order with unescaped names, a known unescaped scope,
+    /// an unescaped key id of 1 to <see cref="MaxKeyIdLength"/> bytes, a positive integer key version, unescaped
+    /// canonical base64 whose encoded length is checked before it is decoded, and nothing between tokens but the
+    /// required punctuation. Segments are in strictly increasing ordinal order of scope then key id, so a duplicate is
+    /// malformed. Whitespace, or a comment the caller's reader skips, moves a token from its canonical position and is
+    /// refused. The record's content hash cannot give this guarantee: it proves the stored bytes are the bytes that were
+    /// hashed, not that they are canonical. The record reader owns the same obligation for the rest of the record: it
+    /// compares the raw stored bytes with their canonical re-encoding before accepting them. This method does not
+    /// authenticate; <see cref="Open"/> authenticates the ciphertext.
     /// </para>
     /// <para>
-    /// Every failure, including malformed JSON the reader itself rejects, is an <see cref="InvalidDataException"/> with
-    /// one fixed message and no inner exception, so no stored byte or position leaks.
+    /// A well-formed segment that is not the one supported profile (the first segment is not the service segment with
+    /// key id <see cref="ServiceKeyId"/>, or a second segment follows it) is refused with <see cref="UnsupportedMessage"/>
+    /// as soon as its scope and key id are read, before its ciphertext is decoded; at most one ciphertext is ever
+    /// decoded. Every other failure, including malformed JSON the reader itself rejects, carries
+    /// <see cref="MalformedMessage"/>. Both are an <see cref="InvalidDataException"/> with no inner exception, so no
+    /// stored byte or position leaks.
     /// </para>
     /// </remarks>
     /// <param name="reader">The reader over the stored record.</param>
     /// <returns>The rehydrated payload.</returns>
-    /// <exception cref="InvalidDataException">The value is not a well-formed, in-bounds stored payload.</exception>
+    /// <exception cref="InvalidDataException">The value is not a well-formed, in-bounds, supported stored payload.</exception>
     internal static ProtectedPayload ReadFrom(ref Utf8JsonReader reader)
     {
         try
         {
             // Each token must start exactly where the canonical text puts it, so the only bytes between tokens are the
             // required punctuation: whitespace, or a comment the caller's reader skips, moves a token and is refused.
-            Expect(reader.TokenType == JsonTokenType.StartObject);
+            Expect(reader.TokenType == JsonTokenType.StartArray);
             long next = reader.TokenStartIndex + 1;
+
+            Expect(reader.Read() && reader.TokenType == JsonTokenType.StartObject && reader.TokenStartIndex == next);
+            next++;
+            (byte[] scope, byte[] keyId) = ReadSegmentKey(ref reader, ref next);
+            if (!scope.AsSpan().SequenceEqual("service"u8) || !keyId.AsSpan().SequenceEqual("service"u8))
+            {
+                throw Unsupported();
+            }
 
             ExpectProperty(ref reader, "keyVersion"u8, next);
             next += QuotedNameAndColon("keyVersion"u8);
@@ -320,7 +377,21 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
             next += encodedLength + 2;
 
             Expect(reader.Read() && reader.TokenType == JsonTokenType.EndObject && reader.TokenStartIndex == next);
-            return new ProtectedPayload(keyVersion, ciphertext);
+            next++;
+
+            Expect(reader.Read());
+            if (reader.TokenType == JsonTokenType.EndArray && reader.TokenStartIndex == next)
+            {
+                return new ProtectedPayload(keyVersion, ciphertext);
+            }
+
+            // A second segment is read only as far as its scope and key id: well formed and in order, it is unsupported.
+            Expect(reader.TokenType == JsonTokenType.StartObject && reader.TokenStartIndex == next + 1);
+            next += 2;
+            (byte[] secondScope, byte[] secondKeyId) = ReadSegmentKey(ref reader, ref next);
+            int order = secondScope.AsSpan().SequenceCompareTo(scope);
+            Expect(order > 0 || (order == 0 && secondKeyId.AsSpan().SequenceCompareTo(keyId) > 0));
+            throw Unsupported();
         }
         catch (JsonException)
         {
@@ -330,8 +401,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     }
 
     /// <summary>
-    /// Determines whether another payload has the same key version and byte-identical ciphertext. Two seals of the same
-    /// plaintext are not equal, and adoption requires equality; see <see cref="CanAdoptClaimFacts"/>.
+    /// Determines whether another payload has the same segments: here, the one service segment with the same key version
+    /// and byte-identical ciphertext. Two seals of the same plaintext are not equal, and adoption requires equality; see
+    /// <see cref="CanAdoptClaimFacts"/>.
     /// </summary>
     /// <param name="other">The payload to compare.</param>
     /// <returns><see langword="true"/> when the key version and ciphertext bytes are equal.</returns>
@@ -358,9 +430,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <summary>The canonical bytes of the value, as <see cref="WriteTo"/> writes them and <see cref="ReadFrom"/> accepts.</summary>
     internal byte[] CanonicalBytes()
     {
-        ReadOnlySpan<byte> start = "{\"keyVersion\":"u8;
+        ReadOnlySpan<byte> start = "[{\"scope\":\"service\",\"keyId\":\"service\",\"keyVersion\":"u8;
         ReadOnlySpan<byte> middle = ",\"ciphertext\":\""u8;
-        ReadOnlySpan<byte> end = "\"}"u8;
+        ReadOnlySpan<byte> end = "\"}]"u8;
         Span<byte> digits = stackalloc byte[MaxKeyVersionDigits];
         bool formatted = Utf8Formatter.TryFormat(KeyVersion, digits, out int digitCount);
         Debug.Assert(formatted, "A positive int has at most MaxKeyVersionDigits digits.");
@@ -376,6 +448,43 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
         rest = rest[middle.Length..];
         Base64.EncodeToUtf8(ciphertext, rest, out _, out int written);
         end.CopyTo(rest[written..]);
+        return bytes;
+    }
+
+    /// <summary>
+    /// The frame the service segment appends to the record binding in its associated data: scope, key id, key version,
+    /// index 0 and count 1. The SQL copy of the replay facts carries the same frame, so both seals of a claim describe
+    /// their key the same way.
+    /// </summary>
+    internal static byte[] ServiceSegmentBinding(int keyVersion) =>
+        PlacementFraming.Frame("service"u8.ToArray(), "service"u8.ToArray(), BigEndian((uint)keyVersion), BigEndian(0), BigEndian(1));
+
+    // Reads a segment's scope and key id; the reader is on the segment's start token and next is one past it. Leaves
+    // next where the key version's name starts.
+    private static (byte[] Scope, byte[] KeyId) ReadSegmentKey(ref Utf8JsonReader reader, ref long next)
+    {
+        ExpectProperty(ref reader, "scope"u8, next);
+        next += QuotedNameAndColon("scope"u8);
+        Expect(reader.Read() && reader.TokenType == JsonTokenType.String && reader.TokenStartIndex == next && !reader.ValueIsEscaped);
+        long scopeLength = ValueLength(ref reader);
+        Expect(scopeLength == ServiceScope.Length && (reader.ValueTextEquals("service"u8) || reader.ValueTextEquals("subject"u8)));
+        byte[] scope = reader.HasValueSequence ? reader.ValueSequence.ToArray() : reader.ValueSpan.ToArray();
+        next += scopeLength + 3;
+
+        ExpectProperty(ref reader, "keyId"u8, next);
+        next += QuotedNameAndColon("keyId"u8);
+        Expect(reader.Read() && reader.TokenType == JsonTokenType.String && reader.TokenStartIndex == next && !reader.ValueIsEscaped);
+        long keyIdLength = ValueLength(ref reader);
+        Expect(keyIdLength is > 0 and <= MaxKeyIdLength);
+        byte[] keyId = reader.HasValueSequence ? reader.ValueSequence.ToArray() : reader.ValueSpan.ToArray();
+        next += keyIdLength + 3;
+        return (scope, keyId);
+    }
+
+    private static byte[] BigEndian(uint value)
+    {
+        byte[] bytes = new byte[sizeof(uint)];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, value);
         return bytes;
     }
 
@@ -418,4 +527,6 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     }
 
     private static InvalidDataException Malformed() => new(MalformedMessage);
+
+    private static InvalidDataException Unsupported() => new(UnsupportedMessage);
 }

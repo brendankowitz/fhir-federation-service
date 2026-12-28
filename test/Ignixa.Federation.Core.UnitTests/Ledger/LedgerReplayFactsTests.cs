@@ -160,6 +160,114 @@ public sealed class LedgerReplayFactsTests
         Should.Throw<InvalidOperationException>(() => withHash.WithClaimFactsHash(LedgerFixture.ClaimFactsHash));
     }
 
+    // KAT (may change until v1 freeze; computed independently with Python's struct over the placement framing): the image
+    // of two identities, which the encoding orders by alias, type and id.
+    private const string ImageKat =
+        "00000004494c524900000001010000000863616c6c65722d310000000675706461746500000040" + "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161" +
+        "00000040" + "62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262" +
+        "00000040" + "63636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363" +
+        "00000040" + "64646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464" +
+        "000000108d0b9e542f6c4c6f9f345e0f1b5d6a010000000400000002" +
+        "000000046b3771320000000b4f62736572766174696f6e000000026f31" +
+        "000000046b3771320000000750617469656e74000000027032";
+
+    // #152: the image a ClaimFacts payload embeds is the replay facts without the claim-facts hash, under its own magic.
+    [Fact]
+    public void TheImage_IsTheKnownAnswer_AndCarriesNoClaimFactsHash()
+    {
+        LedgerReplayFacts facts = new(
+            "caller-1", "update", new string('a', 64), new string('b', 64), new string('c', 64), new string('d', 64),
+            Guid.Parse("8d0b9e54-2f6c-4c6f-9f34-5e0f1b5d6a01"),
+            [Identity("Patient", "p2"), Identity("Observation", "o1")]);
+
+        Convert.ToHexStringLower(facts.EncodeImage()).ShouldBe(ImageKat);
+        Convert.ToHexStringLower(facts.WithClaimFactsHash(LedgerFixture.ClaimFactsHash).EncodeImage()).ShouldBe(ImageKat);
+    }
+
+    [Fact]
+    public void TheImage_IsStrict_AndRoundTripsWithoutAClaimFactsHash()
+    {
+        var fixture = new LedgerFixture();
+        byte[] image = fixture.Facts(identities: [fixture.Identities[0], Identity("Observation", "o1")]).EncodeImage();
+
+        LedgerReplayFacts decoded = LedgerReplayFacts.DecodeImage(image);
+
+        decoded.ClaimFactsHash.ShouldBeNull();
+        decoded.EncodeImage().ShouldBe(image);
+        Should.Throw<InvalidDataException>(() => LedgerReplayFacts.DecodeImage(image.AsSpan(0, image.Length - 1)));
+        Should.Throw<InvalidDataException>(() => LedgerReplayFacts.DecodeImage([.. image, 0]));
+        byte[] otherVersion = [.. image];
+        otherVersion[12].ShouldBe((byte)1, "the version byte follows the magic (4-byte length + 4 bytes) and its own 4-byte length");
+        otherVersion[12] = 2;
+        Should.Throw<InvalidDataException>(() => LedgerReplayFacts.DecodeImage(otherVersion));
+    }
+
+    // The canonical form is unique: identities out of order decode to the same facts but are not this encoding.
+    [Fact]
+    public void AnImageWithItsIdentitiesOutOfOrder_IsRefused()
+    {
+        byte[] image = Convert.FromHexString(ImageKat);
+        byte[] observation = Convert.FromHexString("000000046b3771320000000b4f62736572766174696f6e000000026f31");
+        byte[] patient = Convert.FromHexString("000000046b3771320000000750617469656e74000000027032");
+        byte[] swapped = [.. image.AsSpan(0, image.Length - observation.Length - patient.Length), .. patient, .. observation];
+
+        LedgerReplayFacts.DecodeImage(image).Identities.Count.ShouldBe(2);
+        Should.Throw<InvalidDataException>(() => LedgerReplayFacts.DecodeImage(swapped));
+    }
+
+    // The two plaintexts are separated by their magics: neither decodes as the other.
+    [Fact]
+    public void TheImageAndTheSealedFacts_DoNotDecodeAsEachOther()
+    {
+        LedgerReplayFacts facts = new LedgerFixture().Facts(claimFactsHash: LedgerFixture.ClaimFactsHash);
+
+        Should.Throw<InvalidDataException>(() => LedgerReplayFacts.Decode(facts.EncodeImage()));
+        Should.Throw<InvalidDataException>(() => LedgerReplayFacts.DecodeImage(facts.Encode()));
+    }
+
+    // #152: what a rebuild restores from the image and the Claimed record's hash encodes byte for byte as the SQL plaintext,
+    // so the rebuilt row seals the same facts the claim did.
+    [Fact]
+    public void TheImageWithTheClaimFactsHash_EncodesByteEqualToTheSealedFacts()
+    {
+        var fixture = new LedgerFixture();
+        LedgerReplayFacts admitted = fixture.Facts(identities: [fixture.Identities[0], Identity("Observation", "o1")]);
+
+        LedgerReplayFacts rebuilt = LedgerReplayFacts.DecodeImage(admitted.EncodeImage()).WithClaimFactsHash(LedgerFixture.ClaimFactsHash);
+
+        rebuilt.Encode().ShouldBe(admitted.WithClaimFactsHash(LedgerFixture.ClaimFactsHash).Encode());
+    }
+
+    // #152, design §4: the image a claim's facts carry is the SQL copy in every field but the claim-facts hash, the one
+    // excluded field. Any other difference, or a hash on the image or none on the copy, is not a match.
+    public static TheoryData<string> ImageMismatches => ["none", "fingerprint", "admission", "identities", "caller", "image hash", "copy without hash"];
+
+    [Theory]
+    [MemberData(nameof(ImageMismatches))]
+    public void AnImage_MatchesOnlyTheSealedCopyItWasTakenFrom(string change)
+    {
+        var fixture = new LedgerFixture();
+        LedgerReplayFacts copy = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash);
+        LedgerReplayFacts image = change switch
+        {
+            "fingerprint" => fixture.Facts(fingerprint: new string('f', 64)),
+            "admission" => fixture.Facts(admissionId: Guid.NewGuid()),
+            "identities" => fixture.Facts(identities: [fixture.Identities[0], Identity("Observation", "o1")]),
+            "caller" => fixture.Facts(stableCaller: "another-caller"),
+            "image hash" => fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash),
+            _ => fixture.Facts(),
+        };
+        if (change == "copy without hash")
+        {
+            copy = fixture.Facts();
+        }
+
+        image.IsImageOf(copy).ShouldBe(change == "none");
+    }
+
+    private static QualifiedIdentity Identity(string type, string id) =>
+        new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse(type), ResourceId.Parse(id));
+
     public static TheoryData<string> ProtectorFailures => ["seal", "open"];
 
     // A protector's exception can quote what it was given; it never leaves the facts. Anything but the caller's
@@ -225,6 +333,51 @@ public sealed class LedgerReplayFactsTests
     {
         Should.Throw<ArgumentOutOfRangeException>(() => new ReplayFactsEnvelope(0, [1]));
         Should.Throw<ArgumentException>(() => new ReplayFactsEnvelope(1, []));
+    }
+
+    // Addendum 11, T1: the SQL copy's associated data is its record binding (domain, L, alias, generation, epoch)
+    // followed by the same service-segment frame a claim-facts payload carries, so the key version sits in the segment
+    // part. Pinned as hex; the same bytes reach the protector on seal and open.
+    [Fact]
+    public void TheSqlCopysAssociatedData_IsTheRecordBindingThenTheServiceSegment()
+    {
+        var fixture = new LedgerFixture();
+        var protector = new CapturingProtector(keyVersion: 2);
+        ReplayFactsEnvelope envelope = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(protector, fixture.LedgerKey, fixture.Target);
+        LedgerReplayFacts.Open(protector, fixture.LedgerKey, fixture.Target, envelope);
+
+        byte[] expected =
+        [
+            .. Convert.FromHexString("0000002049676e6978612e46656465726174696f6e2f7265706c617946616374732f7631"),
+            .. Convert.FromHexString("00000040"), .. Encoding.ASCII.GetBytes(fixture.LedgerKey),
+            .. Convert.FromHexString(
+                "000000046b377132" + "00000008" + "0000000000000003" + "00000008" + "0000000000000007"
+                + "00000007" + "73657276696365" + "00000007" + "73657276696365"
+                + "00000004" + "00000002" + "00000004" + "00000000" + "00000004" + "00000001"),
+        ];
+        protector.AssociatedData.Count.ShouldBe(2);
+        protector.AssociatedData[0].ShouldBe(expected);
+        protector.AssociatedData[1].ShouldBe(expected);
+    }
+
+    // Seals by copying, and records the associated data of every call.
+    private sealed class CapturingProtector(int keyVersion) : IReplayFactProtector
+    {
+        public List<byte[]> AssociatedData { get; } = [];
+
+        public int CurrentKeyVersion => keyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData)
+        {
+            AssociatedData.Add(associatedData.ToArray());
+            return plaintext.ToArray();
+        }
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData)
+        {
+            AssociatedData.Add(associatedData.ToArray());
+            return sealedFacts.ToArray();
+        }
     }
 
     // #118 (parent): opening zeroes the plaintext buffer once the facts are decoded, as ClaimFacts does. (Sealing zeroes

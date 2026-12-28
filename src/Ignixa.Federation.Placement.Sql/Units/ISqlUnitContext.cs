@@ -19,9 +19,11 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// A provider that inserts or changes a catalog or ledger row through the unit must hold the locks for it first
 /// (<c>SqlPlacementUnitOfWork.RequireLocks</c>), including the evidence head lock of every chain it changes, and must
 /// record the effective change on the unit (<c>SqlPlacementUnitOfWork.RecordChange</c> with that head lock, or
-/// <c>RecordEffectiveChange</c> for a change the unit cannot seal yet) as soon as its write is known to have taken effect: for an
-/// insert-if-absent, when its <c>OUTPUT</c> row shows it won (a losing write is not a change). Any failure, or an outcome
-/// it cannot read, must doom the unit. Otherwise the unit would commit the row as a unit with no effective change,
+/// <c>RecordEffectiveChange</c> for a change the unit cannot seal yet) by one of two rules, depending on where its write can
+/// lose. A write decided under the held locks records after its locked read decides to write and before the statement
+/// runs. A compare-and-set or insert-if-absent that can lose at execution records only after its <c>OUTPUT</c> row
+/// confirms the win. Either way a decided loss records nothing, and any failure after recording, or an outcome it cannot
+/// read, must doom the unit. Otherwise the unit would commit the row as a unit with no effective change,
 /// without evidence or a seal. The unit cannot detect a forgotten record: the runtime identity has no grant to read the transaction's log
 /// usage (<c>sys.dm_tran_database_transactions</c>), so this, like never ending the transaction, is a provider
 /// obligation.

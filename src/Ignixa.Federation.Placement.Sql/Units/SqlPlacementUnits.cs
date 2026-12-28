@@ -151,21 +151,11 @@ internal sealed class SqlPlacementUnits
     /// Runs one evidence store call bounded by <see cref="EvidenceTimeout"/>. A call still running then is abandoned,
     /// whether or not the store honours cancellation, and reported as <see cref="PlacementUnavailableException"/>. Only a
     /// returned task is bounded (see <see cref="IEvidenceWriter"/>); the
-    /// caller's own cancellation propagates as <see cref="OperationCanceledException"/>.
+    /// caller's own cancellation propagates as <see cref="OperationCanceledException"/>. An abandoned call is observed, so
+    /// a late fault never surfaces as an unobserved task exception (<see cref="BoundedEvidenceCall"/>).
     /// </summary>
-    internal async Task<T> BoundedAsync<T>(Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken)
-    {
-        using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        bound.CancelAfter(EvidenceTimeout);
-        try
-        {
-            return await call(bound.Token).WaitAsync(bound.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PlacementUnavailableException();
-        }
-    }
+    internal Task<T> BoundedAsync<T>(Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken) =>
+        BoundedEvidenceCall.RunAsync(call, EvidenceTimeout, cancellationToken);
 
     /// <summary>Gets the single-attempt settler: the runner's settle delegate and each sealed commit's own settlement.</summary>
     internal SqlAttemptSettler Settler { get; }

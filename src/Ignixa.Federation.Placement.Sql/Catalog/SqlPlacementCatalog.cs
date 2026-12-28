@@ -509,8 +509,10 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
             new IdentityRecord(target, key, epoch, IdentityState.Reserved, owner),
             new IdentityRecord(sentinel, key, epoch, IdentityState.Reserved, owner));
 
-        // Decided to write: record first, so no row this reservation writes can reach a commit unrecorded.
+        // Decided to write: record first, so no row this reservation writes can reach a commit unrecorded. The pair is
+        // recorded with the change, so the unit's freeze-time match (Addendum 9 R3) sees every pair the unit reserved.
         unit.RecordEffectiveChange();
+        unit.RecordReservedCreate(reserved);
         var reservedTarget = new Target(target.ShardAlias, 1, epoch);
         unit.RecordChange(new UnitChange(EvidenceStream.Placement, _keys.ProtectRecordKey(targetChain), 1, EvidenceTransitions.Reserved, reservedTarget, NoFacts, targetHead));
         unit.RecordChange(new UnitChange(EvidenceStream.Placement, _keys.ProtectRecordKey(sentinelChain), 1, EvidenceTransitions.Reserved, reservedTarget, NoFacts, sentinelHead));

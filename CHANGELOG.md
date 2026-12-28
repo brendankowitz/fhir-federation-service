@@ -24,7 +24,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   key revoked while its key file is absent, and a revoke-all covering no current key) or the record, no later read,
   outage or restore makes the key acceptable there, and it is recorded for restarts. Record writes come after the ring's
   own work under one per-check budget, entries are flushed to disk before their rename, and at most two record calls are
-  ever outstanding.
+  ever outstanding. One bad file never makes a replica forget a revocation: every record file is read, a name is judged
+  before its file is touched (a file that can't be inspected is honoured from its name), and a ring read that fails
+  still refuses and records every revocation it found.
+- **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
+  `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
+  same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
+  caller has already read the manifest back) and `EvidenceFormat` no longer lists deleting an evidence blob as an
+  erasure mechanism: evidence is WORM, so only crypto-shredding of key segments erases.
 - **Caller signing-key refresh metrics and alerts (#133).** Each replica exports
   `federation.caller_signing.refresh_failures`, one per failed fetch of the authority's discovery document or JWKS, from
   zero, and `federation.caller_signing.last_success`, the time of its last successful fetch. `FederationCallerSigningRefreshFailing`
@@ -249,13 +256,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   once per attempt as the payload of the claim's `ClaimFacts` evidence record, under associated data that excludes the
   record's time and fact strings. `LedgerIntent.Create` takes them, `LedgerReplayFacts` carries `ClaimFactsHash`, and a
   restored `LedgerRecord` exposes them. A claim spends two counted encryptions per body run, appends `ClaimFacts` before
-  `Claimed`, and a read requires the stored ciphertext's hash to match both `Claimed` and the replay facts, or it is 503.
+  `Claimed`, and a read requires the stored payload hash to match both `Claimed` and the replay facts, or it is 503.
   Creates stay refused before any encryption. `ReplayFactSealing` takes a `refillTimeout`: the shared refill's own deadline.
   Every ledger read feeding a replay is `READCOMMITTEDLOCK`, so a claim in flight is waited for (bounded by the command
-  timeout, then 503), never read as absent, and the ledger refuses `Command Timeout=0`. The ledger's read connection
+  timeout, then 503), never read as absent, and every command sets its own timeout, so a connection string's
+  `Command Timeout` (`0` included) is never used. The ledger's read connection
   never enlists and is closed before any evidence read. A read requires the Claimed record's admission, fingerprint,
   caller scope, grant digest, interaction kind and target, and the ClaimFacts record's target, to match the replay facts
-  and the row; any difference is 503. A claim cannot yet be rebuilt from sealed evidence alone if SQL is lost (#152).
+  and the row; any difference is 503. Since #152 (below), a claim can be rebuilt from its sealed evidence alone if SQL is lost.
   `SqlMutationLedger` takes an `evidenceTimeout` (default 30 s) bounding each evidence read once the store returns its
   task (`IEvidenceWriter` implementations must return promptly, never block first); an abandoned read is observed. Only
   the caller's cancellation is cancellation, anything else (a protector cancelling itself included) is 503. `ClaimFacts`
@@ -269,6 +277,77 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   cancellation propagates, any other cancellation and SqlClient's failures are 503 (SqlClient's at
   `PlacementSqlBoundary`), anything else passes through. A decoded claim-facts list count above 1,000 is refused before
   its items are parsed.
+- **Core: the catalog range and create pairs (vNext A3.3c-1; public; catalog commits still refused).**
+  `EvidenceManifest.CatalogMutations` is the manifest's Placement-stream members, n, derived from the manifest;
+  `CommitSeal.FromCommitted` builds the seal only when a committed range covers exactly them, and the SQL settler uses it,
+  so any other range leaves the attempt pending. `ReservationOwners.OfLedgerEntry` derives a ledger entry's reservation
+  owner, and `CreatePairs.MatchAtFreeze` matches a unit's reserved create pairs to its winning claims at freeze (Addendum 9
+  R3); a SQL unit aborts with 503 on a mismatch.
+- **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
+  `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
+  row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same
+  call through `[placement].[AdvanceCatalogCounter]`, so no committed attempt can be given a range. It returns the
+  attempt's sequence and first version as `OUTPUT` parameters, reads the row back, and refuses 51011-51015 and every
+  refusal of the advance. **Grant change:** the runtime gets `EXECUTE` on `[placement].[InsertAttempt]` and loses `INSERT`
+  on `[unit].[Attempt]` and `EXECUTE` on the advance, and must never hold `ALTER` or `CONTROL` on a `[unit]` or `[placement]` table.
+  Upgrade offline: drain writers, migrate, grant and revoke together, then start writers. An old build refuses the
+  migrated database (`Ahead`), so rolling back after migration needs a compatible forward fix or a planned database
+  restore and recovery, not a redeploy of the previous build (see
+  [placement-sql](docs/vnext/placement-sql.md#permission-sets); #167 tracks the write-activation check). A unit now
+  inserts its attempt through the procedure with n from its manifest, holding C from that insert through COMMIT, and the
+  catalog commit refusal moves to just before COMMIT: a refused catalog unit leaves orphan evidence, noncanonical, and
+  consumes no version on the verified schema, which has no DML triggers (the procedures' read-backs are defense in depth
+  against triggers, not a guarantee; `VerifyAsync` reports any trigger as schema drift). A unit with an effective change
+  but no evidence is refused at freeze. The embedded schema
+  manifest is regenerated for the migration.
+- **Placement SQL: the catalog advance procedure (vNext A3.3c-1; catalog commits still refused).** Migration
+  `placement/0003_advance_catalog_counter` adds `[placement].[AdvanceCatalogCounter]`, the runtime's only way to advance
+  `[placement].[CatalogCounter]` or change an attempt's catalog range, inside a unit's transaction, in one round trip,
+  returning the first version in its `@catalogFirst` OUTPUT parameter, never as a result set (a caller uses
+  `ExecuteNonQuery`, treats `NULL` as a failure and ignores any result set a trigger returns)
+  (the runtime's `INSERT` on `[unit].[Attempt]` can still set a range; an insert procedure that fixes 0 and `NULL`,
+  A3.3c-2, must replace it before the catalog commit refusal lifts). It refuses a call outside a transaction, a count
+  below 1, a missing counter row and an attempt that is missing, sealed or already has a range, and reads back the
+  counter and the range after both writes, with locking reads, before it trusts its `OUTPUT` (an `INSTEAD OF` trigger can
+  make `OUTPUT` report an update that never happened, and a trigger on the attempt could move the counter); any refusal
+  or difference rolls the whole transaction back. A committed but unsealed ledger-only attempt cannot be told apart from
+  a fresh one, so it is not refused; the procedure is serialized against settlement, which now reads the attempt's range
+  with an update lock held through its seal insert, so an advance waits and then refuses the sealed attempt. **New grant:** the runtime needs `EXECUTE` on the procedure, and still no `UPDATE` on the
+  counter or the attempt's range; `[placement]` and `[unit]` must keep one owner (`dbo`). No unit calls it until A3.3c-2.
+  The embedded schema manifest is regenerated for it. A unit's evidence call abandoned at its bound is now observed, so
+  a late fault never surfaces as an unobserved task exception; the unit and the ledger's evidence reads share one
+  bounded evidence-call helper. The catalog now records each create pair it reserves, so the unit's freeze-time match sees
+  it; no create claim can be won yet, so a unit with a reservation is refused at that match. A ledger claim in a unit of another key lineage is documented as what it is since #154,
+  a foreign unit (`ArgumentException`, not doomed).
+- **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
+  claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
+  `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,
+  public) restores a `Claimed` update or delete claim from the unit's verified manifest and seal and the claim's two
+  records, with no SQL, no I/O and no encryption. It checks the seal and membership, genesis, activation, unit binding
+  and target, `claimFactsHash`, the canonical admission, both record keys (rebuilt from the image, which gives L), both
+  records' common ledger facts and the manifest's lock coverage, then finishes through `LedgerRecord.Restore` at version 0. Any
+  disagreement is a payload-free 503. So is an opener or key protector that cancels its own work during a rebuild, which
+  takes no token: the cancellation is never the caller's, and it leaves no message or inner exception. The claim-facts
+  associated data binds the activation instead of L, because a
+  rebuild cannot know L before opening; the record key fixes L instead. `ClaimFacts.Seal` takes the activation and the
+  replay facts whose image it embeds, and `ClaimFacts.Open` takes the activation and returns the claim facts with the
+  image. The ledger's derivations (`ClaimEvidence`: frame, record keys, chains, `ClaimLocks`) and `ClaimedFactNames`
+  move into Core, where `SqlMutationLedger` uses them. A read also requires the embedded image to match the row's
+  replay facts (`LedgerReplayFacts.IsImageOf`, public). `EvidenceRecord.CanAdopt` never adopts a record, stored or
+  candidate, in either stream, without a nonempty `unitBinding` (`EvidenceRecord.UnitBindingFact`), nor a ledger record
+  that lacks a common ledger fact (fingerprint, caller scope hash, grant digest, interaction kind).
+  **The v1 payload shape changes (no production evidence exists):** `protectedPayload` is an array of segments
+  (`scope`, `keyId`, `keyVersion`, `ciphertext`; addendum 11) instead of a two-member object. This build writes and
+  reads only one `service` segment and refuses a reserved `subject` segment or any other profile as unsupported.
+  `claimFactsHash` is the SHA-256 of the whole canonical payload, not of the ciphertext alone. Each segment's
+  associated data appends its frame (scope, key id, key version, index, count), and so does the SQL copy of the replay
+  facts (no schema change). A claim still spends two counted encryptions, one per segment of each copy (SQL and
+  evidence). The erasure gate (Unapproved by default) and its enforcement belong to the admission and recovery PRs.
+  A SQL container test now proves the acceptance end to end: an update and a delete are claimed and sealed through
+  `SqlMutationLedger`, every row each claim inserted is deleted (the encryption counter it advances and the activation
+  it reads remain), and each rebuilds from the evidence store's bytes and the protector to the same encoded replay
+  facts, claim facts, L, identity keys and locks.
+  See [Claim facts](docs/vnext/write-placement.md#claim-facts).
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
@@ -308,14 +387,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   unchanged. The record's content hash covers the
   ciphertext and key version. The payload is sealed once, before the freeze, and every retry within the attempt
   writes those frozen bytes; resealing requires a new attempt. The `Claimed` record's `claimFactsHash` is the SHA-256
-  of the frozen `ClaimFacts` draft's ciphertext, and the unit checks that equality before the first append. The SQL unit carries the payload the
+  of the frozen `ClaimFacts` draft's canonical payload, and the unit checks that equality before the first append. The SQL unit carries the payload the
   provider registered on its `UnitChange` through `Bind` to the appended record, refusing a draft whose payload differs
   byte for byte, and its read-back of each durable record compares the payload bytes too, never decrypting. In
   addition to every condition of the general adoption rule, `ProtectedPayload.CanAdoptClaimFacts` lets the payload of
   an existing blob adopt after a create-only conflict only when it equals the candidate (the same key version and
-  byte-identical ciphertext) and its ciphertext's SHA-256 matches the expected hash; differing ciphertexts never adopt,
+  byte-identical ciphertext) and the SHA-256 of its canonical payload matches the expected hash; differing ciphertexts never adopt,
   adoption decrypts nothing, and the stored bytes and receipt are kept. The writer takes the expected hash
-  from the candidate it is appending (`record.Payload.ComputeCiphertextHash()`), which equals the frozen `Claimed`
+  from the candidate it is appending (`record.Payload.ComputePayloadHash()`), which equals the frozen `Claimed`
   draft's `claimFactsHash`, so
   a resealed candidate never adopts a frozen blob. A resealed candidate that is created would break the binding to
   `Claimed`, which is why resealing within an attempt is forbidden; replay refuses that mismatch. Evidence format v1

@@ -28,8 +28,11 @@ public sealed class SealEqualityTests
         first.Seal.Range.GetHashCode().ShouldBe(second.Seal.Range.GetHashCode());
     }
 
+    // The unit-binding and mutation variants change the manifest, so its content hash, which the seal binds; they show that
+    // seals of different manifest content are unequal, not that each manifest field takes part on its own. The range
+    // variant keeps the manifest and changes only the sealed range.
     [Fact]
-    public void Equality_EachComponentParticipates()
+    public void Equality_SealsOfDifferentManifestContentOrRange_AreUnequal()
     {
         SealReceipt baseline = Build();
         SealReceipt[] variants =
@@ -37,20 +40,29 @@ public sealed class SealEqualityTests
             Build(unitBinding: OtherHash),
             Build(first: 12),
             Build(mutationHash: OtherHash),
-            Build(contentHash: OtherHash),
         ];
 
         foreach (SealReceipt variant in variants)
         {
+            variant.Seal.ShouldNotBe(baseline.Seal);
             variant.ShouldNotBe(baseline);
             baseline.Equals(variant).ShouldBeFalse();
         }
 
-        variants[0].Seal.ShouldNotBe(baseline.Seal);
-        variants[1].Seal.ShouldNotBe(baseline.Seal);
-        variants[2].Seal.ShouldNotBe(baseline.Seal);
-        variants[3].Seal.ShouldBe(baseline.Seal);
         baseline.Seal.Equals(null).ShouldBeFalse();
+    }
+
+    // Both receipts hold the same seal, which encodes to identical bytes; only the content hash each receipt reports differs.
+    // That reported hash is not part of the seal, so it alone makes the receipts unequal.
+    [Fact]
+    public void Equality_SealReceiptsReportingDifferentHashesOfIdenticallyEncodedSeals_AreUnequal_WhileSealsAreEqual()
+    {
+        SealReceipt baseline = Build();
+        SealReceipt misreported = Build(contentHash: OtherHash);
+
+        misreported.Seal.ShouldBe(baseline.Seal);
+        misreported.ShouldNotBe(baseline);
+        baseline.Equals(misreported).ShouldBeFalse();
     }
 
     [Fact]
@@ -67,8 +79,7 @@ public sealed class SealEqualityTests
         two.ShouldNotBe(three);
     }
 
-    // A manifest receipt differs only with the manifest, so that variant changes the unit binding, which no other
-    // component of the seal reflects.
+    // A manifest receipt differs only with the manifest; every manifest variant here changes its content hash too.
     private static SealReceipt Build(string? unitBinding = null, long first = 11, string? mutationHash = null, string? contentHash = null)
     {
         EvidenceReceipt one = Member(1, mutationHash ?? Hash);

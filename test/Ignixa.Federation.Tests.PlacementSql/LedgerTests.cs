@@ -1286,8 +1286,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     public static TheoryData<string> ClaimFactsDisagreements => ["a ClaimFacts receipt naming other bytes", "an unreadable ClaimFacts record", "another ciphertext than Claimed names", "a pair the replay facts do not name"];
 
-    // #118: replay requires two agreements, each 503: SHA-256(stored ciphertext) == Claimed.claimFactsHash, and that equals
-    // the sealed replay facts' hash. The replacement ciphertexts here authenticate, so only the agreements refuse them.
+    // #118: replay requires two agreements, each 503: SHA-256(stored payload) == Claimed.claimFactsHash, and that equals
+    // the sealed replay facts' hash. The replacement payloads here authenticate, so only the agreements refuse them.
     [Theory]
     [MemberData(nameof(ClaimFactsDisagreements))]
     public async Task AReadWhoseClaimFactsDisagree_Is503(string disagreement)
@@ -1298,7 +1298,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), intent)).ShouldBeTrue();
         PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, fixture.Interaction, fixture.Token);
         string claimFactsKey = LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, frame));
-        ProtectedPayload other = intent.ClaimFacts.Seal(Facts, claimFactsKey, fixture.LedgerKey);
+        ProtectedPayload other = intent.ClaimFacts.Seal(Facts, claimFactsKey, UnitActivation, intent.Facts);
         DurableEvidenceStore store = StoreFor(db.ConnectionString);
         IEvidenceWriter evidence = disagreement switch
         {
@@ -1307,7 +1307,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "a pair the replay facts do not name" => new ReplacingEvidence(store, record => record.Transition switch
             {
                 EvidenceTransitions.ClaimFacts => WithPayload(record, other),
-                EvidenceTransitions.Claimed => WithFact(record, "claimFactsHash", other.ComputeCiphertextHash()),
+                EvidenceTransitions.Claimed => WithFact(record, "claimFactsHash", other.ComputePayloadHash()),
                 _ => record,
             }),
             _ => store,
@@ -1418,7 +1418,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
             GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
-            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
             GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];

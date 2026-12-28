@@ -64,6 +64,51 @@ public sealed class SqlPlacementUnitsStartupTests
         await Should.ThrowAsync<OperationCanceledException>(() => call);
     }
 
+    // A3.3c-1: a call abandoned at the bound that faults afterwards is still observed, so its fault never surfaces as an
+    // UnobservedTaskException once the task is collected (as for the ledger's bounded read).
+    [Fact]
+    public async Task AnEvidenceCallThatFaultsAfterTheBound_LeavesNoUnobservedException()
+    {
+        string marker = Guid.NewGuid().ToString("N");
+        int unobserved = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            if (e.Exception.InnerExceptions.Any(inner => inner.Message == marker))
+            {
+                Interlocked.Increment(ref unobserved);
+            }
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            await AbandonALateFaultingCallAsync(marker);
+
+            // The abandoned call's continuations can resume this method inline, under the helper's frame; yield first, so
+            // nothing on the stack keeps the faulted call alive for the collection.
+            await Task.Yield();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+
+        unobserved.ShouldBe(0);
+    }
+
+    // In its own method, so nothing on the test's stack keeps the abandoned call alive for the collection above.
+    private static async Task AbandonALateFaultingCallAsync(string marker)
+    {
+        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMilliseconds(50));
+        var late = new TaskCompletionSource<int>();
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.BoundedAsync(_ => late.Task, TestContext.Current.CancellationToken));
+        late.SetException(new InvalidOperationException(marker));
+    }
+
     [Theory]
     [InlineData(0L)]
     [InlineData(-1L)]

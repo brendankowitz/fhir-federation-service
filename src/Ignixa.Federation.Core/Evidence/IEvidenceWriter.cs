@@ -24,7 +24,7 @@ namespace Ignixa.Federation.Core.Evidence;
 /// the current writing activation. Each proof reference and attributed ledger receipt must carry its origin
 /// activation, either the current activation or a predecessor in its verified activation lineage. The unit also
 /// checks that the frozen <see cref="EvidenceTransitions.Claimed"/> draft's <c>claimFactsHash</c> equals the frozen
-/// <see cref="EvidenceTransitions.ClaimFacts"/> draft's <see cref="ProtectedPayload.ComputeCiphertextHash"/>.
+/// <see cref="EvidenceTransitions.ClaimFacts"/> draft's <see cref="ProtectedPayload.ComputePayloadHash"/>.
 /// Missing or mismatched required caller evidence or conflicting derived values doom the unit with
 /// <see cref="ArgumentException"/>. All such errors are rejected before this writer is called except a conflict
 /// with the audit receipt bound into an attestation-backed <c>Resolved</c>. The unit checks the proof reference
@@ -58,10 +58,10 @@ namespace Ignixa.Federation.Core.Evidence;
 /// every retry within the attempt writes those frozen bytes, and resealing requires a new attempt. In addition to every
 /// condition of the general adoption rule above, the payload adopts only when
 /// <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it: the stored payload must equal the candidate (the same
-/// key version and byte-identical ciphertext) and the stored ciphertext's SHA-256 (lowercase hex) must equal the
-/// expected hash. Otherwise the conflict is refused; differing ciphertexts never adopt, whatever they decrypt to, and
+/// segments, key versions and byte-identical ciphertext) and the SHA-256 (lowercase hex) of the stored canonical
+/// payload must equal the expected hash. Otherwise the conflict is refused; differing ciphertexts never adopt, whatever they decrypt to, and
 /// adoption decrypts nothing. The writer receives only the record, so it takes the expected hash from the candidate it
-/// is appending, <c>record.Payload.ComputeCiphertextHash()</c>. The candidate is the frozen
+/// is appending, <c>record.Payload.ComputePayloadHash()</c>. The candidate is the frozen
 /// <see cref="EvidenceTransitions.ClaimFacts"/> draft, so that hash equals the frozen
 /// <see cref="EvidenceTransitions.Claimed"/> draft's <c>claimFactsHash</c>, which the unit checked before the first
 /// append. It is never computed from the stored blob and never read from a stored <c>Claimed</c> record, which a crash
@@ -109,6 +109,18 @@ public interface IEvidenceWriter
     /// After confirmed COMMIT only, creates seal.json or adopts an identical activation, attempt, manifest
     /// name/hash, range and ordered mutation map. Returns the verified durable seal receipt.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Precondition: the caller has already read <paramref name="seal"/>'s manifest back from the store and verified it.
+    /// Commit reads the manifest back before sending COMMIT, and settlement reads and verifies it before it seals.
+    /// </para>
+    /// <para>
+    /// The writer does not re-read the manifest, so a seal for a manifest that is missing or different is the caller's
+    /// fault, not something this method detects. The precondition is enough because a <see cref="CommitSeal"/> cannot
+    /// exist unless its manifest receipt is the hash of its manifest, and the store's WORM immutability keeps the manifest
+    /// from changing afterwards.
+    /// </para>
+    /// </remarks>
     Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default);
 
     /// <summary>
