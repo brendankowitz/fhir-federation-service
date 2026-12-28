@@ -19,7 +19,7 @@ A script lives at `src/Ignixa.Federation.Placement.Sql/Migrations/{set}/{NNNN}_{
 | Set | Owner | Contents |
 |---|---|---|
 | `control` | Linden | `0001_control_schema` creates the schema `control`; `0002_schema_migration` creates the history table `[control].[SchemaMigration]`. |
-| `unit` | Rowan | `0001_unit_schema` creates the schema `unit`; `0002_activation` creates `[unit].[Activation]`, the single activation row (activation ID, database name, gate state, published watermark, identity-key lineage ID). |
+| `unit` | Rowan | `0001_unit_schema` creates the schema `unit`; `0002_activation` creates `[unit].[Activation]`, the single activation row (activation ID, database name, gate state, published watermark, identity-key lineage ID); `0003_attempt_tables` creates the commit bookkeeping tables (A3.3a); `0004_activation_gate` (A3.4a) adds the gate's version, pins, seal key floor, recovery, approval and incarnation columns and `CK_Activation_Open` to the activation row, creates `[unit].[GateTransition]` (insert-only gate history) and `[unit].[Publication]` (the published watermark, created empty), and closes an `Open` activation (see [Upgrading to the activation gate](#upgrading-to-the-activation-gate-a34a)). |
 | `ledger` | Rowan | `0001_ledger_schema` creates the schema `ledger`; `0002_intent` creates `[ledger].[Intent]` (one row per ledger key L: state, admission ID, pinned target, sealed replay facts and their key version, row version) and `[ledger].[OperationIdentity]` (the frozen operation identity keys, indexed by identity). |
 | `placement` | Linden | `0001_placement_schema` creates the schema `placement`; `0002_catalog` creates the placement catalog (A3.3b): `[placement].[Assignment]` (one row per placement key: shard, placement epoch, version), `[placement].[Identity]` (one row per exact shard, type and id: the key it was placed by, its epoch, state and reservation owner), `[placement].[CreatePair]` (each reserved create's target, sentinel and provisional expected owner) and `[placement].[CatalogCounter]` (the single committed catalog version base, at 0); `0003_advance_catalog_counter` creates `[placement].[AdvanceCatalogCounter]` (A3.3c-1), the only way to advance the counter or change an attempt's catalog range; `0004_insert_attempt` creates `[placement].[InsertAttempt]` (A3.3c-2a), the runtime's only way to insert an attempt, which allocates its range in the same call. |
 
@@ -60,6 +60,8 @@ In every case where the *script* ended the runner's transaction, nothing is reco
 The body of a `CREATE PROCEDURE`, `ALTER PROCEDURE` or `CREATE OR ALTER PROCEDURE` is exempt: a procedure runs later in its caller's transaction and may manage it, which the ledger's procedures need. Calls inside the body are allowed too, since defining a procedure runs nothing; the refusal falls on the script that calls it, so `EXEC(N'CREATE PROCEDURE [demo].[P] AS COMMIT;'); EXEC [demo].[P];` is refused at the call, and a later script's `EXEC [demo].[P];` is refused in that script. A trigger's body is still walked after the trigger is refused, so a `COMMIT` in it is reported as well; a function cannot contain transaction control at all. Every set's scripts, including the ledger set's, must pass this gate.
 
 The gate checks only the migration scripts. A trigger or procedure that exists outside them (created by hand, or by another tool) is out of its scope; if one ends the runner's transaction during a migration, the runtime check is the second line: a procedure call that changes the count raises error 266, which the runner converts to `ScriptChangedSession`; a trigger that changes it raises error 3609 and aborts the batch, which surfaces as a plain `SqlException`; and either one that commits and begins again is caught by the transaction id. All of these are detection after the fact, with the work possibly committed.
+
+**The GateState literal gate (A3.4a).** `GateStateLiteralGate`, beside it, keeps every migration script from opening the activation gate: any value a script assigns or inserts into a column named `GateState` must be the literal `'Closed'` (or `N'Closed'`, optionally in parentheses). `GateStateLiteralGateTests` runs it on every embedded script, read by the runner's loader without the schema manifest, so it reports before a migration pull request's manifest is regenerated. Unlike the transaction gate it walks every body, procedures, triggers and functions included, at top level and inside an `EXEC` or `sp_executesql` literal, and it matches the column by its last name part ignoring case, on any table, alias, table variable or common table expression. It checks `UPDATE … SET` and a `MERGE`'s `UPDATE SET` (including `SET @v = GateState = …` and compound assignment), `INSERT` and a `MERGE`'s `INSERT` (every `VALUES` row, or a single `SELECT` list), `OUTPUT … INTO`, column `DEFAULT`s (inline, named, or added `FOR [GateState]`) and a computed `GateState`. It refuses anything it cannot resolve to the literal: a variable or parameter, any expression, `DEFAULT`, `SELECT *`, a `UNION`, `INSERT … EXEC`, an `INSERT` or `OUTPUT … INTO` with no column list (except `DEFAULT VALUES`, whose defaults are checked), and dynamic SQL that is not a single literal, procedure bodies included. It does not follow a `GateState` renamed through a view, a common table expression's column list or a derived table's alias; `CK_Activation_Open` and the grants are the guards there. There is no exception for a reopen: A3.4c adds one, named, for its reopen procedure.
 
 ### History
 
@@ -115,7 +117,8 @@ The runtime identity's grants are exactly what its code uses; each slice that ad
 |---|---|---|
 | `[control].[SchemaMigration]` | `SELECT` | `VerifyAsync` |
 | Schemas `[control]`, `[unit]`, `[ledger]` and `[placement]` | `VIEW DEFINITION`, on each schema and never database-wide | `VerifyAsync`: the exact-comparison rule and the shape check read the objects in these schemas; no object-level `DENY` may hide any of them (see [Identities and grants](#identities-and-grants)). It grants no access to data. |
-| `[unit].[Activation]` | `SELECT` | The unit of work's shared fence F and its activation check (A3.2). `UPDATE` for the gate and the published watermark arrives with A3.3. |
+| `[unit].[Activation]` | `SELECT` | The unit of work's shared fence F and its activation check (A3.2). Unchanged by A3.4a: the runtime never writes the gate, the pins, the floor, the recovery or the approval. |
+| `[unit].[GateTransition]`, `[unit].[Publication]` | none | A3.4a: the gate's history and the published watermark. The runtime holds nothing on either; see the A3.4a gate tables below. |
 | `[ledger].[Intent]` | `SELECT`, `INSERT` | The ledger's claim (insert `Claimed` if L has no row) and read by L. A3.3 onward adds `UPDATE` for transitions; nothing ever deletes. |
 | `[ledger].[OperationIdentity]` | `SELECT`, `INSERT` | The frozen barrier, written with the claim and read with the record. Never updated or deleted. |
 | `[unit].[Attempt]` | `SELECT` | A3.3a: one row per committed attempt (its existence means SQL committed); never deleted. Since A3.3c-2a the runtime inserts it only through `EXECUTE` on `[placement].[InsertAttempt]`, which fixes the range at insert (0 and `NULL`, or the range it allocates in the same call), and holds no `INSERT` on the table. |
@@ -155,6 +158,16 @@ GRANT SELECT, INSERT ON OBJECT::[placement].[CreatePair] TO [runtime];
 GRANT SELECT ON OBJECT::[placement].[CatalogCounter] TO [runtime];
 GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [runtime];
 ```
+
+**A3.4a gate tables: no runtime grant.** `unit/0004_activation_gate` adds no runtime grant and changes none: the runtime keeps `SELECT` on `[unit].[Activation]` and holds nothing on `[unit].[GateTransition]` or `[unit].[Publication]`. `LedgerTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml` refuses it a read of either and every `INSERT`, `UPDATE` and `DELETE` on them, and an `UPDATE` of the gate's columns. The only DML on the gate tables in A3.4a-1 is the script's own close, run by the migrator (`db_owner`). Only procedures will write them; no non-migrator identity gets `INSERT`, `UPDATE` or `DELETE` on a gate table. The grants that come with those procedures are forthcoming, each with its pull request, and are not in the script above:
+
+| Identity | Forthcoming grant | Arrives with |
+|---|---|---|
+| recovery (a separate principal) | `SELECT` on `[unit].[Activation]`, `[unit].[GateTransition]` (the `TransitionId` lookup) and `[unit].[Publication]` (the required watermark); `EXECUTE` on the bootstrap, close, re-key, re-pin and seal key floor procedures and on `[placement].[RaiseCatalogCounter]` | A3.4a-2 to A3.4a-4 |
+| publisher (a separate principal) | `EXECUTE` on `[unit].[AdvancePublication]`, which takes shared F itself and reaches the tables by ownership chaining | A3.4a-5 |
+| runtime | none on any of these procedures or gate tables beyond today's `SELECT` on `[unit].[Activation]` | — |
+
+The runtime, recovery and publisher identities must be distinct principals. A write activation must refuse a runtime that holds `EXECUTE` on any A3.4a procedure or any write on `[unit].[GateTransition]` or `[unit].[Publication]` ([#167](https://github.com/brendankowitz/fhir-federation-service/issues/167)); A3.4c's reopen runs that check. The new tables are in `[unit]`, so the supported boundary below (no DML trigger on any `[unit]` or `[placement]` table) covers them.
 
 **Provider requirement: never `DELAYED_DURABILITY = FORCED` (#141).** Forced delayed durability acknowledges commits before their log is on disk, so a crash can lose encryption counts already used and unit commits already acted on. `VerifyAsync` and the migrator refuse it (`DelayedDurabilityForced`). Because the setting can change while the server runs, the unit's fence check F and the counter's reservation also refuse it (503), each reading `sys.databases.delayed_durability` for `DB_ID()` in a statement it already sends, on the same connection: F adds a scalar subquery column to its activation read, and the reservation's `UPDATE` adds an `EXISTS` predicate while its closing read joins the same row. Per unit that is no extra statement or round trip, only one catalog row lookup; per reservation, two. `DISABLED` (the default) and `ALLOWED` are accepted: `ALLOWED` only lets a transaction opt in, and no placement statement or commit does. If the setting was ever FORCED while the ledger was in use, treat it as a possible loss of counter commits and retire every key version that could have sealed anything meanwhile (the rule below, and [write placement](write-placement.md#watermarks-and-lossy-restore)). If a crash or failover also occurred while it was FORCED, and that loss cannot be ruled out, unit and ledger commits may be lost too: the gate stays closed until suspected-placement-loss recovery (A3.4c) has run and the keys are retired, so until A3.4c exists, writes stay off.
 
@@ -309,6 +322,26 @@ An older binary refuses a database that is ahead of it (`Ahead`), and a newer bi
 3. start the new version, which verifies with the runtime identity before it serves.
 
 P1a has no rolling-upgrade support. Never migrate on host startup.
+
+### Upgrading to the activation gate (A3.4a)
+
+`unit/0004_activation_gate` closes the gate, and **a migrated database stays `Closed` until A3.4c**. Its activation row has no pins, seal key floor, incarnation or approval, and `CK_Activation_Open` refuses `Open` without them, so no A3.4a path can reopen it: reopening needs A3.4c's evidenced recovery and approval. While it is closed, every unit's fence F refuses with the payload-free 503, so no placement write, read or settlement runs. Writes are off today, so this closes nothing in use.
+
+What the script does to the row it finds, in the script's one transaction with its history row:
+
+- **`Open`:** sets `Closed` and `GateVersion` to 1 (0 + 1), and inserts one `[unit].[GateTransition]` row of kind `MigrationClose` carrying the activation, with no recovery and no evidence digest. Every other column keeps its value; `PublishedWatermark` now means the reconciled prefix.
+- **Already `Closed`:** unchanged, `GateVersion` 0, and no transition row: the gate does not move.
+- **No row:** no row and no transition. The activation is later bootstrapped `Closed` by the recovery identity (A3.4a-2).
+
+`[unit].[Publication]` is created empty either way, and `CK_Activation_Open` is added `WITH CHECK` after the close, so it validates the closed row. The first `ALTER` holds a schema-modification lock on `[unit].[Activation]` to the end of the script, which excludes every unit's shared F.
+
+Upgrade offline:
+
+1. Drain and stop every writer and every unit (no transaction holds F). If one is missed, the script waits at most `StatementLockTimeout` for its lock and then rolls back with nothing changed.
+2. Migrate with the migrator identity. There is no grant to add or revoke: the runtime keeps exactly its grants (see [Permission sets](#permission-sets)).
+3. Verify with the runtime identity, then start the new build. Every unit is refused with 503 until A3.4c reopens the gate.
+
+An older build refuses the migrated database (`Ahead`: its history holds `unit/0004`), so redeploying the previous build is not a rollback, and nothing reopens the gate in between.
 
 ## Running the tests
 

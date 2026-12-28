@@ -9,6 +9,16 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Placement.Sql: the activation gate's schema, closed on upgrade (vNext A3.4a-1).** `unit/0004_activation_gate` adds
+  the gate version, the global pins, the seal key floor, the active recovery and phase, the approval and the incarnation
+  to `[unit].[Activation]`, and creates the insert-only `[unit].[GateTransition]` history and an empty
+  `[unit].[Publication]`. It closes an `Open` activation (`GateVersion` + 1, one `MigrationClose` transition), leaves a
+  `Closed` one and an empty table unchanged, and adds `CK_Activation_Open`, which refuses `Open` without every pin, the
+  floor, the incarnation and a live approval, or with a recovery active. **A migrated database stays `Closed` until
+  A3.4c**; upgrade offline, with writers drained (see placement-sql.md, "Upgrading to the activation gate"). No runtime
+  grant changes. A new build gate refuses any migration script, procedure bodies included, that writes `GateState`
+  anything but the literal `'Closed'`.
+
 - **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
   `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
   same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
