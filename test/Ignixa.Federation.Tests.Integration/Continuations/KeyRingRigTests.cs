@@ -138,4 +138,21 @@ public sealed class KeyRingRigTests
             return Environment.StackTrace.Contains("CheckRing", StringComparison.Ordinal) ? _parker.ForCycle(ring) : ring;
         }
     }
-}
+
+    // Juniper on #155: an unreadable file is deleted while still unreadable, never given reading back first where the delete
+    // doesn't need it; whichever way it goes, nothing is left behind in the directory, not even its temporary name.
+    [Fact]
+    public void UnreadableFile_Remove_LeavesNothingBehind()
+    {
+        using var directory = new RecordDirectory();
+        RevocationEntry entry = RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow);
+        string path = Path.Combine(directory.Path, entry.FileName);
+        UnreadableFile file = WriteUnreadable(path, entry.Content.ToArray());
+        Should.Throw<UnauthorizedAccessException>(() => File.ReadAllBytes(path));
+
+        file.Remove();
+
+        File.Exists(path).ShouldBeFalse();
+        Directory.GetFiles(directory.Path, "*.tmp").ShouldBeEmpty();
+        Directory.GetFiles(directory.Path, "revoked-*").ShouldBeEmpty();
+    }}

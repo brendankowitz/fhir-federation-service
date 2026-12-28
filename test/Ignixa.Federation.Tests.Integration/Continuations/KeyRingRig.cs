@@ -90,15 +90,17 @@ internal static class KeyRingRig
     }
 
     /// <summary>
-    /// A file made by <see cref="WriteUnreadable"/>. It is never readable under its name: <see cref="Remove"/> renames it out
-    /// of every listed name while it is still unreadable, and only then gives reading back and deletes it, so a replica
-    /// checking meanwhile never reads its content.
+    /// A file made by <see cref="WriteUnreadable"/>. It is never readable under any name: <see cref="Remove"/> renames it out
+    /// of every listed name and deletes it while it is still unreadable, so a replica checking meanwhile never reads its
+    /// content, not even through an open that resolved the old name before the rename. Deleting needs no right to read it
+    /// (on Unix only the directory's permission; on Windows the deny covers reading data, not deleting); reading is given
+    /// back only where the delete is refused anyway, and then the delete is retried.
     /// </summary>
     public sealed class UnreadableFile(string path)
     {
         private bool _removed;
 
-        /// <summary>Takes the file's name away, then gives reading back and deletes it.</summary>
+        /// <summary>Takes the file's name away, then deletes it while it is still unreadable.</summary>
         public void Remove()
         {
             if (_removed)
@@ -109,8 +111,15 @@ internal static class KeyRingRig
             _removed = true;
             string temporary = Path.Combine(Path.GetDirectoryName(path)!, $"{Guid.NewGuid():N}.tmp");
             File.Move(path, temporary);
-            GiveBackReading(temporary);
-            SharedFiles.Delete(temporary);
+            try
+            {
+                SharedFiles.Delete(temporary);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                GiveBackReading(temporary);
+                SharedFiles.Delete(temporary);
+            }
         }
     }
 
