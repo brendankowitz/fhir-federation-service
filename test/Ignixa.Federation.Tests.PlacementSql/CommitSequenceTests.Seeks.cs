@@ -224,8 +224,9 @@ public sealed partial class CommitSequenceTests
     // #178, to check: staging a commit reads each chain's head (SqlPlacementUnitOfWork.ReadHead: ChainHead by key, its
     // Attempt, and its Receipt by position through UQ_Receipt_Position). A transition of a committed identity stages
     // sequence 2 on a chain whose head is there, so both joins run. The transition's own reads run before the other
-    // transaction starts; it then holds an unrelated attempt, receipt and head while the unit commits. R2 refuses the
-    // commit after every staging statement, so a refusal at R2 is the expected outcome, and any earlier stage names the
+    // transaction starts; it then holds an unrelated attempt, receipt and head while the unit commits. The catalog commit
+    // refusal (R2, the per-kind rule since A3.3c-2c-2: a placement member after genesis) refuses the commit after every
+    // staging statement, so a refusal there is the expected outcome, and any earlier stage names the
     // statement that waited. Observed red in CI without FORCESEEK (run 52293629350: refused at the chain head read after
     // about 7 s): the unhinted Receipt join scans.
     [Fact]
@@ -251,7 +252,7 @@ public sealed partial class CommitSequenceTests
         unit.RefusedAt.ShouldBe(
             SqlUnitStage.CatalogCommitRefusal,
             string.Create(CultureInfo.InvariantCulture, $"refused after {elapsed}: a stage that waited on the other transaction's rows"));
-        failure.ShouldNotBeNull("R2 refuses the catalog change");
+        failure.ShouldNotBeNull("the catalog commit refusal refuses the transition");
     }
 
     // #178, to check: settlement (SqlAttemptSettler) reads the attempt row, its membership (IX_PendingMembership_AttemptId),

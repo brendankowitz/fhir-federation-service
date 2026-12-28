@@ -3,11 +3,14 @@ using System.Globalization;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Core.UnitTests.Evidence;
+using Ignixa.Federation.Core.UnitTests.Ledger;
 using Ignixa.Federation.Placement.Sql;
 using Ignixa.Federation.Placement.Sql.Catalog;
+using Ignixa.Federation.Placement.Sql.Ledger;
 using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
 using Shouldly;
@@ -1461,7 +1464,12 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             GRANT UPDATE ([State]) ON OBJECT::[placement].[Identity] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[placement].[CreatePair] TO [{Runtime}];
             GRANT SELECT ON OBJECT::[placement].[CatalogCounter] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[ledger].[EncryptionCounter] TO [{Runtime}];
+            GRANT UPDATE ([Reserved]) ON OBJECT::[ledger].[EncryptionCounter] TO [{Runtime}];
             """);
+        await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0);");
         await SeedAssignmentAsync(db, KeyA, East);
         await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner);
         await SeedHeadAsync(db, Target, 1);
@@ -1471,12 +1479,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         var committed = new IdentityRecord(Target, KeyA, 1, IdentityState.Committed, Owner);
         QualifiedIdentity created = new(East, Patient, ResourceId.Parse("p2"));
 
-        // Every operation runs, and each mutating unit is refused at a named stage, never by a grant (a denied statement
-        // would fail at an earlier stage): the claim by the placement coverage at freeze (a standalone assignment), the
-        // reservation at the freeze-time match, and the transition at the head read, its seeded chain head having no
-        // receipt row. Each leaves the rows and the counter as it found them. Until A3.3c-2c-2, this test therefore runs no
-        // catalog unit through the attempt insert and its range allocation: the procedure under exactly the runtime's grants
-        // is shown by InsertAttemptTests.TheRuntimeIdentity_InsertsAttemptsOnlyThroughTheProcedure.
+        // Every operation runs, and each unit the catalog cannot commit is refused at a named stage, never by a grant (a
+        // denied statement would fail at an earlier stage): the claim by the placement coverage at freeze (a standalone
+        // assignment), the reservation at the freeze-time match, and the transition at the head read, its seeded chain head
+        // having no receipt row. Each leaves the rows and the counter as it found them. A standalone create then commits
+        // and seals under exactly these grants (below), through the attempt insert and its range allocation.
         (await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), cancellationToken: Ct)).Identities.ShouldBe([committed]);
         (await catalog.FindIdentityAsync(Target, cancellationToken: Ct)).ShouldBe(committed);
         string before = await SqlStateAsync(db);
@@ -1493,7 +1500,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         {
             await catalog.ReserveCreateAsync(created, Sid, KeyA, 1, Owner, unit, Ct);
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
-            unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch, "the match, not R2");
+            unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch, "the match, not the catalog commit refusal");
         }
 
         (await SqlStateAsync(db)).ShouldBe(before);
@@ -1501,10 +1508,16 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         {
             await catalog.TransitionAsync(committed, IdentityState.Retired, unit, Ct);
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
-            unit.RefusedAt.ShouldBe(SqlUnitStage.ChainHeadRead, "the head read, not R2");
+            unit.RefusedAt.ShouldBe(SqlUnitStage.ChainHeadRead, "the head read, not the catalog commit refusal");
         }
 
         (await SqlStateAsync(db)).ShouldBe(before);
+
+        // A3.3c-2c-2: a standalone create, its claim, the key's new assignment and its pair, commits and seals as the
+        // runtime, with the ledger's grants beside the catalog's: through the attempt insert procedure, which allocates its
+        // range of three versions, and the seal row insert.
+        await CreateAsTheRuntimeAsync(db, runtime);
+
         await using var connection = new SqlConnection(runtime);
         await connection.OpenAsync(Ct);
         await Should.NotThrowAsync(() => TestDatabase.ExecuteAsync(connection, "UPDATE [placement].[Identity] SET [State] = [State] WHERE 1 = 0;"));
@@ -1590,6 +1603,66 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         new(connectionString ?? db.ConnectionString, db.Name, Activation, Keys, Long, new DurableEvidenceStore());
 
     private static SqlPlacementCatalog Catalog(SqlPlacementUnits units) => new(units, Keys, Registry, PolicyVersion);
+
+    // A standalone create of a fresh resource under a fresh key, as production runs it, on the given connection string:
+    // the ledger's claim, the key's assignment and the pair's reservation in one unit through the runner, committed with
+    // the ledger's drafts then the catalog's. Under the ledger fixtures' key protector, which their ledger keys use.
+    private static async Task CreateAsTheRuntimeAsync(TestDatabase db, string connectionString)
+    {
+        var store = new DurableEvidenceStore();
+        var units = new SqlPlacementUnits(connectionString, db.Name, Activation, LedgerFixture.Keys, Long, store);
+        var ledger = new SqlMutationLedger(
+            units, LedgerFixture.Federation, LedgerFixture.Keys, new ReplayFactSealing(new TestReplayFactProtector(), new SqlEncryptionCounter(connectionString)), store);
+        var catalog = new SqlPlacementCatalog(units, LedgerFixture.Keys, Registry, PolicyVersion);
+        var fixture = new LedgerFixture(suffix: "runtime-create", interactionKind: "create");
+        QualifiedIdentity target = fixture.Identities[0];
+        var pinned = new Target(target.ShardAlias, 1, 1);
+        Guid admission = Guid.NewGuid();
+        LedgerIntent intent = LedgerIntent.Create(
+            LedgerFixture.Federation,
+            new AdmissionBinding(
+                fixture.LedgerKey, admission, fixture.Fingerprint, pinned, DispatchInteraction.Create, fixture.Identities,
+                new Dictionary<QualifiedIdentity, SentinelId> { [target] = fixture.Sentinel }),
+            fixture.Facts(admissionId: admission),
+            fixture.ClaimFactsFor(admission, target: pinned),
+            LedgerFixture.Keys);
+        (PlacementLockKey placementLock, PlacementLockKey assignmentHead) = CreateEvidence.AssignmentLocks(LedgerFixture.Keys, fixture.Key);
+        ReserveLocks reserveLocks = CreateEvidence.ReserveLocks(LedgerFixture.Keys, target, fixture.Sentinel.For(target));
+        PlacementLockSet locks = PlacementLockSet.Create(ClaimEvidence.ClaimLocks(LedgerFixture.Federation, LedgerFixture.Keys, intent.Facts)).Union(
+            PlacementLockSet.Create([placementLock, assignmentHead, reserveLocks.Target, reserveLocks.Sentinel, reserveLocks.TargetHead, reserveLocks.SentinelHead]));
+        long counterBefore = await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;");
+        PlacementUnitOutcome outcome = PlacementUnitOutcome.NotFinished;
+        long? first = null;
+
+        using (EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct))
+        {
+            await units.RunAsync(locks, async (unit, token) =>
+            {
+                (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
+                Assignment assignment = await catalog.ClaimAsync(fixture.Key, target.ShardAlias, 0, unit, token);
+                await catalog.ReserveCreateAsync(
+                    target, fixture.Sentinel, fixture.Key, assignment.PlacementEpoch, ReservationOwners.OfLedgerEntry(fixture.LedgerKey), unit, token);
+                try
+                {
+                    await unit.CommitAsync(
+                        [.. ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), .. UnitDrafts.Of(unit).Where(draft => draft.Stream != EvidenceStream.Ledger)],
+                        token);
+                }
+                finally
+                {
+                    outcome = unit.Outcome;
+                    first = unit.AllocatedCatalogFirst;
+                }
+
+                return 0;
+            }, Ct);
+        }
+
+        outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        first.ShouldBe(counterBefore + 1);
+        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(counterBefore + 3);
+        store.Count(DurableEvidenceStore.Boundary.Seal).ShouldBe(1);
+    }
 
     private static PlacementLockKey PlacementLock(PlacementKey key) => Keys.ProtectLock(PlacementLockClass.Placement, PlacementFrame.Placement(key));
 
