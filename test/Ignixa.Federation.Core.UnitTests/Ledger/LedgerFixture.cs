@@ -72,9 +72,26 @@ internal sealed class LedgerFixture
         _ => throw new InvalidOperationException("The fixture binds only an update or a delete."),
     };
 
+    // The replay facts an admission builds carry no claim-facts hash; the store adds it when it seals the claim facts.
     public LedgerReplayFacts Facts(
-        Guid? admissionId = null, string? fingerprint = null, IReadOnlyCollection<QualifiedIdentity>? identities = null, string? stableCaller = null) =>
-        new(stableCaller ?? StableCaller, Interaction, Token, fingerprint ?? Fingerprint, CallerScopeHash, GrantDigest, admissionId ?? AdmissionId, identities ?? Identities);
+        Guid? admissionId = null, string? fingerprint = null, IReadOnlyCollection<QualifiedIdentity>? identities = null, string? stableCaller = null,
+        string? claimFactsHash = null) =>
+        new(stableCaller ?? StableCaller, Interaction, Token, fingerprint ?? Fingerprint, CallerScopeHash, GrantDigest, admissionId ?? AdmissionId, identities ?? Identities, claimFactsHash);
 
-    public LedgerIntent Intent() => LedgerIntent.Create(Federation, Binding(), Facts(), Keys);
+    // A claim-facts hash for facts that are sealed or encoded directly.
+    public static string ClaimFactsHash { get; } = new('e', 64);
+
+    public LedgerIntent Intent() => LedgerIntent.Create(Federation, Binding(), Facts(), ClaimFactsFor(), Keys);
+
+    // The claim facts of an update over the given identities, one entry each in ordinal order, all on this fixture's target.
+    public ClaimFacts ClaimFactsFor(Guid? admissionId = null, IReadOnlyCollection<QualifiedIdentity>? identities = null, Target? target = null)
+    {
+        QualifiedIdentity[] entries = [.. (identities ?? Identities).OrderBy(id => id.ToString(), StringComparer.Ordinal)];
+        return new ClaimFacts(
+            admissionId ?? AdmissionId,
+            Interaction,
+            [.. entries.Select((identity, i) => new IdentityMapEntry(i, 0, identity))],
+            [.. entries.Select((_, i) => new ClaimTarget(i, target ?? Target))],
+            [.. entries.Select((_, i) => ClaimExpectation.None(i))]);
+    }
 }

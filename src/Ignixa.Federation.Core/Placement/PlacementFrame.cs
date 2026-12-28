@@ -112,7 +112,7 @@ public sealed class PlacementFrame : IEquatable<PlacementFrame>
     /// <param name="kind">The chain kind; it fixes the stream and the subject's frame kind.</param>
     /// <param name="subject">
     /// The subject frame: from <see cref="Placement"/> for an assignment chain, from <see cref="Exact"/> for an
-    /// identity chain, or from <see cref="Ledger"/> for a ledger chain. A subject is always a frame, never bytes or
+    /// identity chain, or from <see cref="Ledger"/> for a ledger or claim-facts chain. A subject is always a frame, never bytes or
     /// text.
     /// </param>
     /// <returns>A chain frame.</returns>
@@ -127,6 +127,7 @@ public sealed class PlacementFrame : IEquatable<PlacementFrame>
             EvidenceChainKind.Assignment => ("placement"u8.ToArray(), "assignment"u8.ToArray(), PlacementFrameKind.PlacementKey),
             EvidenceChainKind.Identity => ("placement"u8.ToArray(), "identity"u8.ToArray(), PlacementFrameKind.ExactIdentity),
             EvidenceChainKind.Ledger => ("ledger"u8.ToArray(), "ledger"u8.ToArray(), PlacementFrameKind.Ledger),
+            EvidenceChainKind.ClaimFacts => ("ledger"u8.ToArray(), "claimFacts"u8.ToArray(), PlacementFrameKind.Ledger),
             _ => throw new ArgumentOutOfRangeException(nameof(kind)),
         };
 

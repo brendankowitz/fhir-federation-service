@@ -20,7 +20,7 @@ public sealed class LedgerReplayFactsTests
     public void SealedFacts_OpenToTheSameFacts_UnderTheCurrentKeyVersion()
     {
         var fixture = new LedgerFixture();
-        LedgerReplayFacts facts = fixture.Facts();
+        LedgerReplayFacts facts = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash);
 
         ReplayFactsEnvelope envelope = facts.Seal(Protector, fixture.LedgerKey, fixture.Target);
         LedgerReplayFacts opened = LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, envelope);
@@ -41,7 +41,7 @@ public sealed class LedgerReplayFactsTests
     {
         var fixture = new LedgerFixture();
 
-        byte[] ciphertext = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target).Ciphertext.ToArray();
+        byte[] ciphertext = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(Protector, fixture.LedgerKey, fixture.Target).Ciphertext.ToArray();
 
         foreach (string plain in new[] { fixture.StableCaller, fixture.ResourceIdText, fixture.Token })
         {
@@ -53,7 +53,7 @@ public sealed class LedgerReplayFactsTests
     public void ATamperedCiphertext_IsRefused()
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target);
+        ReplayFactsEnvelope envelope = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(Protector, fixture.LedgerKey, fixture.Target);
         byte[] tampered = envelope.Ciphertext.ToArray();
         tampered[tampered.Length / 2] ^= 0x01;
 
@@ -65,7 +65,7 @@ public sealed class LedgerReplayFactsTests
     {
         var first = new LedgerFixture("1");
         var second = new LedgerFixture("2");
-        ReplayFactsEnvelope envelope = first.Facts().Seal(Protector, first.LedgerKey, first.Target);
+        ReplayFactsEnvelope envelope = first.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(Protector, first.LedgerKey, first.Target);
 
         Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(Protector, second.LedgerKey, second.Target, envelope));
     }
@@ -74,7 +74,7 @@ public sealed class LedgerReplayFactsTests
     public void FactsRelabelledWithAnotherKeyVersion_AreRefused()
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target);
+        ReplayFactsEnvelope envelope = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(Protector, fixture.LedgerKey, fixture.Target);
 
         Should.Throw<CryptographicException>(
             () => LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, new ReplayFactsEnvelope(1, envelope.Ciphertext.ToArray())));
@@ -84,7 +84,7 @@ public sealed class LedgerReplayFactsTests
     public void FactsUnderAnUnknownKeyVersion_AreRefused()
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target);
+        ReplayFactsEnvelope envelope = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(Protector, fixture.LedgerKey, fixture.Target);
 
         Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(new TestReplayFactProtector(currentKeyVersion: 9), fixture.LedgerKey, fixture.Target, envelope));
     }
@@ -98,7 +98,7 @@ public sealed class LedgerReplayFactsTests
     public void FactsSealedForOneTarget_DoNotOpenForAnother(string part)
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target);
+        ReplayFactsEnvelope envelope = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(Protector, fixture.LedgerKey, fixture.Target);
         Target other = part switch
         {
             "alias" => new Target(ShardAlias.Parse("p9xm"), fixture.Target.Generation, fixture.Target.PlacementEpoch),
@@ -114,7 +114,7 @@ public sealed class LedgerReplayFactsTests
     public void FactsSealedUnderAnOlderKeyVersion_StillOpen()
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope old = fixture.Facts().Seal(new TestReplayFactProtector(currentKeyVersion: 1), fixture.LedgerKey, fixture.Target);
+        ReplayFactsEnvelope old = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(new TestReplayFactProtector(currentKeyVersion: 1), fixture.LedgerKey, fixture.Target);
 
         LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, old).AdmissionId.ShouldBe(fixture.AdmissionId);
     }
@@ -123,7 +123,7 @@ public sealed class LedgerReplayFactsTests
     public void TheEncoding_IsStrict_AndRoundTrips()
     {
         var fixture = new LedgerFixture();
-        byte[] encoded = fixture.Facts().Encode();
+        byte[] encoded = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Encode();
 
         LedgerReplayFacts.Decode(encoded).Encode().ShouldBe(encoded);
         Should.Throw<InvalidDataException>(() => LedgerReplayFacts.Decode(encoded.AsSpan(0, encoded.Length - 1)));
@@ -139,8 +139,58 @@ public sealed class LedgerReplayFactsTests
         var fixture = new LedgerFixture();
         QualifiedIdentity second = new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse("Observation"), ResourceId.Parse("obs-1"));
 
-        fixture.Facts(identities: [fixture.Identities[0], second]).Encode()
-            .ShouldBe(fixture.Facts(identities: [second, fixture.Identities[0]]).Encode());
+        fixture.Facts(identities: [fixture.Identities[0], second], claimFactsHash: LedgerFixture.ClaimFactsHash).Encode()
+            .ShouldBe(fixture.Facts(identities: [second, fixture.Identities[0]], claimFactsHash: LedgerFixture.ClaimFactsHash).Encode());
+    }
+
+    // #118: the hash of the sealed claim facts is a replay fact, so replay can check the ClaimFacts record against it.
+    [Fact]
+    public void TheClaimFactsHash_RoundTrips_AndIsRequiredToSeal()
+    {
+        var fixture = new LedgerFixture();
+        LedgerReplayFacts withoutHash = fixture.Facts();
+        withoutHash.ClaimFactsHash.ShouldBeNull();
+
+        Should.Throw<InvalidOperationException>(() => withoutHash.Seal(Protector, fixture.LedgerKey, fixture.Target));
+
+        LedgerReplayFacts withHash = withoutHash.WithClaimFactsHash(LedgerFixture.ClaimFactsHash);
+        LedgerReplayFacts opened = LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, withHash.Seal(Protector, fixture.LedgerKey, fixture.Target));
+        opened.ClaimFactsHash.ShouldBe(LedgerFixture.ClaimFactsHash);
+        Should.Throw<ArgumentException>(() => withoutHash.WithClaimFactsHash("not a hash"));
+        Should.Throw<InvalidOperationException>(() => withHash.WithClaimFactsHash(LedgerFixture.ClaimFactsHash));
+    }
+
+    public static TheoryData<string> ProtectorFailures => ["seal", "open"];
+
+    // A protector's exception can quote what it was given; it never leaves the facts. Anything but the caller's
+    // cancellation becomes a CryptographicException with one fixed message and no inner exception.
+    [Theory]
+    [MemberData(nameof(ProtectorFailures))]
+    public void AProtectorFailure_IsWrapped_WithAFixedMessageAndNoInnerException(string operation)
+    {
+        var fixture = new LedgerFixture();
+        LedgerReplayFacts facts = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash);
+        ReplayFactsEnvelope envelope = facts.Seal(Protector, fixture.LedgerKey, fixture.Target);
+        var leaky = new ThrowingProtector(new InvalidOperationException("payload text: " + fixture.StableCaller));
+
+        CryptographicException failure = operation == "seal"
+            ? Should.Throw<CryptographicException>(() => facts.Seal(leaky, fixture.LedgerKey, fixture.Target))
+            : Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(leaky, fixture.LedgerKey, fixture.Target, envelope));
+
+        failure.InnerException.ShouldBeNull();
+        failure.Message.ShouldNotContain(fixture.StableCaller);
+        failure.Message.ShouldNotContain("payload text");
+        Should.Throw<OperationCanceledException>(() => facts.Seal(new ThrowingProtector(new OperationCanceledException()), fixture.LedgerKey, fixture.Target));
+    }
+
+    /// <summary>A protector that throws the given exception from both operations.</summary>
+    private sealed class ThrowingProtector(Exception failure) : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => 2;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => throw failure;
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw failure;
     }
 
     [Fact]
@@ -153,6 +203,9 @@ public sealed class LedgerReplayFactsTests
         Should.Throw<ArgumentException>(() => new LedgerReplayFacts(fixture.StableCaller, LedgerFixture.InteractionKind, fixture.RawIdempotencyKey, fixture.Fingerprint, LedgerFixture.CallerScopeHash, LedgerFixture.GrantDigest, fixture.AdmissionId, fixture.Identities));
         Should.Throw<ArgumentException>(() => new LedgerReplayFacts(fixture.StableCaller, LedgerFixture.InteractionKind, fixture.Token, fixture.Fingerprint, LedgerFixture.CallerScopeHash, LedgerFixture.GrantDigest, Guid.Empty, fixture.Identities));
         Should.Throw<ArgumentException>(() => new LedgerReplayFacts(fixture.StableCaller, LedgerFixture.InteractionKind, fixture.Token, fixture.Fingerprint, LedgerFixture.CallerScopeHash, LedgerFixture.GrantDigest, fixture.AdmissionId, []));
+
+        // The same exact identity twice is refused, not silently merged into one.
+        Should.Throw<ArgumentException>(() => fixture.Facts(identities: [fixture.Identities[0], fixture.Identities[0]]));
     }
 
     [Fact]
@@ -172,5 +225,32 @@ public sealed class LedgerReplayFactsTests
     {
         Should.Throw<ArgumentOutOfRangeException>(() => new ReplayFactsEnvelope(0, [1]));
         Should.Throw<ArgumentException>(() => new ReplayFactsEnvelope(1, []));
+    }
+
+    // #118 (parent): opening zeroes the plaintext buffer once the facts are decoded, as ClaimFacts does. (Sealing zeroes
+    // its encoding too; a protector sees that buffer only as a span, so a test cannot hold it.)
+    [Fact]
+    public void Open_ZeroesThePlaintextItWasGiven()
+    {
+        var fixture = new LedgerFixture();
+        LedgerReplayFacts facts = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash);
+        var protector = new RetainingProtector();
+        ReplayFactsEnvelope envelope = facts.Seal(protector, fixture.LedgerKey, fixture.Target);
+
+        LedgerReplayFacts.Open(protector, fixture.LedgerKey, fixture.Target, envelope);
+
+        protector.LastPlaintext.ShouldNotBeNull().ShouldAllBe(b => b == 0);
+    }
+
+    // Seals by copying, and keeps the plaintext array it returns from Open.
+    private sealed class RetainingProtector : IReplayFactProtector
+    {
+        public byte[]? LastPlaintext { get; private set; }
+
+        public int CurrentKeyVersion => 1;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => plaintext.ToArray();
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => LastPlaintext = sealedFacts.ToArray();
     }
 }

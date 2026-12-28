@@ -180,6 +180,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _hasEffectiveChange = true;
     }
 
+    /// <summary>Gets the changes registered so far, in order; a provider builds its drafts from its own.</summary>
+    internal IReadOnlyList<UnitChange> Changes => _changes;
+
     /// <summary>
     /// Registers a sealable effective change a provider makes through the unit. <see cref="CommitAsync"/> matches the
     /// caller's drafts one to one, in order, against the registered changes. The unit must hold the change's evidence
@@ -311,6 +314,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw;
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        // Each Claimed must name the ciphertext of the ClaimFacts record before it. Both come from the provider, so a
+        // disagreement is the unit's fault: 503, nothing appended.
+        if (!UnitChanges.ClaimFactsAgree(bound))
         {
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();

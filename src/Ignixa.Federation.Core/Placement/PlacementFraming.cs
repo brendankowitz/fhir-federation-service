@@ -28,4 +28,40 @@ internal static class PlacementFraming
 
         return bytes;
     }
+
+    /// <summary>Reads fields framed by <see cref="Frame"/>; any read past the end, or bytes left at the end, is malformed.</summary>
+    /// <param name="bytes">The framed bytes.</param>
+    /// <param name="malformed">The one message of every failure; it names no byte or position.</param>
+    internal ref struct FieldReader(ReadOnlySpan<byte> bytes, string malformed)
+    {
+        private ReadOnlySpan<byte> _rest = bytes;
+
+        /// <summary>Reads the next field.</summary>
+        public ReadOnlySpan<byte> Next()
+        {
+            if (_rest.Length < sizeof(uint))
+            {
+                throw new InvalidDataException(malformed);
+            }
+
+            uint length = BinaryPrimitives.ReadUInt32BigEndian(_rest);
+            if (length > (uint)(_rest.Length - sizeof(uint)))
+            {
+                throw new InvalidDataException(malformed);
+            }
+
+            ReadOnlySpan<byte> field = _rest.Slice(sizeof(uint), (int)length);
+            _rest = _rest[(sizeof(uint) + (int)length)..];
+            return field;
+        }
+
+        /// <summary>Requires every byte to have been read.</summary>
+        public readonly void End()
+        {
+            if (!_rest.IsEmpty)
+            {
+                throw new InvalidDataException(malformed);
+            }
+        }
+    }
 }

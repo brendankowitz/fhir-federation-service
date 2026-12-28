@@ -1,6 +1,7 @@
 using System.Data;
 using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
 
 namespace Ignixa.Federation.Placement.Sql.Ledger;
@@ -67,6 +68,12 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
         _connectionString = new SqlConnectionStringBuilder(connectionString) { Enlist = false, ApplicationName = "Ignixa encryption counter" }.ConnectionString;
     }
 
+    /// <summary>
+    /// Test instrumentation only, null in production: awaited right after the reservation's <c>OUTPUT</c> row is read and
+    /// before the rest of its reply. A cut-reply test uses it to break the connection only once that row was consumed.
+    /// </summary>
+    internal Func<Task>? AfterOutputRowRead { get; init; }
+
     /// <inheritdoc/>
     public async Task<EncryptionReservation> ReserveAsync(int keyVersion, int count, CancellationToken cancellationToken)
     {
@@ -87,6 +94,10 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
             if (await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 granted = rows[0] is long value ? value : throw new PlacementUnavailableException();
+                if (AfterOutputRowRead is { } instrumentation)
+                {
+                    await instrumentation().ConfigureAwait(false);
+                }
             }
 
             if (await rows.NextResultAsync(cancellationToken).ConfigureAwait(false) && await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -106,11 +117,17 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
             {
             }
         }
-        catch (Exception failure) when (failure is SqlException or InvalidOperationException)
+        catch (Exception failure)
         {
-            // Never rethrown: a SQL error can quote values. Whether the server counted is unknown, so the block is used.
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new PlacementUnavailableException();
+            // A SQL error is never rethrown as it is, since it can quote values (PlacementSqlFailures). Whether the server
+            // counted is unknown, so the block is used.
+            Exception translated = PlacementSqlFailures.Translate(failure, cancellationToken);
+            if (ReferenceEquals(translated, failure))
+            {
+                throw;
+            }
+
+            throw translated;
         }
 
         return Outcome(granted, durability, current, count);

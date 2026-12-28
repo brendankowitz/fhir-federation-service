@@ -126,6 +126,53 @@ public sealed class DurableEvidenceStoreTests
         (await store.VerifySealAsync(Guid.NewGuid(), Ct)).ShouldBeNull();
     }
 
+    // #118: a ClaimFacts record adopts only the frozen bytes. A stored blob that is not the candidate's payload (a reseal
+    // of the same facts included) is refused; a lost response with the frozen bytes adopts and keeps the original.
+    [Fact]
+    public async Task AClaimFactsBlobThatIsNotTheFrozenPayload_IsRefused()
+    {
+        var store = new DurableEvidenceStore();
+        await store.AppendAsync(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3)), Ct);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => store.AppendAsync(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 4)), Ct));
+    }
+
+    [Fact]
+    public async Task ALostClaimFactsResponse_WithTheFrozenBytes_AdoptsAndKeepsTheOriginal()
+    {
+        var store = new DurableEvidenceStore();
+        store.FailNext(DurableEvidenceStore.Boundary.Record, DurableEvidenceStore.Fault.LoseResponse);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendAsync(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3)), Ct));
+
+        EvidenceReceipt adopted = await store.AppendAsync(ClaimFactsRecord(DateTimeOffset.UnixEpoch.AddMinutes(5), Payload(1, 2, 3)), Ct);
+
+        EvidenceRecord stored = await store.ReadRecordAsync(adopted, Ct);
+        stored.Utc.ShouldBe(DateTimeOffset.UnixEpoch, "the original bytes and time are kept");
+        stored.Payload.ShouldBe(Payload(1, 2, 3));
+        store.Count(DurableEvidenceStore.Boundary.Record).ShouldBe(1);
+    }
+
+    private static EvidenceRecord ClaimFactsRecord(DateTimeOffset utc, ProtectedPayload payload) =>
+        new(
+            new EvidenceDraft(
+                EvidenceStream.Ledger, RecordKey, EvidenceTransitions.ClaimFacts, new Target(ShardAlias.Parse("k7q2"), 3, 7), Activation, 1, utc,
+                new Dictionary<string, string>(), payload),
+            Attempt,
+            new string('0', 64));
+
+    // A payload over fixed ciphertext bytes, under key version 1.
+    private static ProtectedPayload Payload(params byte[] ciphertext) => ProtectedPayload.Seal(new FixedCiphertext(ciphertext), 1, new byte[ciphertext.Length], []);
+
+    private sealed class FixedCiphertext(byte[] ciphertext) : Ignixa.Federation.Core.Ledger.IReplayFactProtector
+    {
+        public int CurrentKeyVersion => 1;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => [.. ciphertext];
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw new NotSupportedException();
+    }
+
     private static EvidenceRecord Record(DateTimeOffset utc, long epoch = 7) =>
         new EvidenceDraft(
             EvidenceStream.Ledger,

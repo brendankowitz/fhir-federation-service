@@ -228,6 +228,31 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   catalog advance procedure, added in A3.3c. Catalog commits stay refused (C1): a unit with an effective catalog change
   rolls back at commit with a payload-free 503 until A3.3c allocates the catalog version range its seal needs. See
   [placement-sql](docs/vnext/placement-sql.md).
+- **Core ledger: protected claim facts for update and delete claims (part of #118).** `ClaimFacts` (public) holds what a
+  claim froze beyond its replay facts: the identity map, each entry's pinned target and each entry's expectation, sealed
+  once per attempt as the payload of the claim's `ClaimFacts` evidence record, under associated data that excludes the
+  record's time and fact strings. `LedgerIntent.Create` takes them, `LedgerReplayFacts` carries `ClaimFactsHash`, and a
+  restored `LedgerRecord` exposes them. A claim spends two counted encryptions per body run, appends `ClaimFacts` before
+  `Claimed`, and a read requires the stored ciphertext's hash to match both `Claimed` and the replay facts, or it is 503.
+  Creates stay refused before any encryption. `ReplayFactSealing` takes a `refillTimeout`: the shared refill's own deadline.
+  Every ledger read feeding a replay is `READCOMMITTEDLOCK`, so a claim in flight is waited for (bounded by the command
+  timeout, then 503), never read as absent, and the ledger refuses `Command Timeout=0`. The ledger's read connection
+  never enlists and is closed before any evidence read. A read requires the Claimed record's admission, fingerprint,
+  caller scope, grant digest, interaction kind and target, and the ClaimFacts record's target, to match the replay facts
+  and the row; any difference is 503. A claim cannot yet be rebuilt from sealed evidence alone if SQL is lost (#152).
+  `SqlMutationLedger` takes an `evidenceTimeout` (default 30 s) bounding each evidence read once the store returns its
+  task (`IEvidenceWriter` implementations must return promptly, never block first); an abandoned read is observed. Only
+  the caller's cancellation is cancellation, anything else (a protector cancelling itself included) is 503. `ClaimFacts`
+  lists are read-only. The identity map is capped at 1,000 elements in total, references included; dispatch must refuse
+  a larger request with a client error. Replay-fact sealing and opening clear the final encoded buffer, the opened
+  buffer and the canonical check's re-encoding; the per-field arrays and the decoded values are not cleared.
+  `PlacementTimeouts` (Core, public) is the one bound on every placement timeout (more than zero, at most ten minutes),
+  checked at construction: the units' lock and evidence timeouts, the ledger's evidence timeout and the refill timeout.
+  The refill's deadline runs from before the counter call, and a grant completing after it is refused with its block
+  counted. `PlacementSqlFailures.Translate` is the one failure mapping of the placement SQL paths (ledger claim and
+  read, encryption counter): the caller's cancellation propagates, any other cancellation and SqlClient's failures are
+  503, anything else passes through. A decoded claim-facts list count above 1,000 is refused before its items are
+  parsed.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**

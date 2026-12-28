@@ -194,7 +194,15 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
             Fault? fault = TakeAppendFault(Boundary.Record);
             if (_records.TryGetValue(candidate.BlobName, out StoredRecord? existing))
             {
-                return existing.Decision == decision
+                // A ClaimFacts payload adopts as production's writer does: the stored payload must be the candidate's,
+                // and its ciphertext hash the one the candidate (the frozen draft) carries. Nothing is decrypted.
+                bool payloadAdopts = (existing.Record.Payload, record.Payload) switch
+                {
+                    (null, null) => true,
+                    ({ } stored, { } frozen) => ProtectedPayload.CanAdoptClaimFacts(stored, frozen, frozen.ComputeCiphertextHash()),
+                    _ => false,
+                };
+                return existing.Decision == decision && payloadAdopts
                     ? Task.FromResult(existing.Receipt)
                     : throw new PlacementUnavailableException();
             }
@@ -313,6 +321,11 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         foreach (KeyValuePair<string, string> fact in record.Facts.OrderBy(f => f.Key, StringComparer.Ordinal))
         {
             text.Append(CultureInfo.InvariantCulture, $"fact {fact.Key}={fact.Value}\n");
+        }
+
+        if (record.Payload is { } payload)
+        {
+            text.Append(CultureInfo.InvariantCulture, $"payload {payload.KeyVersion}:{Convert.ToBase64String(payload.Ciphertext)}\n");
         }
 
         if (withTime)
