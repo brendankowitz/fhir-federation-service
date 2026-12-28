@@ -86,9 +86,9 @@ public sealed class AdministeredClaimsTests
     public void ACensusClaim_WithADispatchTransitionAfterItsAdministered_DoesNotAgree(string transition) =>
         AdministeredClaims.AgreeAtFreeze([Claimed(L1, "census"), Administered(L1), Ledger(L1, transition, 3)]).ShouldBeFalse();
 
-    // A dispatch record between the pair cannot be bound at a legal sequence: Administered is sequence 2 only, so it
-    // cannot follow a record at 2. These drafts are built directly, with both records at 2, to reach the agreement check
-    // in the order a unit's manifest would list them; Bind would refuse them before freeze.
+    // No legal unit lists a dispatch record between Claimed and Administered. EvidenceDraft allows both the dispatch
+    // record and Administered individually at sequence 2. Only PlanHeads checks for duplicate positions, during staging
+    // after freeze. Build the drafts directly to exercise the agreement check.
     [Theory]
     [InlineData(EvidenceTransitions.Dispatched)]
     [InlineData(EvidenceTransitions.Unknown)]

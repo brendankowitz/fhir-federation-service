@@ -21,9 +21,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   2; `Assigned` is exempt, because rebalancing moves an assignment on its existing chain. write-placement.md records
   Addendum 12 (census runs as chunked ledger entries, and the separate census-owner derivation is retired), the tag 2
   `Register` and tag 3 `ReserveExplicit` bodies with the genesis-coverage and count rules as contract only, and the
-  two-part completion: the outer evidence format becomes a stable candidate that changes only by an explicit ruling,
+  two-part completion: the outer evidence format becomes a stable candidate,
   the claim-facts plaintext layout completes once the census and import codecs exist, and both harden together in one
-  final freeze before any production evidence.
+  final freeze before any production evidence. Until both parts have passed and the final freeze is explicitly recorded,
+  v1 may change only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors
+  and passing compatibility and recovery tests.
 - **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
   `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
   same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
