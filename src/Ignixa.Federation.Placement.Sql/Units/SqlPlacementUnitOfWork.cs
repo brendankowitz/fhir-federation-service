@@ -423,8 +423,20 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         // winning claims owe derive, by the rule a rebuild applies (PlacementCoverage), so the unit can commit only what a
         // rebuild restores. The match above alone checks owners and sentinels; this one refuses a standalone Assigned, an
         // Assigned no owed pair accounts for, and creates under one key that disagree on its shard or epoch. It derives
-        // record keys under F and K (UnitChanges.PlacementCovered counts them); none for a unit that owes no pair.
-        if (!UnitChanges.PlacementCovered(_units.Keys, [.. _winningClaims.SelectMany(CreateEvidence.PairsOf)], _changes))
+        // record keys under F and K (UnitChanges.PlacementCovered counts them); none for a unit that owes no pair. A protector
+        // that fails there (disposed, or a remote one, #159) is a store failure at freeze like its neighbours': rolled back,
+        // payload-free, nothing of its failure passed on.
+        bool covered;
+        try
+        {
+            covered = UnitChanges.PlacementCovered(_units.Keys, [.. _winningClaims.SelectMany(CreateEvidence.PairsOf)], _changes);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            covered = false;
+        }
+
+        if (!covered)
         {
             RefusedAt = SqlUnitStage.PlacementCoverage;
             await RollBackAsync().ConfigureAwait(false);
