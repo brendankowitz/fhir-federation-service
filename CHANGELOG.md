@@ -265,6 +265,23 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   so any other range leaves the attempt pending. `ReservationOwners.OfLedgerEntry` derives a ledger entry's reservation
   owner, and `CreatePairs.MatchAtFreeze` matches a unit's reserved create pairs to its winning claims at freeze (Addendum 9
   R3); a SQL unit aborts with 503 on a mismatch.
+- **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
+  `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
+  row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same
+  call through `[placement].[AdvanceCatalogCounter]`, so no committed attempt can be given a range. It returns the
+  attempt's sequence and first version as `OUTPUT` parameters, reads the row back, and refuses 51011-51015 and every
+  refusal of the advance. **Grant change:** the runtime gets `EXECUTE` on `[placement].[InsertAttempt]` and loses `INSERT`
+  on `[unit].[Attempt]` and `EXECUTE` on the advance, and must never hold `ALTER` or `CONTROL` on a `[unit]` or `[placement]` table.
+  Upgrade offline: drain writers, migrate, grant and revoke together, then start writers. An old build refuses the
+  migrated database (`Ahead`), so rolling back after migration needs a compatible forward fix or a planned database
+  restore and recovery, not a redeploy of the previous build (see
+  [placement-sql](docs/vnext/placement-sql.md#permission-sets); #167 tracks the write-activation check). A unit now
+  inserts its attempt through the procedure with n from its manifest, holding C from that insert through COMMIT, and the
+  catalog commit refusal moves to just before COMMIT: a refused catalog unit leaves orphan evidence, noncanonical, and
+  consumes no version on the verified schema, which has no DML triggers (the procedures' read-backs are defense in depth
+  against triggers, not a guarantee; `VerifyAsync` reports any trigger as schema drift). A unit with an effective change
+  but no evidence is refused at freeze. The embedded schema
+  manifest is regenerated for the migration.
 - **Placement SQL: the catalog advance procedure (vNext A3.3c-1; catalog commits still refused).** Migration
   `placement/0003_advance_catalog_counter` adds `[placement].[AdvanceCatalogCounter]`, the runtime's only way to advance
   `[placement].[CatalogCounter]` or change an attempt's catalog range, inside a unit's transaction, in one round trip,

@@ -1,0 +1,46 @@
+namespace Ignixa.Federation.Placement.Sql.Units;
+
+/// <summary>
+/// The step of <see cref="SqlPlacementUnitOfWork.CommitAsync"/> that refused a unit before COMMIT, recorded in
+/// <see cref="SqlPlacementUnitOfWork.RefusedAt"/>. Every such refusal is the same payload-free 503 (or the draft match's
+/// <see cref="ArgumentException"/>), so this tells them apart: above all, the catalog commit refusal from every failure
+/// before it.
+/// </summary>
+internal enum SqlUnitStage
+{
+    /// <summary>Freeze: a reserved create pair matched no create entry of the unit's winning claims (Addendum 9 R3).</summary>
+    PairMatch,
+
+    /// <summary>Freeze: an effective change was registered with no evidence (the permanent freeze guard).</summary>
+    EffectiveChangeWithoutEvidence,
+
+    /// <summary>The caller's drafts did not match the unit's registered changes.</summary>
+    DraftMatch,
+
+    /// <summary>A <c>Claimed</c> record did not name the payload hash of the <c>ClaimFacts</c> record before it.</summary>
+    ClaimFactsAgreement,
+
+    /// <summary>A chain head did not read as its position's canonical receipt, or a record did not follow its head.</summary>
+    ChainHeadRead,
+
+    /// <summary>A record or the manifest failed to append or to read back as the same decision.</summary>
+    EvidenceAppend,
+
+    /// <summary><c>[placement].[InsertAttempt]</c> failed or returned no sequence.</summary>
+    AttemptInsert,
+
+    /// <summary>The committed range does not give the seal settlement expects (<c>CommitSeal.FromCommitted</c>).</summary>
+    CommittedRange,
+
+    /// <summary>The receipts, chain heads, pending membership or the written-count check.</summary>
+    Bookkeeping,
+
+    /// <summary>The catalog commit refusal (Addendum 9 R2), the last step before COMMIT.</summary>
+    CatalogCommitRefusal,
+
+    /// <summary>
+    /// COMMIT was about to be sent and was not: the caller cancelled (before or after the liveness probe), or the probe
+    /// found the transaction already ended. Never set once COMMIT has been sent, whose outcome is then unknown.
+    /// </summary>
+    CommitPreflight,
+}

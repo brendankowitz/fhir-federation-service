@@ -265,8 +265,10 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
         (await RangeAsync(db, attempt)).ShouldBe((0, (long?)null));
     }
 
-    // The runtime holds EXECUTE on the procedure and no UPDATE on the counter or on the attempt's range columns: the
-    // procedure reaches both by ownership chaining. Everything a unit's final batch does runs under exactly these grants.
+    // A3.3c-2a: the runtime holds EXECUTE on [placement].[InsertAttempt] only, no EXECUTE on the advance, no INSERT on the
+    // attempt and no UPDATE on the counter or on the attempt's range columns. It advances the counter only through the
+    // insert procedure, which reaches the advance, the counter and the attempt by ownership chaining; a direct EXEC of the
+    // advance, a direct attempt insert and every direct change to the counter or a range are denied.
     [Fact]
     public async Task TheRuntimeIdentity_AdvancesOnlyThroughTheProcedure()
     {
@@ -275,9 +277,9 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
         await db.ExecuteAsync(
             $"""
             CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';
-            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
             GRANT SELECT ON OBJECT::[placement].[CatalogCounter] TO [{Runtime}];
-            GRANT EXECUTE ON OBJECT::[placement].[AdvanceCatalogCounter] TO [{Runtime}];
+            GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [{Runtime}];
             """);
         await using var connection = new SqlConnection(db.ConnectionStringFor(Runtime, Password));
         await connection.OpenAsync(Ct);
@@ -285,20 +287,29 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
 
         await using (SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
         {
-            await using (var insert = new SqlCommand(InsertAttempt, connection, transaction))
-            {
-                insert.Parameters.AddRange([new SqlParameter("@a", attempt), Key(), Hash()]);
-                await insert.ExecuteNonQueryAsync(Ct);
-            }
-
-            (await AdvanceAsync(connection, transaction, attempt, 2)).ShouldBe(1);
+            await using var insert = new SqlCommand("[placement].[InsertAttempt]", connection, transaction) { CommandType = CommandType.StoredProcedure };
+            insert.Parameters.Add(new SqlParameter("@attemptId", SqlDbType.UniqueIdentifier) { Value = attempt });
+            insert.Parameters.Add(new SqlParameter("@activationId", SqlDbType.UniqueIdentifier) { Value = Guid.NewGuid() });
+            insert.Parameters.Add(new SqlParameter("@unitBinding", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)7, 32).ToArray() });
+            insert.Parameters.Add(new SqlParameter("@manifestContentHash", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)8, 32).ToArray() });
+            insert.Parameters.Add(new SqlParameter("@catalogCount", SqlDbType.Int) { Value = 2 });
+            insert.Parameters.Add(new SqlParameter("@attemptSeq", SqlDbType.BigInt) { Direction = ParameterDirection.Output });
+            SqlParameter first = insert.Parameters.Add(new SqlParameter("@catalogFirst", SqlDbType.BigInt) { Direction = ParameterDirection.Output });
+            await insert.ExecuteNonQueryAsync(Ct);
+            first.Value.ShouldBe(1L);
             await transaction.CommitAsync(Ct);
         }
 
         (await CounterAsync(db)).ShouldBe(2);
         (await RangeAsync(db, attempt)).ShouldBe((2, 1L));
+        await using (SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        {
+            (await Should.ThrowAsync<SqlException>(() => AdvanceAsync(connection, transaction, attempt, 1))).Number.ShouldBe(PermissionDenied);
+        }
+
         foreach (string statement in new[]
         {
+            "INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]) VALUES (NEWID(), NEWID(), 0x00, 0x00, 0, NULL);",
             "UPDATE [placement].[CatalogCounter] SET [Value] = [Value] + 1;",
             "UPDATE [unit].[Attempt] SET [CatalogCount] = 1, [CatalogFirst] = 1 WHERE 1 = 0;",
             "UPDATE [unit].[Attempt] SET [CatalogFirst] = NULL WHERE 1 = 0;",
