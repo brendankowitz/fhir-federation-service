@@ -76,14 +76,26 @@ public sealed class AdministeredClaimsTests
     public void ACensusClaim_AdministeredOnAnotherChain_DoesNotAgree() =>
         AdministeredClaims.AgreeAtFreeze([Claimed(L1, "census"), Claimed(L2, "census"), Administered(L2)]).ShouldBeFalse();
 
-    // Census is non-dispatchable: nothing but its one Administered follows a census Claimed.
+    // Census is non-dispatchable: nothing but its one Administered follows a census Claimed. Each case keeps the complete
+    // census pair and adds only the disallowed record, so the missing-terminal check cannot be what refuses it.
     [Theory]
     [InlineData(EvidenceTransitions.Dispatched)]
     [InlineData(EvidenceTransitions.Unknown)]
     [InlineData(EvidenceTransitions.Completed)]
     [InlineData(EvidenceTransitions.Resolved)]
-    public void ACensusClaim_FollowedByADispatchTransition_DoesNotAgree(string transition) =>
-        AdministeredClaims.AgreeAtFreeze([Claimed(L1, "census"), Ledger(L1, transition, 2)]).ShouldBeFalse();
+    public void ACensusClaim_WithADispatchTransitionAfterItsAdministered_DoesNotAgree(string transition) =>
+        AdministeredClaims.AgreeAtFreeze([Claimed(L1, "census"), Administered(L1), Ledger(L1, transition, 3)]).ShouldBeFalse();
+
+    // A dispatch record between the pair cannot be bound at a legal sequence: Administered is sequence 2 only, so it
+    // cannot follow a record at 2. These drafts are built directly, with both records at 2, to reach the agreement check
+    // in the order a unit's manifest would list them; Bind would refuse them before freeze.
+    [Theory]
+    [InlineData(EvidenceTransitions.Dispatched)]
+    [InlineData(EvidenceTransitions.Unknown)]
+    [InlineData(EvidenceTransitions.Completed)]
+    [InlineData(EvidenceTransitions.Resolved)]
+    public void ACensusClaim_WithADispatchTransitionBetweenItAndItsAdministered_DoesNotAgree(string transition) =>
+        AdministeredClaims.AgreeAtFreeze([Claimed(L1, "census"), Ledger(L1, transition, 2), Administered(L1)]).ShouldBeFalse();
 
     [Fact]
     public void ACensusClaim_AdministeredTwice_DoesNotAgree() =>

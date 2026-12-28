@@ -1,3 +1,4 @@
+using System.Reflection;
 using Ignixa.Federation.Core.Evidence;
 using Shouldly;
 
@@ -5,6 +6,26 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 
 public sealed class EvidenceTransitionsTests
 {
+    // Every declared transition constant, found by reflection, so a constant added to EvidenceTransitions without a
+    // decision here fails. Each is pinned to its stored name and to the one stream that accepts it.
+    private static readonly IReadOnlyDictionary<string, EvidenceStream> PinnedTransitions = new Dictionary<string, EvidenceStream>(StringComparer.Ordinal)
+    {
+        ["Assigned"] = EvidenceStream.Placement,
+        ["Reserved"] = EvidenceStream.Placement,
+        ["Registered"] = EvidenceStream.Placement,
+        ["Committed"] = EvidenceStream.Placement,
+        ["Retired"] = EvidenceStream.Placement,
+        ["Quarantined"] = EvidenceStream.Placement,
+        ["QuarantineCleared"] = EvidenceStream.Placement,
+        ["Claimed"] = EvidenceStream.Ledger,
+        ["ClaimFacts"] = EvidenceStream.Ledger,
+        ["Administered"] = EvidenceStream.Ledger,
+        ["Dispatched"] = EvidenceStream.Ledger,
+        ["Completed"] = EvidenceStream.Ledger,
+        ["Unknown"] = EvidenceStream.Ledger,
+        ["Resolved"] = EvidenceStream.Ledger,
+    };
+
     [Theory]
     [InlineData(EvidenceTransitions.Quarantined)]
     [InlineData(EvidenceTransitions.QuarantineCleared)]
@@ -71,23 +92,22 @@ public sealed class EvidenceTransitionsTests
     [Fact]
     public void TheClosedSets_AreExactlyTheNamedTransitions()
     {
-        // The whole accepted set of each stream, so a name added to one set without a decision here fails.
-        string[] all =
+        (string Field, string Value)[] declared =
         [
-            EvidenceTransitions.Assigned, EvidenceTransitions.Reserved, EvidenceTransitions.Registered,
-            EvidenceTransitions.Committed, EvidenceTransitions.Retired, EvidenceTransitions.Quarantined,
-            EvidenceTransitions.QuarantineCleared, EvidenceTransitions.Claimed, EvidenceTransitions.ClaimFacts,
-            EvidenceTransitions.Administered, EvidenceTransitions.Dispatched, EvidenceTransitions.Completed,
-            EvidenceTransitions.Unknown, EvidenceTransitions.Resolved,
+            .. typeof(EvidenceTransitions)
+                .GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly)
+                .Where(f => f.IsLiteral && f.FieldType == typeof(string))
+                .Select(f => (f.Name, (string)f.GetRawConstantValue()!)),
         ];
 
-        all.Where(t => EvidenceTransitions.IsKnown(EvidenceStream.Placement, t)).ShouldBe(
-        [
-            "Assigned", "Reserved", "Registered", "Committed", "Retired", "Quarantined", "QuarantineCleared",
-        ]);
-        all.Where(t => EvidenceTransitions.IsKnown(EvidenceStream.Ledger, t)).ShouldBe(
-        [
-            "Claimed", "ClaimFacts", "Administered", "Dispatched", "Completed", "Unknown", "Resolved",
-        ]);
+        declared.Select(d => d.Field).ShouldBe(PinnedTransitions.Keys, ignoreOrder: true);
+        foreach ((string field, string value) in declared)
+        {
+            value.ShouldBe(field, $"{field} is written to the canonical body as its own name");
+            foreach (EvidenceStream stream in Enum.GetValues<EvidenceStream>())
+            {
+                EvidenceTransitions.IsKnown(stream, value).ShouldBe(stream == PinnedTransitions[field], $"{field} on the {stream} stream");
+            }
+        }
     }
 }
