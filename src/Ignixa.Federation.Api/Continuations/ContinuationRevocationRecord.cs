@@ -68,11 +68,19 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
     /// </returns>
     public RevocationRecordReading Read()
     {
+        // Whatever is parsed before a read fails is still returned with the failure: a revocation read once is never
+        // forgotten because something later in the same directory was wrong.
+        var entries = new List<RevocationEntry>();
+        var doubtful = new List<RevocationEntry>();
+        var damaged = new List<string>();
+        RevocationRecordReading Failed(RevocationRecordStatus status, string problem) =>
+            new(status, entries, problem) { Doubtful = doubtful, Damaged = damaged };
+
         try
         {
             if (MarkerId(directory.FullName) is null)
             {
-                return RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, NotProvisioned);
+                return Failed(RevocationRecordStatus.Unavailable, NotProvisioned);
             }
 
             // A fresh object, because FileSystemInfo caches its first stat and an operator's chmod must be seen next time.
@@ -80,50 +88,47 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
             bool writableByOthers = !OperatingSystem.IsWindows() && (current.UnixFileMode & WritableByOthers) != 0;
             DateTimeOffset now = DateTimeOffset.UtcNow;
             DateTimeOffset latest = now + ContinuationKeyRing.MaxClockSkew;
-            var entries = new List<RevocationEntry>();
-            var doubtful = new List<RevocationEntry>();
-            var damaged = new List<string>();
             foreach (FileInfo file in current.EnumerateFiles(RevocationEntry.NamePattern, SearchOption.TopDirectoryOnly))
             {
                 // Entries hold only key ids and dates, so who can read them doesn't matter, and an SMB mount fixes every
                 // file's mode anyway. A link could lead anywhere; the gateway never writes one.
                 if (ContinuationKeyRingRepository.ExposureOf(file) == FileExposure.Link)
                 {
-                    return RevocationRecordReading.Failed(
+                    return Failed(
                         RevocationRecordStatus.Unavailable, $"A revocation record entry ({file.Name}, in {Setting}) is a symbolic link; keep real entries in the record's directory.");
                 }
 
                 // Whatever such a file revokes is unknown, so nothing can be honoured until it is removed or renamed.
                 if (RevocationEntry.FromName(file.Name, now) is not { } named)
                 {
-                    return RevocationRecordReading.Failed(
+                    return Failed(
                         RevocationRecordStatus.Invalid,
                         $"A file in the revocation record ({Setting}) looks like an entry but its name, {file.Name}, can't be read as one; no key is honoured until it is removed or renamed.");
                 }
 
                 writableByOthers |= !OperatingSystem.IsWindows() && (file.UnixFileMode & WritableByOthers) != 0;
                 RevocationEntry? content = RevocationEntry.ParseContent(File.ReadAllBytes(file.FullName));
-                RevocationEntry entry = named;
-                if (content is not null && string.Equals(content.FileName, file.Name, StringComparison.Ordinal))
+                bool intact = content is not null && string.Equals(content.FileName, file.Name, StringComparison.Ordinal);
+                RevocationEntry entry = intact ? content! : named;
+                RevocationEntry? other = intact ? null : content;
+
+                // Every key created before it, including any key this replica could create now, would be revoked. Such an
+                // entry is never taken in, not even with the failure.
+                if (entry.Before > latest || other?.Before > latest)
                 {
-                    entry = content;
+                    return Failed(
+                        RevocationRecordStatus.Invalid,
+                        $"A revocation record entry ({file.Name}, in {Setting}) revokes every key created before a date beyond this replica's clock; no key is honoured until it is removed or the clock is fixed.");
                 }
-                else
+
+                if (!intact)
                 {
                     // Honoured from its name; a valid entry for something else in its content is honoured as well.
                     damaged.Add(file.Name);
-                    if (content is not null)
+                    if (other is not null)
                     {
-                        doubtful.Add(content);
+                        doubtful.Add(other);
                     }
-                }
-
-                // Every key created before it, including any key this replica could create now, would be revoked.
-                if (entry.Before > latest || (content is not null && content != entry && content.Before > latest))
-                {
-                    return RevocationRecordReading.Failed(
-                        RevocationRecordStatus.Invalid,
-                        $"A revocation record entry ({file.Name}, in {Setting}) revokes every key created before a date beyond this replica's clock; no key is honoured until it is removed or the clock is fixed.");
                 }
 
                 entries.Add(entry);
@@ -138,7 +143,7 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, $"The revocation record ({Setting}) can't be read.");
+            return Failed(RevocationRecordStatus.Unavailable, $"The revocation record ({Setting}) can't be read.");
         }
     }
 
@@ -184,7 +189,7 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
 
 /// <summary>One read of the revocation record.</summary>
 /// <param name="Status">Read, unavailable or invalid.</param>
-/// <param name="Entries">Every entry, when read.</param>
+/// <param name="Entries">Every entry when read; when the read failed, the entries parsed before it did.</param>
 /// <param name="Problem">Why it couldn't be used; names settings, never paths.</param>
 internal sealed record RevocationRecordReading(RevocationRecordStatus Status, IReadOnlyList<RevocationEntry> Entries, string? Problem)
 {

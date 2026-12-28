@@ -58,7 +58,11 @@ internal enum RevocationRecordStatus
     /// <summary>The marker is missing, or the directory or an entry can't be read or is refused by the permission rules.</summary>
     Unavailable,
 
-    /// <summary>An entry can't be parsed or its name doesn't match its content, or the record is placed inside the ring.</summary>
+    /// <summary>
+    /// A file that looks like an entry has a name that can't be read as one, an entry revokes every key created before a
+    /// date beyond the clock's skew window, or the record is placed inside the ring: no key is honoured. An entry whose
+    /// content is damaged is not this; it is honoured from its name and reported through <see cref="RevocationRecordState.Damaged"/>.
+    /// </summary>
     Invalid,
 }
 

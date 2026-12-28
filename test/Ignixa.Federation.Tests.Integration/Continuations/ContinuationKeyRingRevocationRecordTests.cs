@@ -1172,6 +1172,37 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         await replica.WaitForReadinessAsync();
     }
 
+    // Next round, 1: what a failed read had already parsed is kept; a revocation read once is never forgotten.
+    [Fact]
+    public async Task EntryReadBeforeTheReadFailed_IsKept_AndWrittenBackOnceTheRecordReadsClean()
+    {
+        using var ring = new RingDirectory();
+        string underRecorded;
+        Guid recorded;
+        using (SearchHost seed = Replica(ring, timing: Fast))
+        {
+            recorded = KeyOf(ring.KeyFiles.Single());
+            underRecorded = await FirstNextAsync(seed);
+        }
+
+        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+
+        // A valid entry, and a file whose name can't be read, sorted after it: every read fails, after parsing the entry.
+        WriteEntry(ring.Record, RevocationEntry.ForKey(recorded, DateTimeOffset.UtcNow));
+        string bad = Path.Combine(ring.Record.Path, "revoked-zz.json");
+        await File.WriteAllTextAsync(bad, "?", TestContext.Current.CancellationToken);
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
+        await WaitForHealthAsync(replica, h => h.Description?.Contains("revoked-zz.json", StringComparison.Ordinal) == true);
+
+        // Both files go before the record ever reads clean.
+        File.Delete(ring.Record.EntryFor(recorded));
+        File.Delete(bad);
+
+        await replica.WaitForReadinessAsync();
+        (await replica.FollowAsync(underRecorded)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        await UntilExistsAsync(ring.Record.EntryFor(recorded));
+    }
+
     private static Guid KeyOf(string keyFile) => Guid.Parse(Path.GetFileNameWithoutExtension(keyFile)["key-".Length..]);
 
     // A directory link any user can create: a junction on Windows, a symbolic link elsewhere.

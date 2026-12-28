@@ -691,6 +691,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             LogRecordWritableByOthers(_logger);
         }
 
+        // Every entry read, even by a read that then failed, is taken in and reaches the gate first: a revocation read once
+        // is never forgotten.
+        TakeIn(reading);
+
         switch (reading.Status)
         {
             case RevocationRecordStatus.Invalid:
@@ -717,10 +721,29 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 return true;
         }
 
+        // Only a clean read shows what is missing from the record, to write back.
         _invalidProblem = null;
         _damagedProblem = DamagedProblem(reading.Damaged);
         var present = reading.Entries.Select(e => e.FileName).ToHashSet(StringComparer.Ordinal);
         missing = [.. _known.Values.Where(e => !present.Contains(e.FileName))];
+        _recordState = new RevocationRecordState(RevocationRecordStatus.Read, _reconciled, null) { Damaged = _damagedProblem };
+
+        // Data Protection may be serving a key the record now revokes: no link can be issued under it, so this replica isn't
+        // ready until a ring read gives it another, even if that read fails.
+        if (_serving is { } serving && IsRevokedHere(serving) && _state.Outcome != KeyRingOutcome.NoUsableKey)
+        {
+            NoUsableKey($"Data Protection serves key {serving}, which the revocation record ({RevocationsSetting}) revokes; this replica isn't ready until the ring gives it another.");
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Takes in what a record read found: its entries (remembered, so one that later disappears is written back), what
+    /// damaged entries' content names besides, and, at once, the keys they revoke, published to the gate.
+    /// </summary>
+    private void TakeIn(RevocationRecordReading reading)
+    {
         foreach (RevocationEntry entry in reading.Entries)
         {
             _known.TryAdd(entry.FileName, entry);
@@ -755,17 +778,6 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         _doubtful.UnionWith(reading.Doubtful.Select(e => e.Key).OfType<Guid>());
         _doubtful.UnionWith(_created.Where(k => _doubtfulBefore.Any(d => k.Value < d)).Select(k => k.Key));
         PublishToGate();
-
-        _recordState = new RevocationRecordState(RevocationRecordStatus.Read, _reconciled, null) { Damaged = _damagedProblem };
-
-        // Data Protection may be serving a key the record now revokes: no link can be issued under it, so this replica isn't
-        // ready until a ring read gives it another, even if that read fails.
-        if (_serving is { } serving && IsRevokedHere(serving) && _state.Outcome != KeyRingOutcome.NoUsableKey)
-        {
-            NoUsableKey($"Data Protection serves key {serving}, which the revocation record ({RevocationsSetting}) revokes; this replica isn't ready until the ring gives it another.");
-        }
-
-        return true;
     }
 
     private static string? DamagedProblem(IReadOnlyList<string> damaged) => damaged switch
@@ -1327,8 +1339,6 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         Busy,
         Unwritable,
     }
-
-    /// <summary>The last cycle's result, and when the key it loaded stops being usable.</summary>
 
     /// <summary>The shared ring's repository and encryptor, and whether something else had already configured key storage.</summary>
     private sealed class SharedRing(ContinuationKeyRingRepository repository, IXmlEncryptor? encryptor)
