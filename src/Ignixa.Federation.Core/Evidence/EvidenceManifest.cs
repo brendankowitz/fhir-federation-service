@@ -43,18 +43,26 @@ public sealed class EvidenceManifest
     /// <summary>
     /// The most members, and so the most changes in one unit: 8,192. The largest supported unit, a bundle of 1,000
     /// creates, has 3,002 under the current catalog and ledger derivations (three per create, two for the claim). It
-    /// also bounds <see cref="Dependencies"/>, since each prior manifest a unit relies on
-    /// is named by a member's predecessor.
+    /// also bounds the external predecessors' attempts in <see cref="Dependencies"/>, since each is named by a member;
+    /// <see cref="MaxReliedOnDependencies"/> bounds the rest.
     /// </summary>
     public const int MaxMembers = 8192;
+
+    /// <summary>
+    /// The most relied-on dependencies: 64. These are the <see cref="Dependencies"/> that are not an external
+    /// predecessor's attempt, such as the sealed control attempts a dispatch authorization relies on (the issuer's
+    /// latest membership attempt and the target shard's latest epoch attempt).
+    /// </summary>
+    public const int MaxReliedOnDependencies = 64;
 
     /// <summary>The most affected keys: the bound on every unit's lock set, <see cref="PlacementLockSet.MaxKeys"/>.</summary>
     public const int MaxAffectedKeys = PlacementLockSet.MaxKeys;
 
     /// <summary>
     /// The most bytes a stored manifest may have: 8 MiB, above the largest legal manifest (<see cref="MaxMembers"/>
-    /// members with predecessors and 19-digit sequences, as many dependencies and <see cref="MaxAffectedKeys"/> keys
-    /// with 64-character key IDs: about 6.7 MB). <see cref="Decode"/> refuses a longer document before reading it.
+    /// members with predecessors and 19-digit sequences, as many predecessor dependencies plus
+    /// <see cref="MaxReliedOnDependencies"/> relied-on ones, and <see cref="MaxAffectedKeys"/> keys with 64-character
+    /// key IDs: about 6.7 MB). <see cref="Decode"/> refuses a longer document before reading it.
     /// </summary>
     public const int MaxManifestBytes = 8 * 1024 * 1024;
 
@@ -68,7 +76,11 @@ public sealed class EvidenceManifest
     /// <see cref="MaxAffectedKeys"/>, distinct, in canonical lock order and from one identity-key lineage. It is checked,
     /// never normalized, so a persisted manifest that is not canonical is rejected rather than repaired. Copied.
     /// </param>
-    /// <param name="dependencies">The exact prior manifests this unit relies on, at most <see cref="MaxMembers"/>; copied.</param>
+    /// <param name="dependencies">
+    /// The prior manifests this unit relies on, in <see cref="CanonicalDependencyOrder"/>: distinct prior attempts,
+    /// every external predecessor's attempt among them, and at most <see cref="MaxReliedOnDependencies"/> others; see
+    /// <see cref="Dependencies"/>. Checked, never sorted; copied.
+    /// </param>
     /// <exception cref="ArgumentException">An argument breaks one of the invariants above.</exception>
     public EvidenceManifest(Guid attemptId, Guid activationId, string unitBinding, IReadOnlyList<ManifestMember> members,
         IReadOnlyList<PlacementLockKey> affectedKeys, IReadOnlyList<ManifestReceipt> dependencies)
@@ -79,18 +91,24 @@ public sealed class EvidenceManifest
         Members = Array.AsReadOnly(members.ToArray());
         AffectedKeys = PlacementLockSet.FromCanonical(affectedKeys, nameof(affectedKeys));
         Dependencies = Array.AsReadOnly(dependencies.ToArray());
-        var priorAttempts = new HashSet<Guid>();
-        if (Dependencies.Count > MaxMembers
-            || !Dependencies.All(d => d is not null && d.AttemptId != attemptId && priorAttempts.Add(d.AttemptId)))
-        {
-            throw new ArgumentException($"Expected at most {MaxMembers} distinct prior attempts.", nameof(dependencies));
-        }
-
         if (Members.Count == 0 || Members.Count > MaxMembers)
         {
             throw new ArgumentException($"A manifest has 1 to {MaxMembers} members; an unchanged unit has none.", nameof(members));
         }
 
+        // Strictly ascending in the canonical order, so also distinct; never this attempt.
+        for (int i = 0; i < Dependencies.Count; i++)
+        {
+            if (Dependencies[i] is not { } dependency || dependency.AttemptId == attemptId
+                || (i > 0 && CompareAttempts(Dependencies[i - 1].AttemptId, dependency.AttemptId) >= 0))
+            {
+                throw new ArgumentException(
+                    "Dependencies must be distinct prior attempts in ascending ordinal order of their lowercase D form.", nameof(dependencies));
+            }
+        }
+
+        var dependencyAttempts = Dependencies.Select(d => d.AttemptId).ToHashSet();
+        var predecessorAttempts = new HashSet<Guid>();
         var heads = new Dictionary<string, EvidenceReceipt>(StringComparer.Ordinal);
         foreach (ManifestMember member in Members)
         {
@@ -102,12 +120,24 @@ public sealed class EvidenceManifest
             string chain = member.Receipt.Chain;
             if (heads.TryGetValue(chain, out EvidenceReceipt? prior)
                 ? member.Predecessor != prior
-                : member.Predecessor is { } external && !priorAttempts.Contains(external.AttemptId))
+                : member.Predecessor is { } external && !dependencyAttempts.Contains(external.AttemptId))
             {
                 throw new ArgumentException("Missing or inconsistent predecessor dependency.", nameof(members));
             }
 
+            if (prior is null && member.Predecessor is { } predecessor)
+            {
+                predecessorAttempts.Add(predecessor.AttemptId);
+            }
+
             heads[chain] = member.Receipt;
+        }
+
+        // Every predecessor attempt is a dependency, so the rest are the relied-on ones.
+        if (Dependencies.Count - predecessorAttempts.Count > MaxReliedOnDependencies)
+        {
+            throw new ArgumentException(
+                $"A manifest relies on at most {MaxReliedOnDependencies} attempts besides its external predecessors'.", nameof(dependencies));
         }
     }
 
@@ -131,8 +161,35 @@ public sealed class EvidenceManifest
     /// </summary>
     public PlacementLockSet AffectedKeys { get; }
 
-    /// <summary>Gets the exact prior manifests this unit relies on.</summary>
+    /// <summary>
+    /// Gets the prior manifests this unit relies on: one set in one order. The attempts are distinct and strictly
+    /// ascending by the ordinal order of their lowercase <c>D</c> form (<see cref="CanonicalDependencyOrder"/>; SQL
+    /// Server's <c>uniqueidentifier</c> order differs). The set holds every external predecessor's attempt and may hold up to
+    /// <see cref="MaxReliedOnDependencies"/> other relied-on attempts. The relied-on ones are the set minus the
+    /// predecessors' attempts; nothing else marks them.
+    /// </summary>
     public IReadOnlyList<ManifestReceipt> Dependencies { get; }
+
+    /// <summary>
+    /// Orders dependencies canonically for <see cref="Dependencies"/>: ascending by
+    /// <see cref="string.CompareOrdinal(string, string)"/> of each attempt's lowercase <c>D</c> form. A builder calls
+    /// this; the constructor only checks the order, so a stored manifest that is out of order is refused, not repaired.
+    /// </summary>
+    /// <param name="dependencies">The dependencies, in any order.</param>
+    /// <returns>A new array of the same dependencies in canonical order.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="dependencies"/> or one of its items is null.</exception>
+    public static ManifestReceipt[] CanonicalDependencyOrder(IEnumerable<ManifestReceipt> dependencies)
+    {
+        ArgumentNullException.ThrowIfNull(dependencies);
+        ManifestReceipt[] ordered = [.. dependencies];
+        if (ordered.Any(d => d is null))
+        {
+            throw new ArgumentNullException(nameof(dependencies), "A dependency cannot be null.");
+        }
+
+        Array.Sort(ordered, (x, y) => CompareAttempts(x.AttemptId, y.AttemptId));
+        return ordered;
+    }
 
     /// <summary>
     /// Computes the unit binding that every record of a frozen unit carries: SHA-256 over the length-prefixed domain
@@ -195,9 +252,11 @@ public sealed class EvidenceManifest
     /// The checks, in order: the length is at most <see cref="MaxManifestBytes"/>; every byte is printable ASCII,
     /// 0x20 to 0x7E (<see cref="EvidenceFormat"/>); the SHA-256 is the receipt's content
     /// hash; each member is read by its expected name at its expected position, unescaped, with no list longer than its
-    /// cap; the format version is one this build reads; the manifest is built through the public constructors, so every
+    /// cap (for dependencies, the distinct external predecessor attempts plus <see cref="MaxReliedOnDependencies"/>);
+    /// the format version is one this build reads; the manifest is built through the public constructors, so every
     /// invariant re-runs (each receipt's path, each predecessor's chain position, the canonical lock set and the
-    /// dependencies); its re-encoding equals the stored bytes; and its attempt is the receipt's.
+    /// dependencies' order, completeness and relied-on cap); its re-encoding equals the stored bytes; and its attempt is
+    /// the receipt's.
     /// </remarks>
     /// <param name="utf8">The stored bytes.</param>
     /// <param name="receipt">The receipt the bytes were read under.</param>
@@ -270,9 +329,16 @@ public sealed class EvidenceManifest
             CanonicalJson.Property(ref reader, "dependencies"u8);
             CanonicalJson.StartArray(ref reader);
             var dependencies = new List<ManifestReceipt>();
+
+            // At most every distinct external predecessor attempt plus the relied-on cap; the constructor checks exactly.
+            int dependencyCap = members
+                .Select(m => m.Predecessor?.AttemptId)
+                .Where(a => a is { } prior && prior != attemptId)
+                .Distinct()
+                .Count() + MaxReliedOnDependencies;
             while (!CanonicalJson.TryEndArray(ref reader))
             {
-                CanonicalJson.Expect(dependencies.Count < MaxMembers);
+                CanonicalJson.Expect(dependencies.Count < dependencyCap);
                 CanonicalJson.StartObject(ref reader);
                 CanonicalJson.Property(ref reader, "attemptId"u8);
                 Guid dependency = CanonicalJson.Guid(ref reader);
@@ -389,4 +455,9 @@ public sealed class EvidenceManifest
         CanonicalJson.Property(ref reader, "contentHash"u8);
         return new EvidenceReceipt(blobName, CanonicalJson.String(ref reader));
     }
+
+    // The one canonical dependency order: the ordinal order of the lowercase D form, the order the encoded attempt IDs
+    // sort in as text. Guid.CompareTo happens to agree (it compares the fields unsigned, in printed order); SQL Server's
+    // uniqueidentifier order and byte-array order do not, so a list sorted by either is refused.
+    private static int CompareAttempts(Guid x, Guid y) => string.CompareOrdinal(x.ToString("D"), y.ToString("D"));
 }
