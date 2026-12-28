@@ -190,6 +190,25 @@ public sealed class UnitChangesTests
         UnitChanges.ClaimFactsAgree(drafts).ShouldBeFalse();
     }
 
+    // Juniper on #197: RebuildUnit indexes each Claimed by its claimFactsHash and refuses a repeated one, so a unit whose two
+    // winning claims name the same ClaimFacts payload hash would commit and never rebuild. Under a conforming AEAD it cannot
+    // happen (each claim's associated data binds its own ledger key and admission ID), but the hash is of the protector's
+    // output, and IReplayFactProtector is a seam with no production implementation that may return any bytes: a protector
+    // that returns the same ciphertext twice gives two claims one payload hash. Pairing first in, first out, both pairs
+    // agree, so freeze refuses the repeat itself.
+    [Fact]
+    public void ClaimFactsAgree_RefusesTwoClaimsNamingTheSamePayloadHash()
+    {
+        ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
+        string hash = payload.ComputePayloadHash();
+
+        UnitChanges.ClaimFactsAgree([ClaimFactsDraft(payload), ClaimedDraft(hash), ClaimFactsDraft(payload), ClaimedDraft(hash)])
+            .ShouldBeFalse();
+        UnitChanges.ClaimFactsAgree(
+            [ClaimFactsDraft(payload), ClaimedDraft(hash), ClaimFactsDraft(TestPayloads.Sealed(1, 9)), ClaimedDraft(TestPayloads.Sealed(1, 9).ComputePayloadHash())])
+            .ShouldBeTrue("two claims with distinct payloads agree");
+    }
+
     // #169: the order of CommitAsync's freeze rules, held as pure calls. An Administered with no census Claimed on its chain
     // binds and has no claim to pair, so the census binding is the first rule to refuse it (the AdministeredAgreement
     // stage); the container test drives this unit through the real freeze.
