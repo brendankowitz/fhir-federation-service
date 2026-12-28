@@ -1256,6 +1256,36 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         }
     }
 
+    // Item 1 (coordinator): a read that learns a revocation and then fails is taken in; if that revocation covers the key
+    // Data Protection serves, no link can be issued here, so the replica isn't ready, as after a clean read, even with the
+    // ring down too.
+    [Fact]
+    public async Task ServingKeyRevokedByAReadThatThenFails_IsNotReady_EvenWithTheRingDown()
+    {
+        using var ring = new RingDirectory();
+        using var gate = new RecordGate();
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateRecord(gate));
+        Guid serving = KeyOf(ring.KeyFiles.Single());
+        string issued = await FirstNextAsync(replica);
+
+        ring.DenyListing();
+        try
+        {
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
+            gate.AfterRead = reading => reading with { Status = RevocationRecordStatus.Unavailable, Problem = "The revocation record failed part-way through a read." };
+            WriteEntry(ring.Record, RevocationEntry.ForKey(serving, DateTimeOffset.UtcNow));
+
+            await UntilAsync(async () => await RefusedAsync(replica, issued), "the key the failed read learned is refused");
+            HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+            health.Description.ShouldNotBeNull().ShouldContain(serving.ToString());
+            ShouldBeOutcome(await replica.GetAsync(PagedQuery), HttpStatusCode.ServiceUnavailable, "transient");
+        }
+        finally
+        {
+            ring.Restore();
+        }
+    }
+
     // Item 2 (Juniper): the capture at the end of a check that returned early (here, the ring unmounted) reports what it
     // couldn't write, in the state that check already published, without changing its status.
     [Fact]

@@ -791,6 +791,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 // Reconciled before: the revoked set stands and only grows from the ring, which this check still reads;
                 // revocations wait to be recorded until the record answers. A damaged entry seen before is still damaged.
                 _recordState = new RevocationRecordState(RevocationRecordStatus.Unavailable, true, reading.Problem) { Damaged = _damagedProblem };
+
+                // What the read took in before it failed may revoke the key Data Protection serves, as after a clean read.
+                RefuseServingKeyIfRevoked();
                 return true;
         }
 
@@ -800,15 +803,21 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         var present = reading.Entries.Select(e => e.FileName).ToHashSet(StringComparer.Ordinal);
         missing = [.. _known.Values.Where(e => !present.Contains(e.FileName))];
         _recordState = new RevocationRecordState(RevocationRecordStatus.Read, _reconciled, null) { Damaged = _damagedProblem };
+        RefuseServingKeyIfRevoked();
+        return true;
+    }
 
-        // Data Protection may be serving a key the record now revokes: no link can be issued under it, so this replica isn't
-        // ready until a ring read gives it another, even if that read fails.
+    /// <summary>
+    /// Data Protection may be serving a key the record now revokes: no link can be issued under it, so this replica isn't
+    /// ready until a ring read gives it another (the check goes on to the ring, which may create a successor), even if that
+    /// read fails.
+    /// </summary>
+    private void RefuseServingKeyIfRevoked()
+    {
         if (_serving is { } serving && IsRevokedHere(serving) && _state.Outcome != KeyRingOutcome.NoUsableKey)
         {
             NoUsableKey($"Data Protection serves key {serving}, which the revocation record ({RevocationsSetting}) revokes; this replica isn't ready until the ring gives it another.");
         }
-
-        return true;
     }
 
     /// <summary>
