@@ -913,14 +913,17 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     // #154 (Copilot Jb39R): a read derives every key from its frame before any SQL and opens the sealed facts only after
     // it has committed, releasing F and K, and closed its connection. A protector that stalls (a remote KMS, say) then holds
-    // no placement lock: while it blocks, no session holds F or an application lock, and a unit takes F exclusively and the
-    // frame's K at once.
+    // no placement lock: while it blocks, no session holds F or an application lock, a session takes F exclusively and the
+    // frame's K at once, and a claim on the same frame opens its unit under F and K and decides.
     [Fact]
     public async Task AReadWhoseProtectorStalls_HoldsNeitherFNorK_WhileItOpens()
     {
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
-        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        LedgerIntent intent = fixture.Intent();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        SqlMutationLedger claimant = Ledger(db.ConnectionString);
+        (await ClaimSealedAsync(units, claimant, intent)).ShouldBeTrue();
         using var opener = new PausingOpener(Facts);
         Task<LedgerRecord?> read = Task.Run(() => Ledger(db.ConnectionString, opener).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct), Ct);
         opener.Entered.Wait(Long, Ct).ShouldBeTrue("the read reached its first open");
@@ -952,6 +955,14 @@ public sealed class LedgerTests(SqlServerContainer sql)
             }
 
             await transaction.RollbackAsync(Ct);
+        }
+
+        // A claim on the same K opens its unit at once (F shared, K exclusive) and decides: it loses, the record exists.
+        using (EncryptionAllotment allotment = await claimant.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct))
+        {
+            await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+            (await claimant.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeFalse();
+            await unit.CommitAsync([], Ct);
         }
 
         read.IsCompleted.ShouldBeFalse("the protector still blocks the read");
