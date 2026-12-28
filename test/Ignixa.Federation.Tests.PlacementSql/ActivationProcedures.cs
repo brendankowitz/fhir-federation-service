@@ -17,8 +17,9 @@ internal static class ActivationProcedures
         await using var command = new SqlCommand("[unit].[BootstrapActivation]", connection, transaction) { CommandType = CommandType.StoredProcedure };
         command.Parameters.Add(new SqlParameter("@transitionId", transitionId));
         command.Parameters.Add(new SqlParameter("@activationId", activationId));
-        command.Parameters.Add(new SqlParameter("@databaseName", SqlDbType.NVarChar, 128) { Value = databaseName });
-        command.Parameters.Add(new SqlParameter("@keyId", SqlDbType.VarChar, 64) { Value = keyId });
+        // Sizes are left to SqlClient, so a long argument reaches the procedure whole and is refused there, not cut here.
+        command.Parameters.Add(new SqlParameter("@databaseName", databaseName));
+        command.Parameters.Add(new SqlParameter("@keyId", keyId));
         return await RunAsync(command);
     }
 

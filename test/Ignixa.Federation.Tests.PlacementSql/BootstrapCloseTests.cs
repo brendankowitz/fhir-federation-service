@@ -73,7 +73,21 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
 
         await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, Guid.NewGuid(), databaseName: db.Name + " "));
         await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, Guid.NewGuid(), databaseName: db.Name.ToUpperInvariant()));
+        await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, Guid.NewGuid(), databaseName: db.Name.PadRight(200, 'x')));
 
+        await NothingWrittenAsync(db);
+    }
+
+    [Fact]
+    public async Task Bootstrap_WithAKeyIdTooLong_IsRefusedByTheKeyIdCheck_NotTruncated()
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        SqlException error = await Should.ThrowAsync<SqlException>(() => ActivationProcedures.InTransactionAsync(
+            db.ConnectionString,
+            (connection, transaction) => ActivationProcedures.BootstrapAsync(connection, transaction, Guid.NewGuid(), Activation, db.Name, new string('k', 65))));
+        error.Number.ShouldBe(547);
+        error.Message.ShouldContain("CK_Activation_KeyId");
         await NothingWrittenAsync(db);
     }
 
