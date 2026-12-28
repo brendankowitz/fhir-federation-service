@@ -859,6 +859,29 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await RowsAsync(db)).ShouldBe(NoRows);
     }
 
+    // A3.3c-2a guard (design 6.1): a manifest receipt the store agrees on, on append and on read-back, but that is not the
+    // SHA-256 of the manifest's bytes, is refused before COMMIT (CommitSeal.FromCommitted's receipt check), leaving no SQL
+    // row; the same locks then commit through a truthful writer. Green on main by design: it guards the check's move from
+    // the manifest read-back into the attempt insert.
+    [Fact]
+    public async Task AManifestReceiptTheStoreAgreesOn_ButNotItsBytesHash_IsRefused_AndTheSameLocksThenCommit()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var lying = new SqlPlacementUnits(
+            db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, new MisreportingWriter(store, "a manifest hash the store agrees on"));
+        var fixture = new LedgerFixture();
+
+        ClaimRun refused = await ClaimAsync(lying, Ledger(db, store, units: lying), fixture.Intent());
+
+        refused.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        refused.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+
+        ClaimRun truthful = await ClaimAsync(Units(db, store), Ledger(db, store), IntentFor(fixture, fixture.Identities));
+        truthful.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+    }
+
     // 27 (PR #121 _19)
     [Fact]
     public async Task AClaimsManifest_AndItsPendingMembership_IncludeItsEvidenceHeadLocks()
@@ -1555,11 +1578,20 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         public async Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default)
         {
             ManifestReceipt actual = await store.AppendManifestAsync(manifest, cancellationToken);
-            return misreport == "a manifest hash of other bytes" ? new ManifestReceipt(actual.AttemptId, Other(actual.ContentHash)) : actual;
+            return misreport is "a manifest hash of other bytes" or "a manifest hash the store agrees on"
+                ? new ManifestReceipt(actual.AttemptId, Other(actual.ContentHash))
+                : actual;
         }
 
-        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
-            store.GetManifestAsync(attemptId, cancellationToken);
+        // "A manifest hash the store agrees on": the read-back reports the same wrong hash as the append, with the true
+        // manifest, so only the hash of the manifest's bytes can tell.
+        public async Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default)
+        {
+            (EvidenceManifest Manifest, ManifestReceipt Receipt)? stored = await store.GetManifestAsync(attemptId, cancellationToken);
+            return misreport == "a manifest hash the store agrees on" && stored is { } found
+                ? (found.Manifest, new ManifestReceipt(found.Receipt.AttemptId, Other(found.Receipt.ContentHash)))
+                : stored;
+        }
 
         public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) =>
             store.ReadRecordAsync(receipt, cancellationToken);
