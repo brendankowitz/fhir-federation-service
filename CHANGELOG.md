@@ -412,6 +412,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Fixed
 
+- **Placement SQL: foreign units, command timeouts and read cleanup (#154).** A ledger claim refuses a unit its own
+  placement units did not open (`ArgumentException`, unit not doomed). The units' session-settings and `XACT_STATE`
+  commands and the encryption counter's reserve now set their own command timeouts, so `Command Timeout=0` in a
+  connection string never applies to them. The ledger read's transaction and connection cleanup runs inside
+  `PlacementSqlBoundary`.
 - **Ledger claim-facts follow-ups (#118).** The ClaimFacts record carries the common ledger facts (fingerprint,
   caller-scope hash, grant digest, interaction kind), so a writer can adopt it on 412. `ClaimExpectation` no longer
   prints its version id. A unit's K lock refuses a missing `sp_getapplock` result instead of reading it as acquired. A
