@@ -230,6 +230,34 @@ public sealed class EvidenceRecordCodecTests
     private static EvidenceReceipt PlacementReceiptAt(long sequence, string hash) =>
         EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Placement, Convert.FromHexString(PlacementKey), sequence, hash);
 
+    // A ledger Administered is a census claim's terminal, directly after its Claimed, so it is sequence 2 only (#169,
+    // Addendum 12). The ledger KAT's bytes with that transition at another sequence, under its own hash and path.
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    public void Decode_ReadsAnAdministeredLedgerRecordAtSequenceTwoOnly(long sequence, bool decodes)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(LedgerKat
+            .Replace("\"sequence\":1,", $"\"sequence\":{sequence},", StringComparison.Ordinal)
+            .Replace("\"transition\":\"Claimed\"", "\"transition\":\"Administered\"", StringComparison.Ordinal)
+            .Replace(new string('0', 64), sequence == 1 ? new string('0', 64) : new string('a', 64), StringComparison.Ordinal));
+        EvidenceReceipt receipt = EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Ledger, Convert.FromHexString(LedgerKey), sequence, Hash(bytes));
+
+        if (decodes)
+        {
+            EvidenceRecord decoded = EvidenceRecord.Decode(bytes, receipt);
+
+            decoded.Transition.ShouldBe(EvidenceTransitions.Administered);
+            decoded.Sequence.ShouldBe(2);
+            decoded.Encode().ShouldBe(bytes);
+        }
+        else
+        {
+            ShouldBeMalformed(() => EvidenceRecord.Decode(bytes, receipt), $"Administered at {sequence}");
+        }
+    }
+
     [Fact]
     public void TheLargestLegalRecord_FitsTheCap_AndRoundTrips()
     {
