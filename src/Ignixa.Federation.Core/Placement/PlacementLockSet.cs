@@ -16,8 +16,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// </para>
 /// <para>
 /// The set holds no reversible bytes, so it can be persisted as a manifest's affected keys and as the K part of a
-/// pending-seal obligation (a control change's obligation also holds its control keys, which are never locked), and
-/// recovery reacquires exactly it. Instances are immutable and safe to share across threads.
+/// pending-seal obligation, and recovery reacquires exactly it. A control change's obligation would also hold its
+/// control keys, which are never locked, but the Part 1 candidate excludes control-bearing units and its manifest has
+/// no <c>controlKeys</c> member (reserved for control evidence, #187). Instances are immutable and safe to share across
+/// threads.
 /// <see cref="ToString"/> reveals only the size and lineage.
 /// </para>
 /// </remarks>

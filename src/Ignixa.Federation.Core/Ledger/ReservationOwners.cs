@@ -9,12 +9,14 @@ namespace Ignixa.Federation.Core.Ledger;
 /// and the ledger key L. A replay of the same ledger entry derives the same owner, and two entries never share one.
 /// </summary>
 /// <remarks>
-/// Batch children (their stable keyed child keys) and census owners have their own derivations, which arrive with them.
+/// Batch children (their stable keyed child keys) have their own derivation, which arrives with them. Census chunks
+/// need none: a census chunk's identities are owned by <see cref="OfLedgerEntry"/> of the chunk's ledger entry
+/// (Addendum 12, #169).
 /// Exposed so the freeze-time pair match (<see cref="CreatePairs"/>) and the catalog derive the owner the same way.
 /// </remarks>
 public static class ReservationOwners
 {
-    // The ledger frame's kind, as PlacementFrame.Ledger frames it; it domain-separates ledger owners from census owners.
+    // The ledger frame's kind, as PlacementFrame.Ledger frames it; it domain-separates ledger owners from other framed hashes.
     private static readonly byte[] LedgerKind = [(byte)PlacementFrameKind.Ledger];
 
     /// <summary>Derives the owner of the identities a ledger entry reserves.</summary>
