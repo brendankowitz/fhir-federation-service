@@ -185,6 +185,19 @@ public sealed class RebuildUnitTests
         ShouldBeRefused(unit);
     }
 
+    [Fact]
+    public void RebuildUnit_TwoClaimsSharingAnAdmissionId_AreRefused()
+    {
+        // Each claim alone is valid (its own ledger key, its facts sealed under the shared id), but the ledger holds an
+        // admission once ([ledger].[Intent] UQ_Intent_AdmissionId), so the unit could not be restored.
+        UnitClaim first = UnitClaim.Of("1", "update");
+        var second = new UnitClaim(new LedgerFixture("2", admissionId: first.Fixture.AdmissionId), first.Target);
+        var alone = new SealedUnit(second);
+        Rebuild(alone.Commit(), alone.Protector).Claims.ShouldHaveSingleItem();
+
+        ShouldBeRefused(new SealedUnit(first, second));
+    }
+
     [Theory]
     [InlineData("transaction")]
     [InlineData("batch")]

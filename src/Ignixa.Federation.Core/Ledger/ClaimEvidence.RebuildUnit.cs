@@ -32,9 +32,13 @@ public static partial class ClaimEvidence
     /// <item>each <c>ClaimFacts</c> record pairs with exactly one <c>Claimed</c> record, the one whose
     /// <c>claimFactsHash</c> is the SHA-256 of its payload, and no record is left unpaired;</item>
     /// <item>each pair rebuilds as <see cref="Rebuild"/> rebuilds a claim (steps 2 to 8), creates included;</item>
+    /// <item>no two claims share an admission id, which the ledger holds once (<c>[ledger].[Intent]</c>'s
+    /// <c>UQ_Intent_AdmissionId</c>), so such a unit could not be restored. Two claims cannot share a ledger key: their
+    /// records would be two geneses of the same chains, which the manifest refuses;</item>
     /// <item>the placement members are exactly the changes the claims' creates derive (<see cref="CreateEvidence.Reserved"/>,
     /// <see cref="CreateEvidence.Assigned"/>), each once: the target's and the sentinel's <c>Reserved</c> of every pair, and
-    /// an <c>Assigned</c> only for a key that a pair places by. Every pair under one placement key pins one common shard
+    /// an <c>Assigned</c> only for a key that a pair places by. So no two pairs reserve one identity or one sentinel (the
+    /// catalog holds each once), and no key is assigned twice. Every pair under one placement key pins one common shard
     /// and placement epoch, whether or not the unit created that key's assignment; only when it did must that epoch be
     /// 1;</item>
     /// <item>the manifest's affected keys cover the locks each pair is reserved under (<see cref="CreateEvidence.ReserveLocks"/>)
@@ -148,7 +152,7 @@ public static partial class ClaimEvidence
                 claims.Add(Claim(federation, keys, opener, unit, claimed, envelope));
             }
 
-            if (claimedByHash.Count != 0)
+            if (claimedByHash.Count != 0 || claims.DistinctBy(claim => claim.Binding.AdmissionId).Count() != claims.Count)
             {
                 throw new PlacementUnavailableException();
             }
