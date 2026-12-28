@@ -459,6 +459,15 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
+        // A census claim is administered, never dispatched (#169): the census kind and Administered agree both ways over
+        // the bound drafts, before any append. Provider facts again, so a disagreement is the unit's: 503.
+        if (!AdministeredClaims.AgreeAtFreeze(bound))
+        {
+            RefusedAt = SqlUnitStage.AdministeredAgreement;
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
         Guid attemptId = Guid.NewGuid();
         try
         {
