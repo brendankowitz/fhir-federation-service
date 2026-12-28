@@ -19,6 +19,19 @@ internal static class OpenActivation
         "IncarnationServer", "IncarnationCreated", "ApprovalId", "ApprovalDigest",
     ];
 
+    // Each required column that is half of a pair the schema keeps present or absent together, with its partner.
+    private static readonly Dictionary<string, string> Partners = new(StringComparer.Ordinal)
+    {
+        ["ApprovalId"] = "ApprovalDigest",
+        ["ApprovalDigest"] = "ApprovalId",
+        ["IncarnationServer"] = "IncarnationCreated",
+        ["IncarnationCreated"] = "IncarnationServer",
+    };
+
+    /// <summary>Gets the columns <see cref="InsertAsync"/> leaves NULL for <paramref name="column"/>: it and any partner.</summary>
+    public static IReadOnlyList<string> NulledWith(string column) =>
+        Partners.TryGetValue(column, out string? partner) ? [column, partner] : [column];
+
     /// <summary>
     /// Inserts the <c>Open</c> activation row for <paramref name="activationId"/> in the key lineage
     /// <paramref name="keyId"/>, in this database, with every column the gate's CHECK requires.
@@ -26,12 +39,17 @@ internal static class OpenActivation
     /// <param name="db">The database, migrated through <c>unit/0004_activation_gate</c>.</param>
     /// <param name="activationId">The activation the row serves.</param>
     /// <param name="keyId">The identity-key lineage ID.</param>
-    /// <param name="withNull">A required column to leave NULL, so a test can show the CHECK refusing the row.</param>
+    /// <param name="withNull">
+    /// A required column to leave NULL, so a test can show <c>CK_Activation_Open</c> refusing the row. A column that is
+    /// half of a pair (the approval, the incarnation) is left NULL with its partner, so the pair's own CHECK holds and
+    /// only <c>CK_Activation_Open</c> can refuse.
+    /// </param>
     /// <param name="activeRecoveryId">A recovery to leave active (phase 1), so a test can show the CHECK refusing the row.</param>
     public static Task InsertAsync(TestDatabase db, Guid activationId, string keyId, string? withNull = null, Guid? activeRecoveryId = null)
     {
+        string? partner = withNull is null ? null : Partners.GetValueOrDefault(withNull);
         SqlParameter Value(string column, SqlDbType type, object value, int size = 0) =>
-            new($"@{column}", type, size) { Value = column == withNull ? DBNull.Value : value };
+            new($"@{column}", type, size) { Value = column == withNull || column == partner ? DBNull.Value : value };
 
         return db.ExecuteAsync(
             """

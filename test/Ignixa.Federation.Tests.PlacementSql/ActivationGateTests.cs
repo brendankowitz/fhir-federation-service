@@ -23,6 +23,17 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
 
     private static readonly Guid Activation = Guid.Parse("8d2e4f61-3a5b-4c7d-9e0f-1a2b3c4d5e6f");
 
+    // A valid value for each paired column, as SQL.
+    private static readonly Dictionary<string, string> PairedValues = new(StringComparer.Ordinal)
+    {
+        ["ActiveRecoveryId"] = "NEWID()",
+        ["RecoveryPhase"] = "1",
+        ["ApprovalId"] = "NEWID()",
+        ["ApprovalDigest"] = "CONVERT(binary(32), REPLICATE(CHAR(34), 32))",
+        ["IncarnationServer"] = "N'placement-sql-tests'",
+        ["IncarnationCreated"] = "CONVERT(datetime, '2026-01-01T00:00:00', 126)",
+    };
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     // Every production script but the gate's: the database an upgrade to A3.4a starts from.
@@ -102,7 +113,8 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(0);
 
         await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
-        await RefusedByTheGateCheckAsync(() => db.ExecuteAsync($"UPDATE [unit].[Activation] SET [{column}] = NULL;"));
+        string nulled = string.Join(", ", OpenActivation.NulledWith(column).Select(name => $"[{name}] = NULL"));
+        await RefusedByTheGateCheckAsync(() => db.ExecuteAsync($"UPDATE [unit].[Activation] SET {nulled};"));
         (await db.ScalarAsync<int>($"SELECT COUNT(*) FROM [unit].[Activation] WHERE [{column}] IS NOT NULL;")).ShouldBe(1);
     }
 
@@ -130,6 +142,47 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
 
         await RefusedByTheGateCheckAsync(() => OpenActivation.ReopenAsync(db));
         (await db.ScalarAsync<string>("SELECT [GateState] FROM [unit].[Activation];")).ShouldBe("Closed");
+    }
+
+    // Each pair is present together or absent together. Shown on a Closed row, where CK_Activation_Open does not apply, in
+    // both directions; then with both present, which is accepted.
+    [Theory]
+    [InlineData("CK_Activation_Recovery", "ActiveRecoveryId", "RecoveryPhase")]
+    [InlineData("CK_Activation_Recovery", "RecoveryPhase", "ActiveRecoveryId")]
+    [InlineData("CK_Activation_Approval", "ApprovalId", "ApprovalDigest")]
+    [InlineData("CK_Activation_Approval", "ApprovalDigest", "ApprovalId")]
+    [InlineData("CK_Activation_Incarnation", "IncarnationServer", "IncarnationCreated")]
+    [InlineData("CK_Activation_Incarnation", "IncarnationCreated", "IncarnationServer")]
+    public async Task APairedColumn_IsRefusedWithoutItsPartner(string constraint, string present, string absent)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Task Insert(params string[] columns) => db.ExecuteAsync(
+            $"""
+            INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId], {string.Join(", ", columns.Select(column => $"[{column}]"))})
+            VALUES (@activation, DB_NAME(), 'Closed', 0, @keyId, {string.Join(", ", columns.Select(column => PairedValues[column]))});
+            """,
+            new SqlParameter("@activation", Activation),
+            new SqlParameter("@keyId", LedgerFixture.KeyId));
+
+        SqlException error = await Should.ThrowAsync<SqlException>(() => Insert(present));
+        error.Number.ShouldBe(ConstraintViolation);
+        error.Message.ShouldContain(constraint);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(0);
+
+        await Insert(present, absent);
+        (await db.ScalarAsync<int>($"SELECT COUNT(*) FROM [unit].[Activation] WHERE [{present}] IS NOT NULL AND [{absent}] IS NOT NULL;")).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task AnOpenRow_CannotHoldARecoveryPhaseWithoutARecovery()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
+
+        SqlException error = await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync("UPDATE [unit].[Activation] SET [RecoveryPhase] = 1;"));
+        error.Number.ShouldBe(ConstraintViolation);
+        error.Message.ShouldContain("CK_Activation_Recovery");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation] WHERE [RecoveryPhase] IS NULL;")).ShouldBe(1);
     }
 
     // The enumerating CHECKs hold A3.4a's values only; A3.4c widens them in its own script.
