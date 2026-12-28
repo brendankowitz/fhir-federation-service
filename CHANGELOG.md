@@ -702,6 +702,30 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Fixed
 
+- **A hung key ring share no longer holds up the whole check (#176).** Every call a check makes to the ring (its marker,
+  the exposure scan, the write check, reading its keys, its lock, a key revoked or created, expiring Data Protection's
+  cached ring, each probe) waits at most 10 s, within 30 s for the check's ring work; reading the keys may use all of the
+  30 s left, so a slow but working share is still read. A call that overruns is left running and the check ends as in a
+  ring outage, naming the call: the loaded key and any lag stand (Degraded, then not ready once the key expires), and the
+  revocation record is still read and written every check, so a peer's recorded revocation is refused within a check and
+  a revocation seen before the hang is recorded. No other ring call is made while one is outstanding; one replacement after
+  10 minutes, never more than two outstanding. A ring read that hangs part-way still has every revocation it found refused
+  and recorded; nothing else of it is used. Releasing the ring lock is bounded too, and after a stall or failure under the
+  lock it is released in the background without waiting; an exposure scan startup gave up on counts towards the two
+  outstanding calls. Each read of the ring's keys (at most 4 per check) gets a fresh 30 s budget, shared with the small calls
+  after it, and only the time spent waiting for ring calls is spent from a budget; the record's read and writes and the
+  settle wait for Data Protection to load a new key are outside it. A check thus waits at most 150 s for ring calls (30 s
+  before the first key read, 4 x 30 s after), plus 5 s of settle wait and the record's own 5-second bounds. A call's limit
+  includes its wait for a thread-pool thread: a badly starved replica can end a check as an outage, stays ready while its key
+  is valid, and recovers at the next check. A probe's key id reaches the check as
+  soon as its Protect returns, so a hung Unprotect still reports a lag. A write held back by this replica's own outstanding
+  call names that call in health, not the lock, and counts as no lock miss. Without a revocation record, a failed or hung
+  read's revocations are still refused until the next whole read. A revocation record read now reads every entry's name before any file, so one
+  that hangs at a file still has every name's key refused within the check, and what else it found is taken in when it
+  returns late (never as a clean read); a problem it finds counts once, when first seen. A revoke-all a stuck ring read
+  showed dated beyond the clock stays transient however often the read is taken in again. Entries written while a record
+  read is stuck are seen once it returns or is replaced. A write that hangs under the ring lock keeps the lock until it returns. A ring
+  read that revokes the key Data Protection serves makes the replica not ready before any write under the lock.
 - **Background loops end quietly when the host stops (#106).** Since .NET 10 a background service's loop runs on the
   thread pool, so a failure can reach it after shutdown has begun. Once stopping is requested, any failure now ends the
   capability publication worker, the shard capability refresher, the shard startup probes, the caller-signing worker and

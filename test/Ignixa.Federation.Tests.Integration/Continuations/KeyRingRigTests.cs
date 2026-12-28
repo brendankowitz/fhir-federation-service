@@ -71,7 +71,8 @@ public sealed class KeyRingRigTests
     // Holds the first check that starts once armed at its first call for Data Protection's ring (its first probe), and
     // serves that check the ring kept before the new key, whatever Data Protection has loaded since: a stand-in for a check
     // descheduled after a probe that saw the old key, whose wait for the new one then runs out. Later checks get the real
-    // ring. The cycle is told by its CheckRing frame, too large to be inlined, not by a small frame tiering may inline.
+    // ring. The cycle's probes are told by their ProbeKeyId frame, which is never inlined; not by CheckRing, which in a probe
+    // that runs as a ring call is only a forwarding lambda that optimized code tail-calls away.
     private sealed class ProbeParker : IDisposable
     {
         private readonly ManualResetEventSlim _release = new(initialState: false);
@@ -135,7 +136,46 @@ public sealed class KeyRingRigTests
         public IKeyRing GetCurrentKeyRing()
         {
             IKeyRing ring = _inner.GetCurrentKeyRing();
-            return Environment.StackTrace.Contains(nameof(ContinuationKeyRing) + ".CheckRing", StringComparison.Ordinal) ? _parker.ForCycle(ring) : ring;
+            return Environment.StackTrace.Contains("ProbeKeyId", StringComparison.Ordinal) ? _parker.ForCycle(ring) : ring;
         }
     }
-}
+
+    // Juniper on #155: an unreadable file is deleted while still unreadable, never given reading back first where the delete
+    // doesn't need it; whichever way it goes, nothing is left behind in the directory, not even its temporary name.
+    [Fact]
+    public void UnreadableFile_Remove_LeavesNothingBehind()
+    {
+        using var directory = new RecordDirectory();
+        RevocationEntry entry = RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow);
+        string path = Path.Combine(directory.Path, entry.FileName);
+        UnreadableFile file = WriteUnreadable(path, entry.Content.ToArray());
+        Should.Throw<UnauthorizedAccessException>(() => File.ReadAllBytes(path));
+
+        file.Remove();
+
+        File.Exists(path).ShouldBeFalse();
+        Directory.GetFiles(directory.Path, "*.tmp").ShouldBeEmpty();
+        Directory.GetFiles(directory.Path, "revoked-*").ShouldBeEmpty();
+    }
+
+    // #191, under load: a replica's call abandoned at teardown can still hold a ring file for longer than the 2 s the
+    // directory's delete used to wait, failing the test after it passed. The delete rides through a file held for 3 s.
+    [Fact]
+    public async Task TemporaryDirectory_Dispose_RidesThroughAFileHeldForSeconds()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows refuses to delete a file another handle holds.");
+        var ring = new RingDirectory();
+        await using var holder = new FileStream(Path.Combine(ring.Path, "key-held.xml"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        Task release = Task.Run(
+            async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3));
+                await holder.DisposeAsync();
+            },
+            TestContext.Current.CancellationToken);
+
+        ring.Dispose();
+
+        await release;
+        Directory.Exists(ring.Path).ShouldBeFalse();
+    }}

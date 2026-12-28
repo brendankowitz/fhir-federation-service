@@ -101,6 +101,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private const int MaxOutstandingRecordCalls = 2;
     private int _outstandingRecordCalls;
     private bool _loggedRecordCallCap;
+
+    // Record reads given up on, each with what it has found so far (#176): each check takes in what they found, until the
+    // check after one returned. At most two, as for every record call.
+    private readonly List<StuckRecordRead> _stuckRecordReads = [];
     private RevocationRecordState _recordState;
 
     // Lag a probe showed in the cycle under way, before it published: a failure later in that cycle must keep it.
@@ -117,6 +121,22 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     // The shared ring's repository, taken with the gate for the same reason; the revocation paths use it inside the loop.
     private ContinuationKeyRingRepository? _repository;
+
+    // The ring part of a check (#176). Each ring call runs off the cycle and is waited for at most a call limit within a
+    // ring budget, which only the waits for ring calls spend: one starts with the check, and a fresh one with each key read.
+    // A call that overruns is given up on: counted until it returns, in a box of its own that its continuation decrements
+    // (the only state another thread writes), and while any is counted no ring write is made. Never more than two are
+    // outstanding: one more is allowed only once the latest given up on has been stuck for the ceiling. Reads given up on
+    // are kept with their sinks, so each later check refuses what they found.
+    private const int MaxOutstandingRingCalls = 2;
+    private readonly System.Runtime.CompilerServices.StrongBox<int> _ringCallsOutstanding = new();
+    private TimeSpan _ringBudgetLeft;
+    private long _stuckRingCallStarted;
+    private string? _stuckRingCall;
+    private long _loggedStuckRingCall;
+    private bool _loggedRingCallCap;
+    private string? _lastStall;
+    private readonly List<(Task Call, RingReadSink Sink)> _pendingReads = [];
 
     private ContinuationKeyRing(
         ContinuationKeyRingSettings settings, IServiceProvider services, ContinuationKeyRingTiming timing, ILogger<ContinuationKeyRing> logger)
@@ -403,6 +423,28 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         {
             CheckRing(Capture);
             ringChecked = true;
+            _lastStall = null;
+        }
+        catch (RingStalled stalled)
+        {
+            // A ring call overran, or one given up on earlier is still outstanding: the check ends here as in a ring outage.
+            // The loaded key and any lag known stand (so readiness turns Unhealthy once the key expires); the record was read
+            // and is still written below; and the warning names the call, never a path.
+            if (!string.Equals(stalled.Message, _lastStall, StringComparison.Ordinal))
+            {
+                LogRingStalled(_logger, stalled.Message);
+            }
+
+            _lastStall = stalled.Message;
+            Apply(_state with
+            {
+                Behind = _state.Behind ?? _observedLag,
+                Outcome = KeyRingOutcome.Failed,
+                Problem = _state.LoadedUntil is null ? _state.Problem : null,
+                Warnings = [stalled.Message],
+                Record = _recordState,
+            });
+            ringChecked = true;
         }
         finally
         {
@@ -433,8 +475,18 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <param name="capture">Records what is known but unrecorded, once; returns warnings for readiness.</param>
     private void CheckRing(Func<List<string>> capture)
     {
-        ContinuationKeyRingRepository repository = _services.GetRequiredService<SharedRing>().Repository;
-        if (!repository.IsProvisioned)
+        // The ring's part of the check is bounded (#176): every ring call below waits at most a call limit, within this
+        // budget. First, whatever reads given up on earlier have found since is refused; then, while one of them (or any
+        // ring call given up on) is outstanding, the ring isn't called at all.
+        _ringBudgetLeft = _timing.RingBudget;
+        TakeInPendingReads();
+        if (RingBusy() is { } busy)
+        {
+            throw new RingStalled(busy);
+        }
+
+        ContinuationKeyRingRepository repository = _repository!;
+        if (!Provisioned(repository))
         {
             // An unmounted share leaves its mountpoint behind; nothing is written there. An outage like any other: the
             // loaded key and any known lag stand.
@@ -445,16 +497,27 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         // A filesystem error here is a failed cycle like any other. A key positively found exposed is not honoured: no key
         // is loaded until a clean scan and a probe, so an outage path can't restore readiness, nor the gate let links
         // through, meanwhile.
-        if (FindExposedKey() is { } exposed)
+        if (!OperatingSystem.IsWindows())
         {
-            LogExposedKey(_logger, exposed);
-            Apply(new KeyRingState(null, null, KeyRingOutcome.Exposed, null, [], _recordState));
-            return;
+            (string? exposed, bool groupMayRead) = CallRing(
+                "scanning its keys for exposure", (Directory: _settings.Directory!.FullName, Ring: _repository!), static scan => ScanForExposure(scan.Directory, scan.Ring), _timing.RingCallTimeout);
+            if (groupMayRead)
+            {
+                LogExposedToGroup(_logger);
+            }
+
+            if (exposed is not null)
+            {
+                LogExposedKey(_logger, exposed);
+                Apply(new KeyRingState(null, null, KeyRingOutcome.Exposed, null, [], _recordState));
+                return;
+            }
         }
 
         IKeyManager keys = _services.GetRequiredService<IKeyManager>();
         IDefaultKeyResolver resolver = _services.GetRequiredService<IDefaultKeyResolver>();
-        bool writable = CanWrite();
+        bool writable = CallRing(
+            "checking it can be written", (Directory: _settings.Directory!.FullName, Lock: LockPath), static paths => CanWrite(paths.Directory, paths.Lock), _timing.RingCallTimeout);
 
         Need need = Assess(keys, resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all);
         Observe(all);
@@ -494,12 +557,19 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         bool successorWaiting = false;
+        bool heldBackByOwnCall = false;
         if (futureRevokeAll is null && need != Need.Nothing && clock is null && writable)
         {
             switch (TryCreateUnderLock(keys, resolver))
             {
                 case Created.Busy when need == Need.First:
                     noUsableKey = "Waiting for another replica to create the first continuation key.";
+                    break;
+                case Created.OwnCallStuck when need == Need.First:
+                    noUsableKey = $"No continuation key is created while {OwnCallOutstanding}.";
+                    break;
+                case Created.OwnCallStuck:
+                    heldBackByOwnCall = true;
                     break;
                 case Created.Busy:
                     successorWaiting = true;
@@ -525,7 +595,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             return;
         }
 
-        _successorLockMisses = successorWaiting && need == Need.Successor ? _successorLockMisses + 1 : 0;
+        // Held back by our own call, the lock wasn't tried: neither a miss nor a success.
+        if (!heldBackByOwnCall)
+        {
+            _successorLockMisses = successorWaiting && need == Need.Successor ? _successorLockMisses + 1 : 0;
+        }
         if (need == Need.First)
         {
             NoUsableKey(clock
@@ -541,19 +615,44 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         IDataProtector probe = _gate!.Inner.CreateProtector(ProbePurpose);
         IKey head = current!;
         bool Behind(Guid key) => key != head.KeyId && (all.FirstOrDefault(k => k.KeyId == key)?.ActivationDate ?? DateTimeOffset.MinValue) <= head.ActivationDate;
-        // Lag a probe shows is kept for this cycle before the probe's round trip completes, unpublished, so a healthy
-        // rotation doesn't drop readiness during the wait below; if the cycle fails from here on, the lag it saw stands.
-        Guid Probe() => ProbeKeyId(probe, key =>
+
+        // Each probe is one bounded ring call (Data Protection may read the share for it): the call only protects and
+        // unprotects and returns the key id. Lag it shows is kept, unpublished, by the cycle, so a healthy rotation doesn't
+        // drop readiness during the wait below; if the cycle fails or a probe hangs from here on, the lag it saw stands. The
+        // key id reaches the cycle as soon as Protect returns, through the call's own sink, so an Unprotect that hangs or
+        // fails still shows the lag its Protect did.
+        Guid Probe()
+        {
+            var seen = new ProbeSink();
+            try
+            {
+                Guid key = CallRing("probing Data Protection", (Probe: probe, Seen: seen), static call => ProbeKeyId(call.Probe, call.Seen), _timing.RingCallTimeout);
+                NoteLag(key);
+                return key;
+            }
+            catch
+            {
+                if (seen.ProtectedWith is { } shown)
+                {
+                    NoteLag(shown);
+                }
+
+                throw;
+            }
+        }
+
+        void NoteLag(Guid key)
         {
             if (Behind(key))
             {
                 _observedLag = $"Data Protection still protects with key {key}; it hasn't loaded the current key {head.KeyId} yet.";
             }
-        });
+        }
+
         Guid loaded = Probe();
         if (Behind(loaded))
         {
-            _services.GetRequiredService<RefreshableKeyManager>().ExpireCachedRing();
+            ExpireCachedRing();
             DateTimeOffset settleBy = DateTimeOffset.UtcNow + _timing.Settle;
             while (Behind(loaded = Probe()) && DateTimeOffset.UtcNow < settleBy && !_stopping.WaitHandle.WaitOne(SettlePoll))
             {
@@ -584,7 +683,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             warnings.Add("The continuation key ring is read-only: the next key can't be written.");
         }
 
-        if (_successorLockMisses >= SuccessorLockMissesReported)
+        if (heldBackByOwnCall && need == Need.Successor)
+        {
+            warnings.Add($"The next continuation key is due but isn't created while {OwnCallOutstanding}; the current key expires at {head.ExpirationDate:O}.");
+        }
+        else if (_successorLockMisses >= SuccessorLockMissesReported)
         {
             warnings.Add($"The next continuation key is due but the ring lock has been unavailable for {_successorLockMisses} checks; the current key expires at {head.ExpirationDate:O}.");
         }
@@ -614,25 +717,55 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         string seen = string.Join(',', all.Select(k => $"{k.KeyId:N}:{(k.IsRevoked ? 'r' : 'a')}").Order(StringComparer.Ordinal));
         if (!string.Equals(seen, _seenKeys, StringComparison.Ordinal))
         {
-            _services.GetRequiredService<RefreshableKeyManager>().ExpireCachedRing();
+            ExpireCachedRing();
             _seenKeys = seen;
         }
     }
+
+    /// <summary>Expires Data Protection's cached ring, as one bounded ring call (its expiration may run the framework's own work).</summary>
+    private void ExpireCachedRing() =>
+        _ = CallRing(
+            "expiring Data Protection's cached ring",
+            _services.GetRequiredService<RefreshableKeyManager>(),
+            static manager =>
+            {
+                manager.ExpireCachedRing();
+                return true;
+            },
+            _timing.RingCallTimeout);
 
     /// <summary>
     /// Protects and unprotects a probe through the serving provider, and returns the key id its payload carries: Data
     /// Protection writes a 4-byte magic header, big-endian <c>0x09F0C9F0</c>, then the key id, ahead of the ciphertext.
     /// </summary>
     /// <param name="probe">The serving provider's probe protector.</param>
-    /// <param name="protectedWith">Told the key id as soon as the payload is protected, before the round trip completes.</param>
+    /// <param name="seen">Told the key id as soon as the payload is protected, before the round trip completes.</param>
     /// <exception cref="InvalidOperationException">The payload doesn't start with that header.</exception>
-    private static Guid ProbeKeyId(IDataProtector probe, Action<Guid> protectedWith)
+    /// <remarks>
+    /// Never inlined: its frame is how a test's key ring provider, which sees only a stack, tells the cycle's probes from
+    /// requests. The lambda that runs it as a ring call is tail-called away in optimized code.
+    /// </remarks>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static Guid ProbeKeyId(IDataProtector probe, ProbeSink seen)
     {
         byte[] protectedProbe = probe.Protect([1]);
         Guid key = ContinuationKeyGate.KeyId(protectedProbe) ?? throw new InvalidOperationException("The Data Protection payload has no key id header.");
-        protectedWith(key);
+        seen.Protected(key);
         _ = probe.Unprotect(protectedProbe);
         return key;
+    }
+
+    /// <summary>
+    /// What one probe call has shown so far: the key id its payload carries, once Protect has returned. Written by the call's
+    /// thread, read by the cycle when the call overruns or fails, so the lag a Protect showed isn't lost to its Unprotect.
+    /// </summary>
+    private sealed class ProbeSink
+    {
+        private object? _protectedWith;
+
+        public Guid? ProtectedWith => Volatile.Read(ref _protectedWith) is Guid key ? key : null;
+
+        public void Protected(Guid key) => Volatile.Write(ref _protectedWith, key);
     }
 
     /// <summary>Decides whether the ring needs its first usable key or a successor, as Data Protection would.</summary>
@@ -640,20 +773,39 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     {
         clock = null;
         DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        // Every key read (the first, the one after a revocation on the share, the one under the lock, the one after a key is
+        // created) starts a fresh ring budget, and may use all of it, so a slow but working share is still read and can still
+        // have a key created; the small calls after it share what it leaves, until the next key read. One that overruns is
+        // kept with its sink: this check and each later one refuse what it found, whenever it found it.
+        _ringBudgetLeft = _timing.RingBudget;
+        var sink = new RingReadSink();
         try
         {
-            all = keys.GetAllKeys();
+            all = CallRing(
+                "reading its keys",
+                (Keys: keys, Sink: sink),
+                static read => ContinuationKeyRingRepository.ReadKeys(read.Keys, read.Sink),
+                limit: null,
+                overrun: given =>
+                {
+                    _pendingReads.Add((given, sink));
+                    return given;
+                });
         }
         catch
         {
-            // The check fails, as before; what the failed read did find is refused first.
-            TakeInRevocationsOfAFailedRingRead();
+            // The check fails or ends, as before; what the read did find is refused first.
+            TakeInRevocationsFound(sink);
             throw;
         }
 
         // At once after each successful read, so a revocation is refused before anything else this cycle does, whatever
         // ring the framework still holds. A key the ring holds unrevoked but the record revokes is no candidate either.
-        PublishRevoked(all);
+        // If that revokes the key Data Protection serves, the replica isn't ready from now: a revocation on the share or a
+        // key written under the lock may hang next.
+        PublishRevoked(all, sink);
+        RefuseServingKeyIfRevoked("the continuation key ring");
         IKey[] candidates = [.. all.Where(k => !IsRevokedHere(k.KeyId))];
         current = resolver.ResolveDefaultKeyPolicy(now, candidates).DefaultKey;
         if (current is null)
@@ -690,22 +842,22 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// removed the key is good again, as it is to Data Protection. Only the ring's own elements can show that; when they
     /// can't be read, every revoked key counts as lasting.
     /// </summary>
-    private void PublishRevoked(IReadOnlyCollection<IKey> all)
+    private void PublishRevoked(IReadOnlyCollection<IKey> all, RingReadSink sink)
     {
         _onlyThisCheck.Clear();
         _ringRevocationsUnparsed = false;
-        _ringRevocations = RevocationsOfTheKeyRead();
+        _ringRevocations = RevocationsOfTheKeyRead(sink);
+        foreach (IKey key in all)
+        {
+            _created[key.KeyId] = key.CreationDate;
+        }
+
         if (_record is null)
         {
             _revoked.Clear();
             _revoked.UnionWith(all.Where(k => k.IsRevoked).Select(k => k.KeyId));
             PublishToGate();
             return;
-        }
-
-        foreach (IKey key in all)
-        {
-            _created[key.KeyId] = key.CreationDate;
         }
 
         DateTimeOffset latest = DateTimeOffset.UtcNow + MaxClockSkew;
@@ -745,11 +897,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <returns><see langword="null"/> when they can't be told apart; every revoked key then counts as lasting.</returns>
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Any revocation that can't be parsed (malformed, or a date out of range) makes them impossible to tell apart, which counts every revoked key as lasting; none may skip publishing.")]
-    private RingRevocations? RevocationsOfTheKeyRead()
+    private RingRevocations? RevocationsOfTheKeyRead(RingReadSink sink)
     {
         try
         {
-            return _repository!.RevocationsOfLastRead();
+            return sink.OfTheWholeRead() ?? throw new InvalidOperationException("The read that returned the keys didn't read every file.");
         }
         catch (Exception)
         {
@@ -773,7 +925,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private bool ReadRecord(IContinuationRevocationRecord record, out IReadOnlyList<RevocationEntry> missing)
     {
         missing = [];
-        RevocationRecordReading reading = ReadBounded(record);
+        RevocationRecordReading reading = TakeInStuckRecordReads(ReadBounded(record));
         if (reading.Status != RevocationRecordStatus.Read && !string.Equals(reading.Problem, _recordState.Problem, StringComparison.Ordinal))
         {
             LogRecordRefused(_logger, reading.Problem!);
@@ -842,15 +994,30 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     }
 
     /// <summary>
-    /// The ring's read failed (a file that can't be read, a revocation Data Protection can't parse), and so does the check;
-    /// but every revocation the read found is refused now, and is recorded by the capture that ends the check, rather than
-    /// wait behind another file. A revoke-all dated beyond the clock skew window is refused for this check only, as when the
-    /// read succeeds. Without a record, nothing outlives a check's read, so nothing is taken here.
+    /// A ring read that failed (a file that can't be read, a revocation Data Protection can't parse), overran, or returned
+    /// after it was given up on: its keys and their dates are not used, but every revocation it found is refused now, and
+    /// is recorded by the capture that ends the check, rather than wait behind another file or a hung call. Only refusals
+    /// are added. A key revoked one by one is refused by id. A revoke-all within the clock skew window is kept with the
+    /// ring's (<c>_ringCutoffs</c>): it is applied now to every key whose creation date an earlier whole read showed, to
+    /// every key a later whole read shows, and recorded; a key no whole read has shown yet can't be judged until one does
+    /// (the gate refuses by key id, not by creation date). One dated beyond the window is refused for this check only, as
+    /// when the read succeeds. Without a record, nothing outlives the next whole read: every key the read found revoked
+    /// (one by one, or by a revoke-all, among keys whose creation date a whole read showed) is refused until a whole read
+    /// replaces the set; no cutoff is kept and nothing is recorded.
     /// </summary>
-    private void TakeInRevocationsOfAFailedRingRead()
+    private void TakeInRevocationsFound(RingReadSink sink)
     {
-        if (_record is null || _repository!.RevocationsFoundByLastRead() is not { } found)
+        RingRevocations found = sink.Found();
+        if (_record is null)
         {
+            _onlyThisCheck.UnionWith(found.Keys);
+            foreach (DateTimeOffset cutoff in found.RevokeAll)
+            {
+                _onlyThisCheck.UnionWith(_created.Where(k => k.Value < cutoff).Select(k => k.Key));
+            }
+
+            PublishToGate();
+            RefuseServingKeyIfRevoked("the continuation key ring");
             return;
         }
 
@@ -859,7 +1026,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         foreach (DateTimeOffset cutoff in found.RevokeAll)
         {
             Guid[] covered = [.. _created.Where(k => k.Value < cutoff).Select(k => k.Key)];
-            if (cutoff > latest)
+
+            // Classified when this read first showed it: one dated beyond the clock then stays transient however often the
+            // read is taken in again, after the date has come within the window too. Only a fresh read may make it lasting
+            // (an operator may have removed it meanwhile).
+            if (sink.BeyondTheClockWhenFirstSeen.Contains(cutoff) || (cutoff > latest && sink.BeyondTheClockWhenFirstSeen.Add(cutoff)))
             {
                 _onlyThisCheck.UnionWith(covered);
                 continue;
@@ -919,6 +1090,55 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         PublishToGate();
     }
 
+    /// <summary>
+    /// Takes in what each record read given up on has found so far, this check's included (#176): every name in its listing
+    /// was judged before any file was touched, so a read hung at a file still has every entry its names give. Only refusals
+    /// are added, as for a read that failed: such a read never counts as a clean one, so nothing is written back on its
+    /// strength and it never reconciles the record. Its worst problem counts once, in the check that first sees it, even if
+    /// that check's own read was clean (that read started before the problem was seen); it is never counted again, so only
+    /// a clean read that started later clears it (an Invalid stands until then), and one cleared is never replayed. A read
+    /// that has returned is taken in once more, with everything it found, and then let go.
+    /// </summary>
+    private RevocationRecordReading TakeInStuckRecordReads(RevocationRecordReading reading)
+    {
+        for (int i = _stuckRecordReads.Count - 1; i >= 0; i--)
+        {
+            StuckRecordRead stuck = _stuckRecordReads[i];
+
+            // Before the snapshot: a call seen to have returned has put everything it found in the sink.
+            bool returned = stuck.Call.IsCompleted;
+            RevocationRecordReading partial = stuck.Found.Snapshot();
+            TakeIn(partial);
+
+            // A sink keeps the first message of its worst problem, so a new message is a problem not yet counted (or a worse one).
+            if (partial.Problem is { } problem && !string.Equals(problem, stuck.Counted, StringComparison.Ordinal))
+            {
+                stuck.Counted = problem;
+                if (ContinuationRevocationRecord.Rank(partial.Status) > ContinuationRevocationRecord.Rank(reading.Status))
+                {
+                    reading = reading with { Status = partial.Status, Problem = problem };
+                }
+            }
+
+            if (returned)
+            {
+                _stuckRecordReads.RemoveAt(i);
+            }
+        }
+
+        return reading;
+    }
+
+    /// <summary>A record read given up on, what it has found so far, and the problem of it already counted. The cycle's only.</summary>
+    private sealed class StuckRecordRead(Task call, RevocationRecordSink found)
+    {
+        public Task Call { get; } = call;
+
+        public RevocationRecordSink Found { get; } = found;
+
+        public string? Counted { get; set; }
+    }
+
     private static string? DamagedProblem(IReadOnlyList<string> damaged) => damaged switch
     {
         [] => null,
@@ -960,7 +1180,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 }
             }
 
-            return CallRecord(record.Read, out RevocationRecordReading reading) is { } problem
+            // What the read finds goes into a sink of its own as it goes: one that hangs at a file is given up on but kept,
+            // so this check and each later one take in what it found (every name, judged before any file is touched).
+            var found = new RevocationRecordSink();
+            return CallRecord(() => record.Read(found), out RevocationRecordReading reading, overrun: call => _stuckRecordReads.Add(new StuckRecordRead(call, found))) is { } problem
                 ? RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, problem)
                 : reading;
         }
@@ -976,8 +1199,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// a restart; but never more than two calls are outstanding, the startup check included: past that the record stays
     /// unavailable until one returns or the host restarts.
     /// </summary>
+    /// <param name="call">The call, which touches no state of the cycle's.</param>
+    /// <param name="result">What it returned.</param>
+    /// <param name="timeout">How long to wait, if not the record timeout.</param>
+    /// <param name="overrun">Told, on the cycle's thread, of a call that was started and then given up on.</param>
     /// <returns><see langword="null"/> when the call returned (its exception, if any, propagates); otherwise why not.</returns>
-    private string? CallRecord<T>(Func<T> call, out T result, TimeSpan? timeout = null)
+    private string? CallRecord<T>(Func<T> call, out T result, TimeSpan? timeout = null, Action<Task>? overrun = null)
     {
         result = default!;
         if (_recordCall is { IsCompleted: false })
@@ -1016,6 +1243,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         if (!returned)
         {
+            overrun?.Invoke(task);
             return $"The revocation record ({RevocationsSetting}) didn't answer within {limit.TotalSeconds:0.#} s.";
         }
 
@@ -1035,6 +1263,207 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     }
 
     /// <summary>
+    /// Runs one ring call off the cycle and waits for it at most <paramref name="limit"/> (or, with none, all that is left
+    /// of this check's ring budget). The call is <paramref name="call"/> applied to <paramref name="state"/>: a static
+    /// function, so it can't touch this object; it only does I/O and returns what it got. A call that overruns is given up
+    /// on and the check ends there (<see cref="RingStalled"/>); <paramref name="overrun"/>, run on the cycle first, may hand
+    /// it what must outlive the check (a lock a write under it still needs) or keep what it reads, and returns what the call
+    /// is counted outstanding until: the call itself, or the release of what it was handed.
+    /// </summary>
+    /// <returns>What the call returned; its exception, if any, propagates.</returns>
+    /// <exception cref="RingStalled">The call overran, or the budget was spent before it could start.</exception>
+    private T CallRing<TState, T>(string what, TState state, Func<TState, T> call, TimeSpan? limit, Func<Task<T>, Task>? overrun = null)
+    {
+        // Only the time spent waiting for ring calls is spent from the budget: the record's capture, the settle wait for
+        // Data Protection's refresh and the cycle's own work between calls are not ring work.
+        TimeSpan left = _ringBudgetLeft;
+        TimeSpan wait = limit is { } most && most < left ? most : left;
+        if (wait <= TimeSpan.Zero)
+        {
+            throw new RingStalled($"The continuation key ring didn't answer: the {_timing.RingBudget.TotalSeconds:0.#} s for this part of the check ran out before {what}.");
+        }
+
+        long started = Stopwatch.GetTimestamp();
+        Task<T> task = ObserveIfAbandoned(Task.Run(() => call(state), CancellationToken.None));
+        bool returned;
+        try
+        {
+            returned = task.Wait(wait, CancellationToken.None);
+        }
+        catch (AggregateException)
+        {
+            returned = true;
+        }
+        finally
+        {
+            _ringBudgetLeft -= Stopwatch.GetElapsedTime(started);
+        }
+
+        if (!returned)
+        {
+            CountOutstanding(overrun?.Invoke(task) ?? task, what, started);
+            throw new RingStalled($"The continuation key ring didn't answer: {what} took longer than {wait.TotalSeconds:0.#} s.");
+        }
+
+        return task.GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Counts a ring call given up on as outstanding until <paramref name="until"/> completes; the continuation that uncounts
+    /// it is the only write to the count from another thread. With <paramref name="what"/>, it is the call the ceiling is
+    /// measured from and readiness names; without, it only counts (a release that follows a call already named).
+    /// </summary>
+    private void CountOutstanding(Task until, string? what, long started)
+    {
+        // Counted before the continuation is registered: one that has completed meanwhile runs at once and uncounts it.
+        Interlocked.Increment(ref _ringCallsOutstanding.Value);
+        _ = until.ContinueWith(
+            static (_, count) => Interlocked.Decrement(ref ((System.Runtime.CompilerServices.StrongBox<int>)count!).Value),
+            _ringCallsOutstanding,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        if (what is not null)
+        {
+            _stuckRingCallStarted = started;
+            _stuckRingCall = what;
+        }
+    }
+
+    /// <summary>
+    /// Whether this check may call the ring. While a call given up on is outstanding, no other is made until it has been
+    /// stuck for the ceiling; then one replacement may be, but never more than two are outstanding: past that the ring
+    /// isn't called until one returns or the host restarts.
+    /// </summary>
+    /// <returns><see langword="null"/> when it may; otherwise why not, naming the call, for readiness.</returns>
+    private string? RingBusy()
+    {
+        int outstanding = Volatile.Read(ref _ringCallsOutstanding.Value);
+        if (outstanding == 0)
+        {
+            return null;
+        }
+
+        if (Stopwatch.GetElapsedTime(_stuckRingCallStarted) < _timing.RingStuckCeiling)
+        {
+            return $"The continuation key ring didn't answer: an earlier call to it ({_stuckRingCall}) hasn't returned yet.";
+        }
+
+        if (outstanding >= MaxOutstandingRingCalls)
+        {
+            if (!_loggedRingCallCap)
+            {
+                _loggedRingCallCap = true;
+                LogRingCallsExhausted(_logger, MaxOutstandingRingCalls);
+            }
+
+            return $"The continuation key ring didn't answer: {MaxOutstandingRingCalls} calls to it are stuck; restart the replica once its storage answers.";
+        }
+
+        if (_loggedStuckRingCall != _stuckRingCallStarted)
+        {
+            _loggedStuckRingCall = _stuckRingCallStarted;
+            LogRingCallStuck(_logger, _stuckRingCall!, _timing.RingStuckCeiling.TotalMinutes);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Whether a ring call given up on hasn't returned yet. No ring write (a key revoked or created) is made meanwhile: one
+    /// already issued may still finish, and that can't be recalled.
+    /// </summary>
+    private bool RingCallOutstanding => Volatile.Read(ref _ringCallsOutstanding.Value) > 0;
+
+    /// <summary>
+    /// A write under the ring lock overran: the lock is not released when the check moves on, but once that write returns,
+    /// so no peer can take the lock and write while ours may still land. The release runs on the thread pool, never on the
+    /// cycle (not even when the write returned meanwhile), and a failure of it is observed.
+    /// </summary>
+    /// <returns>The release, which the write is counted outstanding until.</returns>
+    private Task ReleaseWhenReturned(Task write, FileStream held) =>
+        ObserveIfAbandoned(write.ContinueWith(
+            static (_, state) =>
+            {
+                (FileStream lockFile, ContinuationKeyRingRepository ring) = ((FileStream, ContinuationKeyRingRepository))state!;
+                Release(lockFile, ring);
+            },
+            (held, _repository!),
+            CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default));
+
+    /// <summary>
+    /// Releases the ring lock once the work under it is done, as one bounded ring call: closing a file on a network share is
+    /// a round trip (on Linux, an unlock and a close), and may hang like any other. If it overruns it is counted outstanding
+    /// and the ring's part of the check ends there; the lock is released whenever the close returns.
+    /// </summary>
+    /// <exception cref="RingStalled">The release overran.</exception>
+    private void ReleaseLock(FileStream held) =>
+        _ = CallRing(
+            "releasing its lock",
+            (Lock: held, Ring: _repository!),
+            static release =>
+            {
+                Release(release.Lock, release.Ring);
+                return true;
+            },
+            _timing.RingCallTimeout);
+
+    /// <summary>
+    /// The work under the ring lock stalled or failed, and no write of ours is still in flight: the lock is released at once,
+    /// off the cycle, and not waited for (a read given up on never holds it). The release is counted outstanding until it
+    /// returns, like any ring call, and a failure of it is observed.
+    /// </summary>
+    private void ReleaseOffTheCycle(FileStream held)
+    {
+        bool first = Volatile.Read(ref _ringCallsOutstanding.Value) == 0;
+        Task release = ObserveIfAbandoned(Task.Factory.StartNew(
+            static state =>
+            {
+                (FileStream lockFile, ContinuationKeyRingRepository ring) = ((FileStream, ContinuationKeyRingRepository))state!;
+                Release(lockFile, ring);
+            },
+            (held, _repository!),
+            CancellationToken.None,
+            TaskCreationOptions.DenyChildAttach,
+            TaskScheduler.Default));
+        CountOutstanding(release, first ? "releasing its lock" : null, Stopwatch.GetTimestamp());
+    }
+
+    /// <summary>Releases the ring lock: closes its file.</summary>
+    private static void Release(FileStream held, ContinuationKeyRingRepository ring)
+    {
+        ring.Releasing?.Invoke();
+        held.Dispose();
+    }
+
+    /// <summary>
+    /// Refuses whatever the ring reads given up on have found since: each later check takes a snapshot of each one's sink,
+    /// and once more after it returns. Only revocations are taken; nothing else a late read saw is used.
+    /// </summary>
+    private void TakeInPendingReads()
+    {
+        for (int i = _pendingReads.Count - 1; i >= 0; i--)
+        {
+            (Task call, RingReadSink sink) = _pendingReads[i];
+
+            // Whether it had returned before the snapshot: if so, the snapshot holds everything it read.
+            bool returned = call.IsCompleted;
+            TakeInRevocationsFound(sink);
+            if (returned)
+            {
+                _pendingReads.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>A ring call that overran, or a check whose ring budget ran out: the check ends there, as in a ring outage.</summary>
+    [SuppressMessage("Design", "CA1032:Implement standard exception constructors", Justification = "Private control flow out of one check; only ever thrown with its message.")]
+    [SuppressMessage("Design", "CA1064:Exceptions should be public", Justification = "Private control flow out of one check; never escapes the cycle.")]
+    private sealed class RingStalled(string message) : Exception(message);
+
+    /// <summary>
     /// Revokes on the share, under the ring lock, each key the record revokes but the ring holds unrevoked: ring work,
     /// done before any key is created and before the record is written. Keys known only from damaged content or from
     /// a mistaken future revoke-all are never revoked on the share. None of this decides what the gate refuses, which was
@@ -1047,16 +1476,24 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         // Checked again just before the lock file may be created: the share may have been unmounted since the first look,
         // and nothing is created in an empty mountpoint.
-        if (reinstated.Length == 0 || !writable || !_repository!.IsProvisioned)
+        if (reinstated.Length == 0 || !writable || !Provisioned(_repository!))
         {
             // A read-only ring refuses the key here and is already reported; a writable peer revokes it on the share.
             _reRevokeLockMisses = 0;
             return false;
         }
 
-        using FileStream? held = TryLock(out Created refused);
+        // No ring write while a ring call given up on may still land (a write, perhaps, under a lock it still holds).
+        (FileStream? held, Created refused) = RingCallOutstanding ? (null, Created.OwnCallStuck) : TakeLock();
         if (held is null)
         {
+            // Our own call, not the lock: named, and no lock miss.
+            if (refused == Created.OwnCallStuck)
+            {
+                warnings.Add($"{Waiting}: revoking it on the share waits until {OwnCallOutstanding}.");
+                return false;
+            }
+
             if (refused == Created.Busy && ++_reRevokeLockMisses >= SuccessorLockMissesReported)
             {
                 warnings.Add($"{Waiting}: the ring lock has been unavailable for {_reRevokeLockMisses} checks.");
@@ -1066,23 +1503,61 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         _reRevokeLockMisses = 0;
-        bool reRevoked = false;
-        foreach (IKey key in reinstated)
+        bool handedOver = false;
+        bool reRevoked;
+        try
         {
-            try
+            reRevoked = RevokeHolding();
+        }
+        catch
+        {
+            // Stalled or failed under the lock: released off the cycle at once, and not waited for; only a revocation of
+            // ours still in flight keeps it held (handed over).
+            if (!handedOver)
             {
-                keys.RevokeKey(key.KeyId, "Recorded in the continuation key ring's revocation record.");
-                reRevoked = true;
-                LogKeyReRevoked(_logger, key.KeyId);
+                ReleaseOffTheCycle(held);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                LogReRevokeFailed(_logger, key.KeyId, ex.GetType().Name);
-                warnings.Add($"{Waiting}: revoking it on the share failed; retried every check.");
-            }
+
+            throw;
         }
 
+        // No exception is in flight here, so a release that overruns ends the ring's part of the check and masks nothing.
+        ReleaseLock(held);
         return reRevoked;
+
+        bool RevokeHolding()
+        {
+            bool revokedAny = false;
+            foreach (IKey key in reinstated)
+            {
+                try
+                {
+                    _ = CallRing(
+                        "revoking a key on the share",
+                        (Keys: keys, Key: key.KeyId),
+                        static revoke =>
+                        {
+                            revoke.Keys.RevokeKey(revoke.Key, "Recorded in the continuation key ring's revocation record.");
+                            return true;
+                        },
+                        _timing.RingCallTimeout,
+                        overrun: write =>
+                        {
+                            handedOver = true;
+                            return ReleaseWhenReturned(write, held);
+                        });
+                    revokedAny = true;
+                    LogKeyReRevoked(_logger, key.KeyId);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    LogReRevokeFailed(_logger, key.KeyId, ex.GetType().Name);
+                    warnings.Add($"{Waiting}: revoking it on the share failed; retried every check.");
+                }
+            }
+
+            return revokedAny;
+        }
     }
 
     /// <summary>
@@ -1223,76 +1698,135 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private Created TryCreateUnderLock(IKeyManager keys, IDefaultKeyResolver resolver)
     {
         // Checked again just before the lock file may be created: the share may have been unmounted since the first look.
-        if (!_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
+        // No ring write while a ring call given up on may still land.
+        if (!Provisioned(_repository!))
         {
             return Created.Done;
         }
 
-        using FileStream? gate = TryLock(out Created refused);
+        (FileStream? gate, Created refused) = RingCallOutstanding ? (null, Created.OwnCallStuck) : TakeLock();
         if (gate is null)
         {
             return refused;
         }
 
-        // The share may have been unmounted, and another replica may have created the key, since the first look.
-        if (!_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
+        bool handedOver = false;
+        Created created;
+        try
         {
+            created = CreateHolding();
+        }
+        catch
+        {
+            // Stalled or failed under the lock (a read or the marker check overran, say): released off the cycle at once,
+            // and not waited for; only a key creation of ours still in flight keeps it held (handed over).
+            if (!handedOver)
+            {
+                ReleaseOffTheCycle(gate);
+            }
+
+            throw;
+        }
+
+        // No exception is in flight here, so a release that overruns ends the ring's part of the check and masks nothing.
+        ReleaseLock(gate);
+        return created;
+
+        Created CreateHolding()
+        {
+            // The share may have been unmounted, and another replica may have created the key, since the first look.
+            if (!Provisioned(_repository!))
+            {
+                return Created.Done;
+            }
+
+            Need need = Assess(keys, resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all);
+
+            // A peer's revocation seen here must reach Data Protection before a write that may fail or hang.
+            Observe(all);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+
+            // A revoke-all a peer dated after the clock since the first look would revoke the new key at once.
+            if (need != Need.Nothing && FutureRevokeAll(now) is not null)
+            {
+                return Created.Done;
+            }
+
+            TimeSpan lifetime = _services.GetRequiredService<IOptions<KeyManagementOptions>>().Value.NewKeyLifetime;
+            (DateTimeOffset Activation, string Kind)? creating = need == Need.First && clock is null ? (now, "first")
+                : need == Need.Successor ? (current!.ExpirationDate, "successor")
+                : null;
+            if (creating is { } create)
+            {
+                // A write that overruns keeps the lock until it returns: it may still add the key, as a peer's would be.
+                _ = CallRing(
+                    "creating a key",
+                    (Keys: keys, Activation: create.Activation, Expiration: now + lifetime),
+                    static write => write.Keys.CreateNewKey(write.Activation, write.Expiration),
+                    _timing.RingCallTimeout,
+                    overrun: write =>
+                    {
+                        handedOver = true;
+                        return ReleaseWhenReturned(write, gate);
+                    });
+                LogKeyCreated(_logger, create.Kind);
+            }
+
             return Created.Done;
         }
-
-        Need need = Assess(keys, resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all);
-
-        // A peer's revocation seen here must reach Data Protection before a write that may fail or hang.
-        Observe(all);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-
-        // A revoke-all a peer dated after the clock since the first look would revoke the new key at once.
-        if (need != Need.Nothing && FutureRevokeAll(now) is not null)
-        {
-            return Created.Done;
-        }
-        TimeSpan lifetime = _services.GetRequiredService<IOptions<KeyManagementOptions>>().Value.NewKeyLifetime;
-        if (need == Need.First && clock is null)
-        {
-            keys.CreateNewKey(now, now + lifetime);
-            LogKeyCreated(_logger, "first");
-        }
-        else if (need == Need.Successor)
-        {
-            keys.CreateNewKey(current!.ExpirationDate, now + lifetime);
-            LogKeyCreated(_logger, "successor");
-        }
-
-        return Created.Done;
     }
 
-    private FileStream? TryLock(out Created refused)
+    /// <summary>Whether the operator's marker is present, as one bounded ring call.</summary>
+    private bool Provisioned(ContinuationKeyRingRepository repository) =>
+        CallRing("checking its marker", repository, static ring => ring.IsProvisioned, _timing.RingCallTimeout);
+
+    /// <summary>
+    /// Takes the ring lock, as one bounded ring call. One taken after the call was given up on is released at once, off the
+    /// cycle; the call is counted outstanding until then.
+    /// </summary>
+    private (FileStream? Held, Created Refused) TakeLock() =>
+        CallRing(
+            "taking its lock",
+            LockPath,
+            static path => TryLock(path),
+            _timing.RingCallTimeout,
+            overrun: late => ObserveIfAbandoned(late.ContinueWith(
+                static (taken, ring) =>
+                {
+                    if (taken.IsCompletedSuccessfully && taken.Result.Held is { } held)
+                    {
+                        Release(held, (ContinuationKeyRingRepository)ring!);
+                    }
+                },
+                _repository!,
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default)));
+
+    private static (FileStream? Held, Created Refused) TryLock(string lockPath)
     {
-        refused = Created.Done;
         try
         {
             // FileShare.None is a share mode on Windows and flock on Linux; either ends with the holder's process.
-            return ContinuationKeyRingRepository.CreateOwnerOnly(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return (ContinuationKeyRingRepository.CreateOwnerOnly(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None), Created.Done);
         }
         catch (UnauthorizedAccessException)
         {
-            refused = Created.Unwritable;
+            return (null, Created.Unwritable);
         }
         catch (IOException)
         {
-            refused = Created.Busy;
+            return (null, Created.Busy);
         }
-
-        return null;
     }
 
     /// <summary>Whether this replica can write a key: a probe file can be created and the lock file opened for writing.</summary>
-    private bool CanWrite()
+    private static bool CanWrite(string directory, string lockPath)
     {
         try
         {
             using (new FileStream(
-                System.IO.Path.Combine(_settings.Directory!.FullName, $"probe-{Guid.NewGuid():N}.tmp"),
+                System.IO.Path.Combine(directory, $"probe-{Guid.NewGuid():N}.tmp"),
                 FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
             {
             }
@@ -1305,7 +1839,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         try
         {
             // Open only: the share may have been unmounted since the marker was seen, and nothing is created there.
-            using var lockFile = new FileStream(LockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            using var lockFile = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
         }
         catch (FileNotFoundException)
         {
@@ -1326,17 +1860,38 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <summary>Refuses startup when a plaintext key is positively exposed; a filesystem error or a hang leaves it to the cycle.</summary>
     private async Task RefuseExposedKeysAtStartupAsync(CancellationToken cancellationToken)
     {
-        string? exposed;
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        (string? exposed, bool groupMayRead) = (null, false);
+        ContinuationKeyRingRepository repository = _repository!;
+        string directory = _settings.Directory!.FullName;
+        long started = Stopwatch.GetTimestamp();
+        Task<(string? Exposed, bool GroupMayRead)> scan = ObserveIfAbandoned(Task.Run(() => repository.IsProvisioned ? ScanForExposure(directory, repository) : (null, false), CancellationToken.None));
         try
         {
-            exposed = await ObserveIfAbandoned(Task.Run(FindExposedKey, CancellationToken.None))
-                .WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
+            (exposed, groupMayRead) = await scan.WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
+        catch (TimeoutException ex)
+        {
+            // Given up on, but still a call to the ring: counted outstanding until it returns, as any of the cycle's, so
+            // never more than two are (before the loop starts, so the cycle doesn't race this). The cycle checks again.
+            CountOutstanding(scan, "scanning its keys for exposure", started);
+            LogCycleFailed(_logger, ex.GetType().Name);
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // The ring may be briefly unreachable; the cycle checks again before the replica is ready.
             LogCycleFailed(_logger, ex.GetType().Name);
             return;
+        }
+
+        if (groupMayRead)
+        {
+            LogExposedToGroup(_logger);
         }
 
         if (exposed is not null)
@@ -1351,24 +1906,21 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// the group may read is only logged. Encrypted keys, revocations and unparseable files are not its concern; the
     /// cycle handles malformed elements.
     /// </summary>
-    /// <returns>The offending file's name, or <see langword="null"/>.</returns>
-    private string? FindExposedKey()
+    /// <param name="ring">The ring directory, as configured (the path the repository reads too).</param>
+    /// <param name="repository">The ring's repository, for its test hook.</param>
+    /// <returns>The offending file's name, or <see langword="null"/>; and whether a plaintext key the group may read was found.</returns>
+    private static (string? Exposed, bool GroupMayRead) ScanForExposure(string ring, ContinuationKeyRingRepository repository)
     {
-        if (OperatingSystem.IsWindows() || !_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
-        {
-            return null;
-        }
-
-        // The configured path as given, which the repository reads too, so the system resolves both to one directory. A
-        // fresh object, because FileSystemInfo caches its first stat and an operator's chmod must be seen on the next cycle.
-        var directory = new DirectoryInfo(_settings.Directory!.FullName);
+        repository.Scanning?.Invoke();
+        // A fresh object, because FileSystemInfo caches its first stat and an operator's chmod must be seen on the next cycle.
+        var directory = new DirectoryInfo(ring);
         bool groupMayRead = false;
         foreach (FileInfo file in directory.EnumerateFiles("*.xml"))
         {
             FileExposure exposure = ContinuationKeyRingRepository.ExposureOf(file);
             if (exposure == FileExposure.Link)
             {
-                return file.Name;
+                return (file.Name, groupMayRead);
             }
 
             if (exposure == FileExposure.None || !IsPlaintextKey(file))
@@ -1378,18 +1930,13 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
             if (exposure == FileExposure.Others)
             {
-                return file.Name;
+                return (file.Name, groupMayRead);
             }
 
             groupMayRead = true;
         }
 
-        if (groupMayRead)
-        {
-            LogExposedToGroup(_logger);
-        }
-
-        return null;
+        return (null, groupMayRead);
     }
 
     private static bool IsPlaintextKey(FileInfo file)
@@ -1448,6 +1995,15 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     [LoggerMessage(Level = LogLevel.Warning, Message = "{Calls} calls to the revocation record (Federation:KeyRing:RevocationsPath) are stuck; no more are made, and the record stays unavailable until one returns or the replica restarts.")]
     private static partial void LogRecordCallsExhausted(ILogger logger, int calls);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "{Problem} The check's ring work ends there, as in a ring outage; the revocation record is still read and written.")]
+    private static partial void LogRingStalled(ILogger logger, string problem);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "A call to the continuation key ring ({Call}) has been stuck for over {Minutes} minutes; one replacement may be made. The stuck call stays abandoned; a host restart frees it.")]
+    private static partial void LogRingCallStuck(ILogger logger, string call, double minutes);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "{Calls} calls to the continuation key ring (Federation:KeyRing:Path) are stuck; no more are made until one returns or the replica restarts.")]
+    private static partial void LogRingCallsExhausted(ILogger logger, int calls);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Revocation record entry {Entry} (Federation:KeyRing:RevocationsPath) is damaged; it is honoured from its name and left as it is. Rebuild its content from its name.")]
     private static partial void LogEntryDamaged(ILogger logger, string entry);
 
@@ -1481,7 +2037,13 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         Done,
         Busy,
         Unwritable,
+
+        /// <summary>Not tried: a ring call this replica gave up on is still outstanding, and may still land.</summary>
+        OwnCallStuck,
     }
+
+    /// <summary>Why a ring write waits on this replica's own call: names the call, never the lock or a peer.</summary>
+    private string OwnCallOutstanding => $"an earlier call to the continuation key ring ({_stuckRingCall}) hasn't returned yet";
 
     /// <summary>The shared ring's repository and encryptor, and whether something else had already configured key storage.</summary>
     private sealed class SharedRing(ContinuationKeyRingRepository repository, IXmlEncryptor? encryptor)

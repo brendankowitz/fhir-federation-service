@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Security.AccessControl;
@@ -23,6 +24,10 @@ internal static class KeyRingRig
 
     /// <summary>A cycle fast enough for a test to watch several passes.</summary>
     public static readonly ContinuationKeyRingTiming Fast = new(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100)) { RecordTimeout = TimeSpan.FromSeconds(2) };
+
+    /// <summary>The shared ring's repository a replica reads through, to hold or slow its reads.</summary>
+    public static ContinuationKeyRingRepository RingRepositoryOf(SearchHost replica) =>
+        (ContinuationKeyRingRepository)replica.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<KeyManagementOptions>>().Value.XmlRepository!;
 
     /// <summary>
     /// Waits until a check that started after this call has completed and left the replica serving the current key: the
@@ -86,15 +91,17 @@ internal static class KeyRingRig
     }
 
     /// <summary>
-    /// A file made by <see cref="WriteUnreadable"/>. It is never readable under its name: <see cref="Remove"/> renames it out
-    /// of every listed name while it is still unreadable, and only then gives reading back and deletes it, so a replica
-    /// checking meanwhile never reads its content.
+    /// A file made by <see cref="WriteUnreadable"/>. It is never readable under any name: <see cref="Remove"/> renames it out
+    /// of every listed name and deletes it while it is still unreadable, so a replica checking meanwhile never reads its
+    /// content, not even through an open that resolved the old name before the rename. Deleting needs no right to read it
+    /// (on Unix only the directory's permission; on Windows the deny covers reading data, not deleting); reading is given
+    /// back only where the delete is refused anyway, and then the delete is retried.
     /// </summary>
     public sealed class UnreadableFile(string path)
     {
         private bool _removed;
 
-        /// <summary>Takes the file's name away, then gives reading back and deletes it.</summary>
+        /// <summary>Takes the file's name away, then deletes it while it is still unreadable.</summary>
         public void Remove()
         {
             if (_removed)
@@ -105,8 +112,15 @@ internal static class KeyRingRig
             _removed = true;
             string temporary = Path.Combine(Path.GetDirectoryName(path)!, $"{Guid.NewGuid():N}.tmp");
             File.Move(path, temporary);
-            GiveBackReading(temporary);
-            SharedFiles.Delete(temporary);
+            try
+            {
+                SharedFiles.Delete(temporary);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                GiveBackReading(temporary);
+                SharedFiles.Delete(temporary);
+            }
         }
     }
 
@@ -194,10 +208,10 @@ internal static class KeyRingRig
 
     private sealed class CountedRecord(IContinuationRevocationRecord inner, CheckCounter checks) : IContinuationRevocationRecord
     {
-        public RevocationRecordReading Read()
+        public RevocationRecordReading Read(RevocationRecordSink found)
         {
             checks.Start();
-            return inner.Read();
+            return inner.Read(found);
         }
 
         public void Write(RevocationEntry entry) => inner.Write(entry);
@@ -306,17 +320,39 @@ internal static class KeyRingRig
     public static Task<HealthCheckResult> WaitForCheckedHealthAsync(SearchHost host) =>
         WaitForHealthAsync(host, h => h.Status != HealthStatus.Unhealthy);
 
-    public static async Task<HealthCheckResult> WaitForHealthAsync(SearchHost host, Func<HealthCheckResult, bool> until, int seconds = 30)
+    public static async Task<HealthCheckResult> WaitForHealthAsync(
+        SearchHost host,
+        Func<HealthCheckResult, bool> until,
+        int seconds = 30,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(until))] string? what = null)
     {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(seconds));
+        var waited = Stopwatch.StartNew();
         HealthCheckResult health;
         while (!until(health = await KeyRingHealthAsync(host)))
         {
-            await Task.Delay(50, guard.Token);
+            if (waited.Elapsed > TimeSpan.FromSeconds(seconds))
+            {
+                Assert.Fail($"Timed out after {seconds} s waiting until {what}. {Describe(host, health)}");
+            }
+
+            await Task.Delay(50, TestContext.Current.CancellationToken);
         }
 
         return health;
+    }
+
+    /// <summary>
+    /// What a replica last reported and published, for a wait's failure message: the health it last answered, and the state
+    /// its key ring cycle published to the gate, so a wait that times out explains itself.
+    /// </summary>
+    public static string Describe(SearchHost host, HealthCheckResult? health = null)
+    {
+        string reported = health is { } h ? $"Last health: {h.Status}: {h.Description ?? "(no description)"}." : string.Empty;
+        string published = host.Services.GetService<ContinuationKeyGate>()?.State is { } state
+            ? $" Published: outcome {state.Outcome}, loaded until {state.LoadedUntil?.ToString("O", CultureInfo.InvariantCulture) ?? "none"}, behind {state.Behind ?? "none"}, problem {state.Problem ?? "none"}, record {state.Record.Status}, warnings [{string.Join(" | ", state.Warnings)}]."
+            : " No shared key ring state.";
+        string checks = host.Services.GetService<CheckCounter>() is { } counter ? $" Checks started: {counter.Started}." : string.Empty;
+        return reported + published + checks;
     }
 
     /// <summary>
@@ -334,6 +370,8 @@ internal static class KeyRingRig
     /// </param>
     /// <param name="frameworkRefreshDelay">Slows only Data Protection's own ring refreshes by this much, as a slow share would.</param>
     /// <param name="afterCycleRead">Runs after each of the key ring cycle's own reads has returned, not Data Protection's.</param>
+    /// <param name="cycleReadStarting">Runs as each of the key ring cycle's own reads starts, before anything holds it.</param>
+    /// <param name="revokesOpen">Holds every key revocation made through this replica (the cycle's re-revocations) until set.</param>
     public static Action<IServiceCollection> GateKeyReads(
         ManualResetEventSlim open,
         Func<bool>? failWrites = null,
@@ -343,11 +381,13 @@ internal static class KeyRingRig
         Func<bool>? failFrameworkRefreshes = null,
         TimeSpan? frameworkRefreshDelay = null,
         Action? afterCycleRead = null,
-        Action<IReadOnlyCollection<IKey>>? afterCycleKeys = null) => services =>
+        Action<IReadOnlyCollection<IKey>>? afterCycleKeys = null,
+        Action? cycleReadStarting = null,
+        ManualResetEventSlim? revokesOpen = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
         services.AddSingleton<IKeyManager>(sp => new GatedKeyManager(
-            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay, afterCycleRead, afterCycleKeys));
+            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay, afterCycleRead, afterCycleKeys, cycleReadStarting, revokesOpen));
     };
 
     /// <summary>
@@ -361,11 +401,11 @@ internal static class KeyRingRig
 
     private sealed class GatedRecord(IContinuationRevocationRecord inner, RecordGate gate) : IContinuationRevocationRecord
     {
-        public RevocationRecordReading Read()
+        public RevocationRecordReading Read(RevocationRecordSink found)
         {
             using (gate.Enter())
             {
-                RevocationRecordReading reading = inner.Read();
+                RevocationRecordReading reading = inner.Read(found);
                 return gate.AfterRead is { } after ? after(reading) : reading;
             }
         }
@@ -400,7 +440,9 @@ internal static class KeyRingRig
         Func<bool>? failFrameworkRefreshes,
         TimeSpan? frameworkRefreshDelay,
         Action? afterCycleRead,
-        Action<IReadOnlyCollection<IKey>>? afterCycleKeys) : IKeyManager
+        Action<IReadOnlyCollection<IKey>>? afterCycleKeys,
+        Action? cycleReadStarting,
+        ManualResetEventSlim? revokesOpen) : IKeyManager
     {
         public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate)
         {
@@ -410,6 +452,11 @@ internal static class KeyRingRig
 
         public IReadOnlyCollection<IKey> GetAllKeys()
         {
+            if (cycleReadStarting is not null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                cycleReadStarting();
+            }
+
             open.Wait();
             onRead?.Invoke();
 
@@ -443,7 +490,11 @@ internal static class KeyRingRig
 
         public void RevokeAllKeys(DateTimeOffset revocationDate, string? reason = null) => inner.RevokeAllKeys(revocationDate, reason);
 
-        public void RevokeKey(Guid keyId, string? reason = null) => inner.RevokeKey(keyId, reason);
+        public void RevokeKey(Guid keyId, string? reason = null)
+        {
+            revokesOpen?.Wait();
+            inner.RevokeKey(keyId, reason);
+        }
     }
 }
 
@@ -598,7 +649,10 @@ internal abstract class TemporaryDirectory : IDisposable
             }
         }
 
-        // A replica released by the test may still be finishing a cycle on these files.
+        // A replica released by the test may still be finishing a cycle on these files, and a call it abandoned (a hung read
+        // the test lets go at the end) may still hold one: under load, for seconds. A file in use is waited out for up to
+        // 10 s; any other failure is retried briefly, as before.
+        long started = Stopwatch.GetTimestamp();
         for (int attempt = 1; ; attempt++)
         {
             try
@@ -606,7 +660,7 @@ internal abstract class TemporaryDirectory : IDisposable
                 Info.Delete(recursive: true);
                 return;
             }
-            catch (IOException) when (attempt < 20)
+            catch (IOException ex) when (attempt < 20 || (SharedFiles.InUse(ex) && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(10)))
             {
                 Thread.Sleep(100);
             }
@@ -911,6 +965,9 @@ internal static class SharedFiles
             }
         }
     }
+
+    /// <summary>Whether an I/O failure means another handle holds the file (a sharing or lock violation).</summary>
+    public static bool InUse(IOException ex) => InUse(ex, movingOver: null);
 
     private static bool InUse(Exception ex, string? movingOver) => ex switch
     {

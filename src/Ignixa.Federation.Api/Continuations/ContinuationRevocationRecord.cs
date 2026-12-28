@@ -9,9 +9,10 @@ namespace Ignixa.Federation.Api.Continuations;
 /// </summary>
 internal interface IContinuationRevocationRecord
 {
-    /// <summary>Reads the marker and every entry.</summary>
+    /// <summary>Reads the marker and every entry, putting each finding into <paramref name="found"/> as it is made.</summary>
+    /// <param name="found">Owned by this call: a caller that gives up on it still has what it found so far.</param>
     /// <returns>The entries, or why the record can't be used; never throws for storage failures.</returns>
-    RevocationRecordReading Read();
+    RevocationRecordReading Read(RevocationRecordSink found);
 
     /// <summary>Writes an entry owner-only under its final name in one step, if it isn't there already.</summary>
     /// <param name="entry">The entry to write.</param>
@@ -63,160 +64,166 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory, Acti
     /// <summary>
     /// Reads the marker and every entry. An entry is known by its name: one whose content is unreadable, or doesn't match
     /// its name, is honoured from its name (and, when its content is a valid entry for something else, from that too) and
-    /// reported as damaged, never repaired. Every file is read whatever another one holds: each revocation a file names
-    /// that is acceptable on its own (any but a revoke-all dated beyond this replica's clock) is returned, whatever the
-    /// status, so a revocation read once is never forgotten because something in the same directory was wrong.
+    /// reported as damaged, never repaired. Every name in the listing is judged before any file is touched, and every file
+    /// is read whatever another one holds: each revocation a file names that is acceptable on its own (any but a revoke-all
+    /// dated beyond this replica's clock) is found, whatever the status, so a revocation read once is never forgotten
+    /// because something in the same directory was wrong, or because one file hangs.
     /// </summary>
+    /// <param name="found">
+    /// Where each finding goes as soon as it is made, so a caller that gives up on a read hung at a file still has every
+    /// name and whatever else was found before the hang.
+    /// </param>
     /// <returns>
-    /// The entries, with the worst problem found: <see cref="RevocationRecordStatus.Invalid"/> when a file that looks like
-    /// an entry has a name that can't be read as one, or a file names a revoke-all dated beyond this replica's clock;
-    /// otherwise <see cref="RevocationRecordStatus.Unavailable"/> when the marker is missing or holds no id, the directory
-    /// can't be read, an entry is a symbolic link (never followed), or an entry's file can't be inspected; either is still
-    /// honoured from its name. The problem names the first file found with it. Only the marker or the directory listing
-    /// failing ends the read early; what was found before is still returned.
+    /// What <paramref name="found"/> holds at the end: the entries, with the worst problem found:
+    /// <see cref="RevocationRecordStatus.Invalid"/> when a file that looks like an entry has a name that can't be read as
+    /// one, or a file names a revoke-all dated beyond this replica's clock; otherwise
+    /// <see cref="RevocationRecordStatus.Unavailable"/> when the marker is missing or holds no id, the directory can't be
+    /// listed, an entry is a link or a directory (never followed), or an entry's file can't be inspected; either is still
+    /// honoured from its name. The problem names the first file found with it. Only the marker failing ends the read early;
+    /// a listing that fails part-way still has the files it listed inspected.
     /// </returns>
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Whatever ends the read, every revocation already found is returned with the failure; none may be lost to an unexpected exception.")]
-    public RevocationRecordReading Read()
+    public RevocationRecordReading Read(RevocationRecordSink found)
     {
-        var entries = new List<RevocationEntry>();
-        var doubtful = new List<RevocationEntry>();
-        var damaged = new List<string>();
-        bool writableByOthers = false;
-        RevocationRecordStatus status = RevocationRecordStatus.Read;
-        string? problem = null;
-        void Problem(RevocationRecordStatus found, string message)
-        {
-            // Invalid beats Unavailable; the first file found with the worst problem is the one named.
-            if (Rank(found) > Rank(status))
-            {
-                status = found;
-                problem = message;
-            }
-        }
-
         try
         {
             if (MarkerId(directory.FullName) is null)
             {
-                return new RevocationRecordReading(RevocationRecordStatus.Unavailable, entries, NotProvisioned);
-            }
-
-            // A fresh object, because FileSystemInfo caches its first stat and an operator's chmod must be seen next time.
-            var current = new DirectoryInfo(directory.FullName);
-            writableByOthers = !OperatingSystem.IsWindows() && (current.UnixFileMode & WritableByOthers) != 0;
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            DateTimeOffset latest = now + ContinuationKeyRing.MaxClockSkew;
-            string BeyondTheClock(string file) =>
-                $"A revocation record entry ({file}, in {Setting}) revokes every key created before a date beyond this replica's clock; no key is honoured until it is removed or the clock is fixed.";
-
-            // Takes what one subject revokes, unless it is a revoke-all dated beyond the clock: every key created before it,
-            // including any key this replica could create now, would be revoked, so it is never taken in, and closes the gate.
-            bool Acceptable(RevocationEntry subject, string file)
-            {
-                if (subject.Before > latest)
-                {
-                    Problem(RevocationRecordStatus.Invalid, BeyondTheClock(file));
-                    return false;
-                }
-
-                return true;
-            }
-
-            // Every entry with the prefix, whatever it is (a directory, or a link to one, has an entry's name as much as a file
-            // does) and whatever the case of its name, so a name the reader can't use is reported on every system alike.
-            foreach (FileSystemInfo file in current.EnumerateFileSystemInfos(RevocationEntry.NamePattern, Listing))
-            {
-                // The name first, before the file is touched: what it says is kept whatever happens to the file. A name
-                // that can't be read: whatever the file was meant to revoke is unknown, so no key is honoured until it is
-                // removed or renamed.
-                RevocationEntry? named = RevocationEntry.FromName(file.Name, now);
-                int fromName = -1;
-                if (named is null)
-                {
-                    Problem(RevocationRecordStatus.Invalid, UnreadableName(file.Name));
-                }
-                else if (Acceptable(named, file.Name))
-                {
-                    fromName = entries.Count;
-                    entries.Add(named);
-                }
-
-                // Then the file. Whatever fails here fails for this file only: it stays honoured from its name, the record
-                // is reported unavailable, and the read goes on to the next file.
-                try
-                {
-                    inspecting?.Invoke(file);
-
-                    // A link of any kind could lead anywhere, and the gateway writes neither a link nor a directory: neither is
-                    // followed, and the record is unavailable until it is replaced; its name is honoured meanwhile.
-                    if (file.LinkTarget is not null)
-                    {
-                        Problem(
-                            RevocationRecordStatus.Unavailable,
-                            $"A revocation record entry ({file.Name}, in {Setting}) is a symbolic link; keep real entries in the record's directory.");
-                        continue;
-                    }
-
-                    if (file is not FileInfo entryFile)
-                    {
-                        Problem(
-                            RevocationRecordStatus.Unavailable,
-                            $"A revocation record entry ({file.Name}, in {Setting}) is a directory; keep real entries in the record's directory.");
-                        continue;
-                    }
-
-                    // Entries hold only key ids and dates, so who can read them doesn't matter, and an SMB mount fixes every
-                    // file's mode anyway; who can write them does.
-                    writableByOthers |= !OperatingSystem.IsWindows() && (file.UnixFileMode & WritableByOthers) != 0;
-                    RevocationEntry? content = ReadContent(entryFile);
-                    bool intact = named is not null && content is not null && string.Equals(content.FileName, file.Name, StringComparison.Ordinal);
-                    if (fromName >= 0)
-                    {
-                        // Kept as written when intact, so one that disappears is written back unchanged.
-                        if (intact)
-                        {
-                            entries[fromName] = content!;
-                        }
-                        else
-                        {
-                            damaged.Add(file.Name);
-                        }
-                    }
-
-                    // Content naming something else than the name: refused here, never recorded on the strength of a
-                    // damaged file. A valid entry in a file whose name can't be read is refused the same way.
-                    if (!intact && content is not null && Acceptable(content, file.Name))
-                    {
-                        doubtful.Add(content);
-                    }
-                }
-                catch (Exception)
-                {
-                    Problem(
-                        RevocationRecordStatus.Unavailable,
-                        $"A revocation record entry ({file.Name}, in {Setting}) can't be inspected; what its name revokes is refused meanwhile.");
-                    if (fromName >= 0)
-                    {
-                        damaged.Add(file.Name);
-                    }
-                }
+                found.Problem(RevocationRecordStatus.Unavailable, NotProvisioned);
+                return found.Snapshot();
             }
         }
         catch (Exception)
         {
-            // The marker or the listing itself: nothing more can be read, and what was found is kept.
-            Problem(RevocationRecordStatus.Unavailable, $"The revocation record ({Setting}) can't be read.");
+            found.Problem(RevocationRecordStatus.Unavailable, $"The revocation record ({Setting}) can't be read.");
+            return found.Snapshot();
         }
 
-        return new RevocationRecordReading(status, entries, problem)
-        {
-            WritableByOthers = writableByOthers,
-            Doubtful = doubtful,
-            Damaged = damaged,
-        };
-    }
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset latest = now + ContinuationKeyRing.MaxClockSkew;
+        string BeyondTheClock(string file) =>
+            $"A revocation record entry ({file}, in {Setting}) revokes every key created before a date beyond this replica's clock; no key is honoured until it is removed or the clock is fixed.";
 
+        // Takes what one subject revokes, unless it is a revoke-all dated beyond the clock: every key created before it,
+        // including any key this replica could create now, would be revoked, so it is never taken in, and closes the gate.
+        bool Acceptable(RevocationEntry subject, string file)
+        {
+            if (subject.Before > latest)
+            {
+                found.Problem(RevocationRecordStatus.Invalid, BeyondTheClock(file));
+                return false;
+            }
+
+            return true;
+        }
+
+        // Every name first, before any file is touched: what the names say is found whatever then happens to a file,
+        // including a file whose inspection hangs. Every entry with the prefix, whatever it is (a directory, or a link to
+        // one, has an entry's name as much as a file does) and whatever the case of its name, so a name the reader can't use
+        // is reported on every system alike. A name that can't be read: whatever the file was meant to revoke is unknown,
+        // so no key is honoured until it is removed or renamed.
+        var listed = new List<(FileSystemInfo File, bool Named, int FromName)>();
+        try
+        {
+            // A fresh object, because FileSystemInfo caches its first stat and an operator's chmod must be seen next time.
+            var current = new DirectoryInfo(directory.FullName);
+            if (!OperatingSystem.IsWindows() && (current.UnixFileMode & WritableByOthers) != 0)
+            {
+                found.WritableByOthers();
+            }
+
+            foreach (FileSystemInfo file in current.EnumerateFileSystemInfos(RevocationEntry.NamePattern, Listing))
+            {
+                RevocationEntry? named = RevocationEntry.FromName(file.Name, now);
+                int fromName = -1;
+                if (named is null)
+                {
+                    found.Problem(RevocationRecordStatus.Invalid, UnreadableName(file.Name));
+                }
+                else if (Acceptable(named, file.Name))
+                {
+                    fromName = found.Named(named);
+                }
+
+                listed.Add((file, named is not null, fromName));
+            }
+        }
+        catch (Exception)
+        {
+            // The directory or its listing: nothing more is listed; what was listed is still inspected below.
+            found.Problem(RevocationRecordStatus.Unavailable, $"The revocation record ({Setting}) can't be read.");
+        }
+
+        // Then each file. Whatever fails here fails for this file only: it stays honoured from its name, the record is
+        // reported unavailable, and the read goes on to the next file.
+        foreach ((FileSystemInfo file, bool hasName, int fromName) in listed)
+        {
+            try
+            {
+                inspecting?.Invoke(file);
+
+                // A link of any kind could lead anywhere, and the gateway writes neither a link nor a directory: neither is
+                // followed, and the record is unavailable until it is replaced; its name is honoured meanwhile.
+                if (file.LinkTarget is not null)
+                {
+                    found.Problem(
+                        RevocationRecordStatus.Unavailable,
+                        $"A revocation record entry ({file.Name}, in {Setting}) is a symbolic link; keep real entries in the record's directory.");
+                    continue;
+                }
+
+                if (file is not FileInfo entryFile)
+                {
+                    found.Problem(
+                        RevocationRecordStatus.Unavailable,
+                        $"A revocation record entry ({file.Name}, in {Setting}) is a directory; keep real entries in the record's directory.");
+                    continue;
+                }
+
+                // Entries hold only key ids and dates, so who can read them doesn't matter, and an SMB mount fixes every
+                // file's mode anyway; who can write them does.
+                if (!OperatingSystem.IsWindows() && (file.UnixFileMode & WritableByOthers) != 0)
+                {
+                    found.WritableByOthers();
+                }
+
+                RevocationEntry? content = ReadContent(entryFile);
+                bool intact = hasName && content is not null && string.Equals(content.FileName, file.Name, StringComparison.Ordinal);
+                if (fromName >= 0)
+                {
+                    // Kept as written when intact, so one that disappears is written back unchanged.
+                    if (intact)
+                    {
+                        found.Intact(fromName, content!);
+                    }
+                    else
+                    {
+                        found.Damaged(file.Name);
+                    }
+                }
+
+                // Content naming something else than the name: refused here, never recorded on the strength of a
+                // damaged file. A valid entry in a file whose name can't be read is refused the same way.
+                if (!intact && content is not null && Acceptable(content, file.Name))
+                {
+                    found.Doubtful(content);
+                }
+            }
+            catch (Exception)
+            {
+                found.Problem(
+                    RevocationRecordStatus.Unavailable,
+                    $"A revocation record entry ({file.Name}, in {Setting}) can't be inspected; what its name revokes is refused meanwhile.");
+                if (fromName >= 0)
+                {
+                    found.Damaged(file.Name);
+                }
+            }
+        }
+
+        return found.Snapshot();
+    }
     // Top level only; every entry, hidden or not; names matched without regard to case on every system.
     private static readonly EnumerationOptions Listing = new()
     {
@@ -226,7 +233,8 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory, Acti
         IgnoreInaccessible = false,
     };
 
-    private static int Rank(RevocationRecordStatus status) => status switch
+    /// <summary>How bad a status is: Invalid beats Unavailable, which beats Read.</summary>
+    internal static int Rank(RevocationRecordStatus status) => status switch
     {
         RevocationRecordStatus.Invalid => 2,
         RevocationRecordStatus.Unavailable => 1,
@@ -309,6 +317,95 @@ internal sealed record RevocationRecordReading(RevocationRecordStatus Status, IR
     public static RevocationRecordReading Failed(RevocationRecordStatus status, string problem) => new(status, [], problem);
 }
 
+/// <summary>
+/// What one read of the record has found so far (#176): owned by that read, which adds to it as it goes, and read by the key
+/// ring cycle, which may take a snapshot at any time, including while the read is hung at a file or after it was given up
+/// on. Thread-safe; a snapshot is consistent and never changes afterwards.
+/// </summary>
+internal sealed class RevocationRecordSink
+{
+    private readonly Lock _lock = new();
+    private readonly List<RevocationEntry> _entries = [];
+    private readonly List<RevocationEntry> _doubtful = [];
+    private readonly List<string> _damaged = [];
+    private RevocationRecordStatus _status = RevocationRecordStatus.Read;
+    private string? _problem;
+    private bool _writableByOthers;
+
+    /// <summary>Adds an entry found from its name.</summary>
+    /// <returns>Where it is, for <see cref="Intact"/>.</returns>
+    public int Named(RevocationEntry entry)
+    {
+        lock (_lock)
+        {
+            _entries.Add(entry);
+            return _entries.Count - 1;
+        }
+    }
+
+    /// <summary>Replaces an entry found from its name by its intact content, so it is written back as it was written.</summary>
+    public void Intact(int index, RevocationEntry content)
+    {
+        lock (_lock)
+        {
+            _entries[index] = content;
+        }
+    }
+
+    /// <summary>Adds a valid entry found in a damaged file's content, naming something else than its name.</summary>
+    public void Doubtful(RevocationEntry entry)
+    {
+        lock (_lock)
+        {
+            _doubtful.Add(entry);
+        }
+    }
+
+    /// <summary>Adds the name of an entry honoured from its name because its content is damaged or can't be read.</summary>
+    public void Damaged(string name)
+    {
+        lock (_lock)
+        {
+            _damaged.Add(name);
+        }
+    }
+
+    /// <summary>Notes that users other than the owner may write the directory or an entry.</summary>
+    public void WritableByOthers()
+    {
+        lock (_lock)
+        {
+            _writableByOthers = true;
+        }
+    }
+
+    /// <summary>Notes a problem: the worst so far is kept, and the first found with it.</summary>
+    public void Problem(RevocationRecordStatus status, string message)
+    {
+        lock (_lock)
+        {
+            if (ContinuationRevocationRecord.Rank(status) > ContinuationRevocationRecord.Rank(_status))
+            {
+                _status = status;
+                _problem = message;
+            }
+        }
+    }
+
+    /// <summary>Everything found so far, with the worst problem found so far.</summary>
+    public RevocationRecordReading Snapshot()
+    {
+        lock (_lock)
+        {
+            return new RevocationRecordReading(_status, [.. _entries], _problem)
+            {
+                WritableByOthers = _writableByOthers,
+                Doubtful = [.. _doubtful],
+                Damaged = [.. _damaged],
+            };
+        }
+    }
+}
 /// <summary>
 /// One revocation in the record: a key (<c>revoked-&lt;key id, N format&gt;.json</c>), or a revoke-all
 /// (<c>revoked-before-&lt;UTC ticks&gt;.json</c>) that revokes every key created before its date, as Data Protection's
