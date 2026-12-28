@@ -37,8 +37,12 @@ public sealed class RepositoryBuildFilesTests
 
     [Theory]
     [MemberData(nameof(References))]
-    public void ReachesTests_ResolvesRelativeAndWildcardPathsAgainstTheReferencingFile(string file, string value, bool reaches) =>
+    public void ReachesTests_ResolvesRelativeAndWildcardPathsAgainstTheReferencingFile(string file, string value, bool reaches)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        ArgumentNullException.ThrowIfNull(value);
         RepositoryBuildFiles.ReachesTests(Root, file, value).ShouldBe(reaches);
+    }
 
     [Fact]
     public void PathReferences_ReadsEveryProjectReferenceImportAndReferenceHintPath_EachListedValueApart()
