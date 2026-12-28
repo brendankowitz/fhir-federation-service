@@ -18,19 +18,28 @@
 -- present and no recovery is active. Besides the GateState comparison (GateState is NOT NULL) it uses only IS NULL and
 -- IS NOT NULL, because a CHECK passes when it is UNKNOWN. So no write of 'Open', buggy or not, succeeds without a live
 -- approval, and no A3.4a procedure sets one.
+-- Three pairs are present together or absent together: ActiveRecoveryId and RecoveryPhase (CK_Activation_Recovery),
+-- ApprovalId and ApprovalDigest (CK_Activation_Approval), IncarnationServer and IncarnationCreated
+-- (CK_Activation_Incarnation). Each uses only IS NULL and IS NOT NULL, for the same reason, so a phase without a
+-- recovery, half an approval or half an incarnation is refused on an Open and a Closed row alike.
 -- [unit].[GateTransition]: insert-only, one row per transition, keyed by the TransitionId the actor chooses before it
 -- sends anything, with GateVersion unique. A lost reply is resolved by an exact match on TransitionId, Kind, RecoveryId,
 -- ActivationId and EvidenceDigest, a NULL matching only a NULL, never by GateVersion alone. Kind lists A3.4a's
--- transitions only; A3.4c widens it in its own script.
+-- transitions only; A3.4c widens it in its own script. RecoveryId is NULL on a MigrationClose row.
+-- EvidenceDigest is the digest of evidence the transition commits with, so it is NULL wherever the evidence is written
+-- after COMMIT or not at all. In A3.4a every kind may be NULL, so no CHECK constrains it: MigrationClose and Bootstrap
+-- have no evidence; Close's closure record is written after its COMMIT; RaiseSealKeyFloor's and RaiseCatalogCounter's
+-- values are recorded later, in the approval and the cut records (A3.4c); Rekey's and Repin's records are A3.4c's.
+-- A3.4c's Approve and Reopen write their evidence before COMMIT and will carry a digest.
 -- [unit].[Publication]: the published watermark, a singleton only the publisher updates. It is created empty; A3.4c's
 -- reopen writes its row.
 -- The close. The first ALTER takes a schema-modification lock on [unit].[Activation], held until COMMIT, which excludes
 -- every reader, shared F included; the upgrade drains writers first, so it waits for none. An Open row becomes Closed,
 -- with GateVersion + 1 (so 1) and one MigrationClose transition carrying the activation, no recovery and no evidence. A
 -- row already Closed is left as it is: no GateVersion change and no transition, since its gate does not move. An empty
--- table gets no row and no transition; the activation is bootstrapped Closed later (A3.4a). The close and the CHECK run
--- through EXEC because this batch compiles before the new columns exist, and the CHECK is added WITH CHECK after the
--- close, so it validates the row the close left, in the same transaction as this script's history row.
+-- table gets no row and no transition; the activation is bootstrapped Closed later (A3.4a). The close and the CHECKs run
+-- through EXEC because this batch compiles before the new columns exist, and the CHECKs are added WITH CHECK after the
+-- close, so they validate the row the close left, in the same transaction as this script's history row.
 ALTER TABLE [unit].[Activation] ADD
     [GateVersion] bigint NOT NULL CONSTRAINT [DF_Activation_GateVersion] DEFAULT (0)
         CONSTRAINT [CK_Activation_GateVersion] CHECK ([GateVersion] >= 0),
@@ -81,9 +90,16 @@ SELECT NEWID(), [GateVersion], ''MigrationClose'', NULL, [ActivationId], NULL FR
 ');
 
 EXEC (N'
-ALTER TABLE [unit].[Activation] WITH CHECK ADD CONSTRAINT [CK_Activation_Open] CHECK (
-    [GateState] = ''Closed''
-    OR ([RegistryVersion] IS NOT NULL AND [PolicyVersion] IS NOT NULL AND [TopologyGeneration] IS NOT NULL
-        AND [SealKeyFloor] IS NOT NULL AND [IncarnationServer] IS NOT NULL AND [IncarnationCreated] IS NOT NULL
-        AND [ApprovalId] IS NOT NULL AND [ApprovalDigest] IS NOT NULL AND [ActiveRecoveryId] IS NULL));
+ALTER TABLE [unit].[Activation] WITH CHECK ADD
+    CONSTRAINT [CK_Activation_Open] CHECK (
+        [GateState] = ''Closed''
+        OR ([RegistryVersion] IS NOT NULL AND [PolicyVersion] IS NOT NULL AND [TopologyGeneration] IS NOT NULL
+            AND [SealKeyFloor] IS NOT NULL AND [IncarnationServer] IS NOT NULL AND [IncarnationCreated] IS NOT NULL
+            AND [ApprovalId] IS NOT NULL AND [ApprovalDigest] IS NOT NULL AND [ActiveRecoveryId] IS NULL)),
+    CONSTRAINT [CK_Activation_Recovery] CHECK (
+        ([ActiveRecoveryId] IS NULL AND [RecoveryPhase] IS NULL) OR ([ActiveRecoveryId] IS NOT NULL AND [RecoveryPhase] IS NOT NULL)),
+    CONSTRAINT [CK_Activation_Approval] CHECK (
+        ([ApprovalId] IS NULL AND [ApprovalDigest] IS NULL) OR ([ApprovalId] IS NOT NULL AND [ApprovalDigest] IS NOT NULL)),
+    CONSTRAINT [CK_Activation_Incarnation] CHECK (
+        ([IncarnationServer] IS NULL AND [IncarnationCreated] IS NULL) OR ([IncarnationServer] IS NOT NULL AND [IncarnationCreated] IS NOT NULL));
 ');
