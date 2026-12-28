@@ -14,7 +14,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   to `[unit].[Activation]`, and creates the insert-only `[unit].[GateTransition]` history and an empty
   `[unit].[Publication]`. It closes an `Open` activation (`GateVersion` + 1, one `MigrationClose` transition), leaves a
   `Closed` one and an empty table unchanged, and adds `CK_Activation_Open`, which refuses `Open` without every pin, the
-  floor, the incarnation and a live approval, or with a recovery active. **A migrated database stays `Closed` until
+  floor, the incarnation and a live approval, or with a recovery active; three more CHECKs keep the recovery and its
+  phase, the approval's id and digest, and the incarnation's two columns present or absent together. **A migrated database stays `Closed` until
   A3.4c**; upgrade offline, with writers drained (see placement-sql.md, "Upgrading to the activation gate"). No runtime
   grant changes. A new build gate refuses any migration script, procedure bodies included, that writes `GateState`
   anything but the literal `'Closed'`.

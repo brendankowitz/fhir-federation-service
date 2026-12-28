@@ -333,7 +333,7 @@ What the script does to the row it finds, in the script's one transaction with i
 - **Already `Closed`:** unchanged, `GateVersion` 0, and no transition row: the gate does not move.
 - **No row:** no row and no transition. The activation is later bootstrapped `Closed` by the recovery identity (A3.4a-2).
 
-`[unit].[Publication]` is created empty either way, and `CK_Activation_Open` is added `WITH CHECK` after the close, so it validates the closed row. The first `ALTER` holds a schema-modification lock on `[unit].[Activation]` to the end of the script, which excludes every unit's shared F.
+`[unit].[Publication]` is created empty either way, and `CK_Activation_Open` is added `WITH CHECK` after the close, so it validates the closed row. With it come three pair CHECKs, `CK_Activation_Recovery`, `CK_Activation_Approval` and `CK_Activation_Incarnation`: the active recovery and its phase, the approval's id and digest, and the incarnation's server and creation time are each present together or absent together, on any row. Like `CK_Activation_Open` they use only `IS NULL` and `IS NOT NULL`, because a CHECK passes when it is UNKNOWN. The first `ALTER` holds a schema-modification lock on `[unit].[Activation]` to the end of the script, which excludes every unit's shared F.
 
 Upgrade offline:
 
