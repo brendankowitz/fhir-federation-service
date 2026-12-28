@@ -39,22 +39,20 @@ namespace Ignixa.Federation.Core.Evidence;
 /// scope, key ID, key version and ciphertext.
 /// </para>
 /// <para>
-/// Version 1 is NOT FROZEN. The owner's pending decision on erasure of protected claim facts (crypto-shredding of key
-/// segments only; evidence blobs are WORM, so deleting them is not an erasure mechanism) may change this envelope's
-/// shape before version 1 is frozen. Until then no production evidence is written (dispatch is disabled and no shard is
-/// write-activated), so a change to version 1's shape breaks no stored document. After the freeze, any shape change
-/// ships as version 2.
+/// Version 1 is NOT FROZEN: it has two stabilization milestones and one compatibility freeze (Astra Addendum 13). Part 1
+/// is the stable outer-format candidate: the segmented protected envelope, records, manifests, seals, receipt grammar,
+/// hash domains, adoption, the supported transition vocabulary of <see cref="EvidenceTransitions"/>, the structural
+/// sequence rules and the encoded size and count limits. Part 2 completes the protected claim-facts plaintext layouts
+/// (census and import placement tags 2 and 3 included) and their recovery semantics. Neither alone is a compatibility
+/// promise: until both have passed and the final freeze is recorded, version 1 changes only by an explicit design ruling
+/// with an impact assessment and updated canonical vectors, and no production evidence is written (dispatch is disabled
+/// and no shard is write-activated), so a change breaks no stored document. After the final freeze an incompatible
+/// change ships as a new version.
 /// </para>
 /// <para>
-/// The format completes in two parts (#169). The outer format (envelope, record, manifest, seal and the closed
-/// transition set of <see cref="EvidenceTransitions"/>, <see cref="EvidenceTransitions.Registered"/> and
-/// <see cref="EvidenceTransitions.Administered"/> included) becomes a stable candidate after #164 PR1 (#172), #169
-/// and the evidence-only unit rebuild (PR2). The protected claim-facts plaintext layout, its census and import
-/// placement tags 2 and 3 included, has its own version discriminator and completes only once those codecs exist and
-/// the unit rebuild rebuilds them. The two parts harden together in one final freeze, before any production evidence
-/// may be written. Until both parts have passed and the final freeze is explicitly recorded, version 1 may change
-/// only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors and passing
-/// compatibility and recovery tests.
+/// The owner's pending decision on erasure of protected claim facts (crypto-shredding of key segments only; evidence
+/// blobs are WORM, so deleting them is not an erasure mechanism) is outside the freeze: the payload is segmented so it
+/// fits without a shape change, and an unsupported payload profile, scope or version fails closed.
 /// </para>
 /// </remarks>
 public static class EvidenceFormat
