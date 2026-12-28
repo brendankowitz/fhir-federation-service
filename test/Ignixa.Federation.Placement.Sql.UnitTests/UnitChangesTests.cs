@@ -160,7 +160,7 @@ public sealed class UnitChangesTests
     // #118: before the first append, each Claimed record's claimFactsHash must be the hash of the ClaimFacts payload that
     // precedes it, the k-th ClaimFacts pairing with the k-th Claimed.
     [Fact]
-    public void ClaimFactsAgree_WhenEachClaimedNamesThePrecedingClaimFactsCiphertext()
+    public void ClaimFactsAgree_WhenEachClaimedNamesThePrecedingClaimFactsPayloadHash()
     {
         ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
 

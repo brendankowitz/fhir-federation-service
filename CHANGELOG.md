@@ -233,7 +233,7 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   once per attempt as the payload of the claim's `ClaimFacts` evidence record, under associated data that excludes the
   record's time and fact strings. `LedgerIntent.Create` takes them, `LedgerReplayFacts` carries `ClaimFactsHash`, and a
   restored `LedgerRecord` exposes them. A claim spends two counted encryptions per body run, appends `ClaimFacts` before
-  `Claimed`, and a read requires the stored ciphertext's hash to match both `Claimed` and the replay facts, or it is 503.
+  `Claimed`, and a read requires the stored payload hash to match both `Claimed` and the replay facts, or it is 503.
   Creates stay refused before any encryption. `ReplayFactSealing` takes a `refillTimeout`: the shared refill's own deadline.
   Every ledger read feeding a replay is `READCOMMITTEDLOCK`, so a claim in flight is waited for (bounded by the command
   timeout, then 503), never read as absent, and the ledger refuses `Command Timeout=0`. The ledger's read connection
@@ -314,12 +314,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   unchanged. The record's content hash covers the
   ciphertext and key version. The payload is sealed once, before the freeze, and every retry within the attempt
   writes those frozen bytes; resealing requires a new attempt. The `Claimed` record's `claimFactsHash` is the SHA-256
-  of the frozen `ClaimFacts` draft's ciphertext, and the unit checks that equality before the first append. The SQL unit carries the payload the
+  of the frozen `ClaimFacts` draft's canonical payload, and the unit checks that equality before the first append. The SQL unit carries the payload the
   provider registered on its `UnitChange` through `Bind` to the appended record, refusing a draft whose payload differs
   byte for byte, and its read-back of each durable record compares the payload bytes too, never decrypting. In
   addition to every condition of the general adoption rule, `ProtectedPayload.CanAdoptClaimFacts` lets the payload of
   an existing blob adopt after a create-only conflict only when it equals the candidate (the same key version and
-  byte-identical ciphertext) and its ciphertext's SHA-256 matches the expected hash; differing ciphertexts never adopt,
+  byte-identical ciphertext) and the SHA-256 of its canonical payload matches the expected hash; differing ciphertexts never adopt,
   adoption decrypts nothing, and the stored bytes and receipt are kept. The writer takes the expected hash
   from the candidate it is appending (`record.Payload.ComputePayloadHash()`), which equals the frozen `Claimed`
   draft's `claimFactsHash`, so
