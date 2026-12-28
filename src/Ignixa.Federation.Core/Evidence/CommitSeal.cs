@@ -21,7 +21,7 @@ public sealed record ManifestReceipt(Guid AttemptId, string ContentHash)
 /// <remarks>
 /// Equality is structural: the manifest receipt, the range and the ordered mutation receipts. A seal decoded from
 /// storage equals the seal built from the same manifest and range, so adoption and settlement compare content, not
-/// object identity. The seal holds no time, so every seal of one attempt encodes to the same bytes.
+/// object identity. The seal holds no time, so every seal of one manifest and one committed range encodes to the same bytes.
 /// </remarks>
 public sealed class CommitSeal : IEquatable<CommitSeal>
 {

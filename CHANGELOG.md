@@ -9,6 +9,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
+  `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
+  same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
+  caller has already read the manifest back) and `EvidenceFormat` no longer lists deleting an evidence blob as an
+  erasure mechanism: evidence is WORM, so only crypto-shredding of key segments erases.
 - **Caller signing-key refresh metrics and alerts (#133).** Each replica exports
   `federation.caller_signing.refresh_failures`, one per failed fetch of the authority's discovery document or JWKS, from
   zero, and `federation.caller_signing.last_success`, the time of its last successful fetch. `FederationCallerSigningRefreshFailing`
