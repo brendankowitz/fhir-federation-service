@@ -46,6 +46,15 @@
 -- Closing an Open gate needs nothing more: an Open row has no active recovery, and the CHECKs hold on the Closed result
 -- (CK_Activation_Recovery: recovery and phase together; CK_Activation_Approval: both approval columns NULL).
 -- Every predicate on a nullable column uses IS NULL, or pairs IS NOT NULL with its equality, so a NULL never matches.
+-- How a retry (a call whose @transitionId is already recorded) treats each argument:
+--   @transitionId         bound: it selects the recorded transition (TransitionId);
+--   @activationId         bound by the recorded transition (ActivationId), else 51035;
+--   @recoveryId           bound by the recorded transition (RecoveryId), else 51035;
+--   @expectedGateVersion  deliberately not compared: the recorded GateVersion already fixes the outcome, and a retry
+--                         after later transitions moved the version must still resolve (S4.3);
+--   @databaseName         checked against DB_NAME() (51040) and the row's DatabaseName (51041), before the retry is
+--                         resolved.
+-- Kind ('Close') and EvidenceDigest (NULL) are fixed by the procedure and bound the same way.
 -- The outcome is the OUTPUT parameter @gateVersion, the new GateVersion on success or the recorded one on a matching
 -- retry, NULL until every check has passed; never a result set (a trigger can return one). A caller uses ExecuteNonQuery
 -- and ignores any result set.

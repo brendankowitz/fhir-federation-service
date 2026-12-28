@@ -37,8 +37,10 @@
 --     refused (51028) before it is converted to the column's varchar;
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Bootstrap', RecoveryId NULL, the same ActivationId
---     and EvidenceDigest NULL. Any other recorded row under that id is refused (51025). It is never resolved by
---     GateVersion;
+--     and EvidenceDigest NULL, and, when the activation row exists, its KeyId equal to @keyId byte for byte (length,
+--     then value under Latin1_General_100_BIN2). The transition does not record the key id, and KeyId never changes
+--     after bootstrap (re-key keeps it), so the row's KeyId is what the recorded bootstrap installed. Any other recorded
+--     row under that id, or another key id, is refused (51025). It is never resolved by GateVersion;
 --   * a row already present is refused (51023): bootstrap creates the activation once, and an existing one is closed,
 --     re-keyed or recovered, never bootstrapped again;
 --   * the incarnation is read here, never passed in: IncarnationServer is SERVERPROPERTY('ServerName') and
@@ -54,6 +56,13 @@
 -- Server truncate a longer argument, and under a supplementary-character (_SC) collation it truncates before a surrogate
 -- pair, which can drop a trailing emoji and leave a valid value. Each is checked by its byte length first, then by its
 -- content, and only then converted.
+-- How a retry (a call whose @transitionId is already recorded) treats each argument:
+--   @transitionId   bound: it selects the recorded transition (TransitionId);
+--   @activationId   bound by the recorded transition (ActivationId), else 51025;
+--   @databaseName   checked against DB_NAME() (51024) and the row's DatabaseName (51030), before the retry is resolved;
+--   @keyId          checked for its alphabet and length (51028), then against the row's KeyId byte for byte (51025);
+--                   not compared when no row exists (no supported path removes it, and F then refuses every unit).
+-- Kind ('Bootstrap'), RecoveryId (NULL) and EvidenceDigest (NULL) are fixed by the procedure and bound the same way.
 -- The outcome is the OUTPUT parameter @gateVersion, 1 on success or a matching retry, NULL until every check has
 -- passed; never a result set (a trigger can return one). A caller uses ExecuteNonQuery and ignores any result set.
 -- Supported boundary, as for placement/0004: the verified schema has no DML trigger on any [unit] table (VerifyAsync
@@ -80,8 +89,8 @@ BEGIN
     IF @@TRANCOUNT = 0
         THROW 51021, N''The activation is bootstrapped only inside a transaction.'', 1;
 
-    DECLARE @existing uniqueidentifier = NULL, @storedDatabase nvarchar(128) = NULL;
-    SELECT @existing = [ActivationId], @storedDatabase = [DatabaseName]
+    DECLARE @existing uniqueidentifier = NULL, @storedDatabase nvarchar(128) = NULL, @storedKey varchar(64) = NULL;
+    SELECT @existing = [ActivationId], @storedDatabase = [DatabaseName], @storedKey = [KeyId]
     FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK)
     WHERE [Singleton] = 1;
 
@@ -127,6 +136,10 @@ BEGIN
               AND [ActivationId] = @activationId AND [EvidenceDigest] IS NULL);
         IF @recorded IS NULL
             THROW 51025, N''The transition id is recorded for a different transition.'', 1;
+
+        IF @existing IS NOT NULL
+           AND (DATALENGTH(@storedKey) <> DATALENGTH(@key) OR @storedKey <> @key COLLATE Latin1_General_100_BIN2)
+            THROW 51025, N''The transition id is recorded for a bootstrap of another key id.'', 1;
 
         SET @gateVersion = @recorded;
         RETURN;
