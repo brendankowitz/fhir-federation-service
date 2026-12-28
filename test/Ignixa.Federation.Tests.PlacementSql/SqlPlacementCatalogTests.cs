@@ -97,6 +97,26 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         unit.Commit.ShouldBe(SqlUnitCommit.Committed);
     }
 
+    // J1: a unit is the catalog's only if the catalog's own SqlPlacementUnits opened it. Another instance's unit, over
+    // another database under the same activation and key, would otherwise run the claim in that database.
+    [Fact]
+    public async Task AUnitAnotherInstanceOpened_IsRefusedBeforeAnySql_AndStaysUsable()
+    {
+        await using TestDatabase home = await ActivatedAsync();
+        await using TestDatabase elsewhere = await ActivatedAsync();
+        SqlPlacementCatalog catalog = Catalog(Units(home));
+
+        await using SqlPlacementUnitOfWork foreign = await Units(elsewhere).BeginAsync(ClaimLocks(KeyA), Ct);
+        (await Should.ThrowAsync<ArgumentException>(() => catalog.ClaimAsync(KeyA, East, 0, foreign, Ct))).ParamName.ShouldBe("unit");
+
+        // Nothing ran in the foreign unit, nothing was recorded on it, and it was not doomed.
+        (await InUnitCountAsync(foreign, "Assignment")).ShouldBe(0);
+        await foreign.CommitAsync([], Ct);
+        foreign.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
+        (await CountAsync(home, "Assignment")).ShouldBe(0);
+        (await CountAsync(elsewhere, "Assignment")).ShouldBe(0);
+    }
+
     [Fact]
     public async Task AFailureAfterTheWriteStarts_DoomsTheUnit_AndLeavesNoRow()
     {

@@ -155,6 +155,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// <summary>Gets what happened to COMMIT; <see cref="SqlUnitCommit.NotSent"/> until <see cref="CommitAsync"/> decides.</summary>
     internal SqlUnitCommit Commit { get; private set; }
 
+    /// <summary>
+    /// Whether <paramref name="units"/> is the instance that opened this unit: a store must take only its own units, and
+    /// a unit another instance opened (another database, with the same activation and key) is foreign by reference.
+    /// </summary>
+    /// <param name="units">The candidate opener.</param>
+    /// <returns><see langword="true"/> when <paramref name="units"/> opened this unit.</returns>
+    internal bool OpenedBy(SqlPlacementUnits units) => ReferenceEquals(_units, units);
+
     /// <inheritdoc/>
     SqlConnection ISqlUnitContext.Connection => Usable()._connection;
 

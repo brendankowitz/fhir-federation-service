@@ -707,10 +707,13 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         return trusted;
     }
 
+    // A unit is this catalog's only if this catalog's SqlPlacementUnits opened it: another instance's unit (another
+    // database, perhaps, under the same activation and key) is refused before any SQL. Not doomed: it is not this
+    // catalog's to doom.
     private SqlPlacementUnitOfWork Own(IPlacementUnitOfWork unit)
     {
         ArgumentNullException.ThrowIfNull(unit);
-        return unit is SqlPlacementUnitOfWork sql && sql.ActivationId == _units.ExpectedActivation
+        return unit is SqlPlacementUnitOfWork sql && sql.OpenedBy(_units)
             ? sql
             : throw new ArgumentException("The unit is not from this catalog.", nameof(unit));
     }
