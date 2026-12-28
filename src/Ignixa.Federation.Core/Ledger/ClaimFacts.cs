@@ -97,6 +97,12 @@ public sealed partial record ClaimExpectation
             : throw new ArgumentException("Not a FHIR version id.", nameof(versionId));
     }
 
+    /// <summary>Returns a description that never reveals the version id.</summary>
+    /// <returns>A redacted description.</returns>
+    /// <remarks>The version id is protected with the rest of the claim facts; a record's synthesized text would print it.</remarks>
+    public override string ToString() =>
+        $"ClaimExpectation {{ EntryIndex = {EntryIndex}, Kind = {Kind}, VersionId = {(VersionId is null ? "null" : "<redacted>")} }}";
+
     [GeneratedRegex(@"\A[A-Za-z0-9\-.]{1,64}\z", RegexOptions.CultureInvariant)]
     private static partial Regex VersionIdPattern();
 }
