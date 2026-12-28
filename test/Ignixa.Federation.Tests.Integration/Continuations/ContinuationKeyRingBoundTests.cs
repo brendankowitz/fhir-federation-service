@@ -1,0 +1,430 @@
+using System.Net;
+using Ignixa.Federation.Api.Continuations;
+using Ignixa.Federation.Tests.Integration.Search;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.DataProtection.KeyManagement.Internal;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Shouldly;
+using static Ignixa.Federation.Tests.Integration.Continuations.KeyRingRig;
+
+namespace Ignixa.Federation.Tests.Integration.Continuations;
+
+/// <summary>
+/// The ring part of a check is bounded (#176): every ring call waits at most a call limit within one ring budget per check.
+/// A call that overruns is left running and the check ends like a ring outage; the record is still read and written; no
+/// other ring call starts while one is outstanding, and never more than two are; a hung write keeps the ring lock until it
+/// returns; whatever a hung read found is refused, and nothing else of it is used.
+/// </summary>
+public sealed class ContinuationKeyRingBoundTests
+{
+    // Short limits, so a hang shows within seconds; long enough for an ordinary call on a loaded machine.
+    private static readonly ContinuationKeyRingTiming Bound = Fast with
+    {
+        RingCallTimeout = TimeSpan.FromSeconds(2),
+        RingBudget = TimeSpan.FromSeconds(4),
+        RingStuckCeiling = TimeSpan.FromMinutes(10),
+    };
+
+    // 1. A read of the ring's keys that never returns: the record is still read and written, a peer's recorded entry and a
+    // revocation seen before the hang are both refused and the latter recorded, the replica is Degraded until its loaded key
+    // expires, then Unhealthy, and no second ring call starts.
+    [Fact]
+    public async Task KeysReadThatNeverReturns_LeavesTheRecordReadAndWritten_AndStartsNoOtherRingCall()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset expires = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(45);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), expires);
+        using FileStream peer = ring.HoldLock();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var gate = new RecordGate();
+        int reads = 0;
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Bound, configureServices: services =>
+        {
+            GateKeyReads(open, cycleReadStarting: () => Interlocked.Increment(ref reads))(services);
+            GateRecord(gate)(services);
+        });
+        try
+        {
+            (await WaitForCheckedHealthAsync(replica)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            CheckCounter checks = replica.Services.GetRequiredService<CheckCounter>();
+
+            // Seen in the ring before the hang, while the record can't be written.
+            Guid seen = Guid.NewGuid();
+            gate.WriteFault = () => new IOException("The record's storage is full.");
+            ring.Revoke(seen);
+            await UntilAsync(() => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
+            File.Exists(ring.Record.EntryFor(seen)).ShouldBeFalse();
+
+            open.Reset();
+            HealthCheckResult stalled = await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+            int readsAtTheHang = Volatile.Read(ref reads);
+            stalled.Status.ShouldBe(HealthStatus.Degraded);
+            stalled.Description.ShouldNotBeNull().ShouldNotContain(ring.Path);
+
+            int checksAtTheHang = checks.Started;
+            await UntilAsync(() => Task.FromResult(checks.Started >= checksAtTheHang + 3), "later checks still read the record");
+
+            Guid recordedByAPeer = Guid.NewGuid();
+            WriteEntry(ring.Record, RevocationEntry.ForKey(recordedByAPeer, DateTimeOffset.UtcNow));
+            await UntilAsync(() => Task.FromResult(Refuses(replica, recordedByAPeer)), "a peer's recorded entry is refused within a check");
+
+            gate.WriteFault = null;
+            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the revocation seen before the hang is recorded while the ring hangs");
+
+            Volatile.Read(ref reads).ShouldBe(readsAtTheHang, "no other ring read starts while one is outstanding");
+            (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Degraded);
+
+            await Task.Delay(expires - DateTimeOffset.UtcNow + TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+            (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+            Volatile.Read(ref reads).ShouldBe(readsAtTheHang);
+        }
+        finally
+        {
+            open.Set();
+        }
+    }
+
+    // 2. Ring calls that never return: one replacement after the stuck ceiling, and never more than two outstanding, through
+    // a third ceiling and more.
+    [Fact]
+    public async Task RingCallsStuckThroughAThirdCeiling_AreNeverMoreThanTwo()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        int reads = 0;
+        using SearchHost replica = Replica(
+            ring,
+            timing: Bound with { RingStuckCeiling = TimeSpan.FromSeconds(2) },
+            configureServices: GateKeyReads(open, cycleReadStarting: () => Interlocked.Increment(ref reads)));
+        try
+        {
+            int before = Volatile.Read(ref reads);
+            open.Reset();
+            await UntilAsync(() => Task.FromResult(Volatile.Read(ref reads) - before >= 2), "the stuck read is replaced after the ceiling", 60);
+            await Task.Delay(TimeSpan.FromSeconds(7), TestContext.Current.CancellationToken);
+            (Volatile.Read(ref reads) - before).ShouldBe(2);
+            HealthCheckResult health = await KeyRingHealthAsync(replica);
+            health.Status.ShouldBe(HealthStatus.Degraded);
+            health.Description.ShouldNotBeNull().ShouldContain("2 calls to it are stuck");
+        }
+        finally
+        {
+            open.Set();
+        }
+    }
+
+    // 3 and 8. A stuck read of the ring's keys that returns late, while another one is still stuck: its keys and dates change
+    // nothing (no state from them, no key created, no creation date learned), but a revocation it found, here only after
+    // the overrun, is refused at the next check.
+    [Fact]
+    public async Task StuckKeysReadThatReturnsLate_ChangesNothing_ButItsRevocationsAreRefused()
+    {
+        using var ring = new RingDirectory();
+        using var first = new ManualResetEventSlim(initialState: false);
+        using var second = new ManualResetEventSlim(initialState: false);
+        int armed = 0;
+        int held = 0;
+        using SearchHost replica = Replica(ring, timing: Bound with { RingStuckCeiling = TimeSpan.FromSeconds(2) });
+        Guid current = KeyOf(ring.KeyFiles.Single());
+        await FirstNextAsync(replica);
+        await CaughtUpAsync(replica);
+        ContinuationKeyGate gate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+
+        // The cycle's next read is held before it lists the ring; the one after it too.
+        RingRepositoryOf(replica).Reading = file =>
+        {
+            if (file is null && Volatile.Read(ref armed) == 1 && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                (Interlocked.Increment(ref held) == 1 ? first : second).Wait();
+            }
+        };
+        try
+        {
+            Volatile.Write(ref armed, 1);
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+
+            // After the overrun: a peer revokes the current key and adds another. Only the held read can see either.
+            ring.Revoke(current);
+            Guid added = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+            await UntilAsync(() => Task.FromResult(Volatile.Read(ref held) >= 2), "the stuck read is replaced, and the replacement is held too", 60);
+
+            first.Set();
+            await UntilAsync(() => Task.FromResult(Refuses(replica, current)), "the late read's revocation is refused");
+            for (int sample = 0; sample < 20; sample++)
+            {
+                gate.State.Outcome.ShouldNotBe(KeyRingOutcome.Checked, "nothing is decided from the late read's keys");
+                await Task.Delay(100, TestContext.Current.CancellationToken);
+            }
+
+            ring.KeyFiles.Length.ShouldBe(2, "no key is created from the late read");
+            Learned(replica, added).ShouldBeFalse("no creation date is learned from the late read");
+        }
+        finally
+        {
+            first.Set();
+            second.Set();
+            RingRepositoryOf(replica).Reading = null;
+        }
+    }
+
+    // 4. A revocation on the share that hangs under the ring lock: the check ends, but the lock stays held until the write
+    // returns, so a peer sees it busy and can't write meanwhile; then it is released.
+    [Fact]
+    public async Task RevocationHungUnderTheLock_KeepsTheLockHeldUntilItReturns()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var revokes = new ManualResetEventSlim(initialState: true);
+        using SearchHost replica = Replica(ring, timing: Bound, configureServices: GateKeyReads(open, revokesOpen: revokes));
+        Guid old = KeyOf(ring.KeyFiles.Single());
+        await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
+
+        revokes.Reset();
+        try
+        {
+            WriteEntry(ring.Record, RevocationEntry.ForKey(old, DateTimeOffset.UtcNow));
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("revoking a key on the share", StringComparison.Ordinal) == true);
+            for (int sample = 0; sample < 10; sample++)
+            {
+                LockIsFree(ring).ShouldBeFalse("the lock stays held while the write under it hasn't returned");
+                await Task.Delay(200, TestContext.Current.CancellationToken);
+            }
+        }
+        finally
+        {
+            revokes.Set();
+        }
+
+        await UntilAsync(() => Task.FromResult(LockIsFree(ring)), "the lock is released once the write returns");
+        await UntilAsync(() => Task.FromResult(ring.IsRevokedOnTheShare(old)), "the key is revoked on the share");
+    }
+
+    // 6. A probe that never returns: the check ends with the lag it already knew kept, and no other ring call starts while
+    // the probe is outstanding.
+    [Fact]
+    public async Task StuckProbe_EndsTheCheckWithTheLagKept_AndStartsNoOtherRingCall()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var probes = new StuckProbes();
+        int reads = 0;
+        using SearchHost replica = Replica(
+            ring,
+            timing: Bound with { Settle = TimeSpan.FromMilliseconds(300) },
+            configureServices: services =>
+            {
+                GateKeyReads(open, cycleReadStarting: () => Interlocked.Increment(ref reads))(services);
+                ServiceDescriptor framework = services.Last(d => d.ServiceType == typeof(IKeyRingProvider));
+                services.AddSingleton<IKeyRingProvider>(sp => new StuckProbeRing(
+                    (IKeyRingProvider)(framework.ImplementationInstance ?? framework.ImplementationFactory?.Invoke(sp)
+                        ?? ActivatorUtilities.CreateInstance(sp, framework.ImplementationType!)),
+                    probes));
+            });
+        await FirstNextAsync(replica);
+        await CaughtUpAsync(replica);
+
+        // The probes keep getting the ring Data Protection served before the new key: the lag is published.
+        probes.ServeTheRingServedNow();
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        HealthCheckResult lagging = await WaitForHealthAsync(replica, h => h.Description?.Contains("still protects with key", StringComparison.Ordinal) == true);
+        lagging.Status.ShouldBe(HealthStatus.Unhealthy);
+
+        // Then a probe never returns.
+        probes.Stick();
+        HealthCheckResult stalled = await WaitForHealthAsync(replica, h => h.Description?.Contains("probing Data Protection", StringComparison.Ordinal) == true);
+        stalled.Status.ShouldBe(HealthStatus.Unhealthy);
+        stalled.Description.ShouldNotBeNull().ShouldContain("still protects with key", customMessage: "the lag it knew is kept");
+        int readsWhileStuck = Volatile.Read(ref reads);
+        await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        Volatile.Read(ref reads).ShouldBe(readsWhileStuck, "no other ring call starts while the probe is outstanding");
+        (await KeyRingHealthAsync(replica)).Description.ShouldNotBeNull().ShouldContain("still protects with key");
+        _ = current;
+    }
+
+    // 7. A read of the ring that hangs after reading a peer's revocation: that revocation is refused within the check, and
+    // recorded, while the read is still stuck.
+    [Fact]
+    public async Task RingReadHungAfterAPeersRevocation_RefusesItWithinTheCheck_AndRecordsIt()
+    {
+        using var ring = new RingDirectory();
+        using var hung = new ManualResetEventSlim(initialState: false);
+        int stuck = 0;
+        using SearchHost replica = Replica(ring, timing: Bound);
+        await FirstNextAsync(replica);
+        await CaughtUpAsync(replica);
+        string[] before = Directory.GetFiles(ring.Path, "*.xml").Select(Path.GetFileName).ToArray()!;
+
+        // The cycle's read stops for good right after it has read the peer's new revocation (Data Protection's own reads,
+        // which a request may make, aren't held).
+        RingRepositoryOf(replica).Reading = file =>
+        {
+            if (file is not null && !before.Contains(file.Name) && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                Interlocked.Exchange(ref stuck, 1);
+                hung.Wait();
+            }
+        };
+        try
+        {
+            Guid revoked = Guid.NewGuid();
+            ring.Revoke(revoked);
+            await UntilAsync(() => Task.FromResult(Refuses(replica, revoked)), "the revocation the stuck read found is refused");
+            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(revoked))), "and recorded");
+            Volatile.Read(ref stuck).ShouldBe(1);
+            hung.IsSet.ShouldBeFalse("the read is still stuck");
+            (await KeyRingHealthAsync(replica)).Description.ShouldNotBeNull().ShouldContain("reading its keys");
+        }
+        finally
+        {
+            hung.Set();
+            RingRepositoryOf(replica).Reading = null;
+        }
+    }
+
+    // 9. A read of the ring's keys slower than one call's limit but within the check's ring budget succeeds: a slow but
+    // working share is still read.
+    [Fact]
+    public async Task KeysReadSlowerThanACallButWithinTheBudget_Succeeds()
+    {
+        using var ring = new RingDirectory();
+        int slow = 0;
+        using SearchHost replica = Replica(ring, timing: Bound with { RingCallTimeout = TimeSpan.FromMilliseconds(500), RingBudget = TimeSpan.FromSeconds(10) });
+        await FirstNextAsync(replica);
+        RingRepositoryOf(replica).Reading = file =>
+        {
+            if (file is null && Volatile.Read(ref slow) == 1 && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                Thread.Sleep(TimeSpan.FromSeconds(1.5));
+            }
+        };
+        try
+        {
+            Volatile.Write(ref slow, 1);
+            for (int check = 0; check < 3; check++)
+            {
+                HealthCheckResult health = await HealthAfterACheckAsync(replica);
+                health.Status.ShouldBe(HealthStatus.Healthy, health.Description);
+            }
+
+            replica.Services.GetRequiredService<ContinuationKeyGate>().State.Outcome.ShouldBe(KeyRingOutcome.Checked);
+        }
+        finally
+        {
+            RingRepositoryOf(replica).Reading = null;
+        }
+    }
+
+    private static Guid KeyOf(string keyFile) => Guid.Parse(Path.GetFileNameWithoutExtension(keyFile)["key-".Length..]);
+
+    private static void WriteEntry(RecordDirectory record, RevocationEntry entry) =>
+        SharedFiles.WriteAllBytes(Path.Combine(record.Path, entry.FileName), entry.Content.ToArray());
+
+    // Whether the replica's gate holds the key as revoked, read from the gate itself: a request would reach Data Protection,
+    // whose own refresh may read the share these tests hold.
+    private static bool Refuses(SearchHost replica, Guid key)
+    {
+        ContinuationKeyGate gate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+        var revoked = (System.Collections.Frozen.FrozenSet<Guid>)typeof(ContinuationKeyGate)
+            .GetField("_revoked", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(gate)!;
+        return revoked.Contains(key);
+    }
+
+    private static bool LockIsFree(RingDirectory ring)
+    {
+        try
+        {
+            using var probe = new FileStream(ring.LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    // Whether the cycle has learned a key's creation date (from a whole read of the ring). Read from the test's thread while
+    // the cycle may write it, so a read that meets a write is retried.
+    private static bool Learned(SearchHost replica, Guid key)
+    {
+        ContinuationKeyRing keyRing = replica.Services.GetRequiredService<ContinuationKeyRing>();
+        var created = (Dictionary<Guid, DateTimeOffset>)typeof(ContinuationKeyRing)
+            .GetField("_created", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(keyRing)!;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return created.Keys.ToArray().Contains(key);
+            }
+            catch (InvalidOperationException) when (attempt < 20)
+            {
+                Thread.Sleep(10);
+            }
+        }
+    }
+
+    private static async Task UntilAsync(Func<Task<bool>> condition, string what, int seconds = 30)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(seconds));
+        while (!await condition())
+        {
+            guard.IsCancellationRequested.ShouldBeFalse($"timed out waiting until {what}");
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+        }
+    }
+
+    // Serves the cycle's probes the ring Data Protection had at one moment, so a lag shows; then holds them for good. The
+    // cycle's probes are told by its CheckRing frame (the probe is a lambda in it), not by a small frame tiering may inline.
+    private sealed class StuckProbes : IDisposable
+    {
+        private readonly ManualResetEventSlim _released = new(initialState: false);
+        private IKeyRingProvider? _inner;
+        private IKeyRing? _old;
+        private int _stuck;
+
+        public void Attach(IKeyRingProvider inner) => _inner = inner;
+
+        public void ServeTheRingServedNow() => _old = _inner!.GetCurrentKeyRing();
+
+        public void Stick() => Volatile.Write(ref _stuck, 1);
+
+        public IKeyRing ForCycle(IKeyRing real)
+        {
+            if (Volatile.Read(ref _stuck) == 1)
+            {
+                _released.Wait();
+            }
+
+            return _old ?? real;
+        }
+
+        public void Dispose()
+        {
+            _released.Set();
+            _released.Dispose();
+        }
+    }
+
+    private sealed class StuckProbeRing : IKeyRingProvider
+    {
+        private readonly IKeyRingProvider _inner;
+        private readonly StuckProbes _probes;
+
+        public StuckProbeRing(IKeyRingProvider inner, StuckProbes probes)
+        {
+            _inner = inner;
+            _probes = probes;
+            probes.Attach(inner);
+        }
+
+        public IKeyRing GetCurrentKeyRing()
+        {
+            IKeyRing ring = _inner.GetCurrentKeyRing();
+            return Environment.StackTrace.Contains("CheckRing", StringComparison.Ordinal) ? _probes.ForCycle(ring) : ring;
+        }
+    }
+}

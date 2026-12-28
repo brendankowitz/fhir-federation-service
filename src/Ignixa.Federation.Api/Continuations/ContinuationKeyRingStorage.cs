@@ -37,12 +37,13 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
         Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
     public override IReadOnlyCollection<XElement> GetAllElements()
     {
-        t_lastRead = null;
         RequireProvisioned();
 
         // Any file that can't be read fails the whole read, as in the framework: it may hold a revocation. Every other file
-        // is still read first, and what was read is kept for the key ring cycle, which refuses every revocation it finds
-        // even though the read fails.
+        // is still read first. A read made for the key ring cycle also puts each element into its sink as soon as it is
+        // read, so the cycle refuses every revocation the read found even if it fails, or hangs, part-way.
+        RingReadSink? sink = t_sink;
+        sink?.Begin();
         var elements = new List<XElement>();
         System.Runtime.ExceptionServices.ExceptionDispatchInfo? failed = null;
         try
@@ -52,11 +53,14 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
             {
                 try
                 {
+                    XElement element;
                     using (FileStream stream = file.OpenRead())
                     {
-                        elements.Add(XElement.Load(stream));
+                        element = XElement.Load(stream);
                     }
 
+                    elements.Add(element);
+                    sink?.Add(element);
                     Reading?.Invoke(file);
                 }
                 catch (Exception ex)
@@ -71,16 +75,39 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
             failed ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
         }
 
-        IReadOnlyCollection<XElement> read = elements.AsReadOnly();
-        t_lastRead = (this, read, failed is null);
+        if (failed is null)
+        {
+            sink?.Whole();
+        }
+
         failed?.Throw();
-        return read;
+        return elements.AsReadOnly();
     }
 
-    // The elements the last read on this thread returned, so the key ring cycle can tell its keys' revocations apart from
-    // the very read Data Protection made its keys from (GetAllKeys reads synchronously, on the caller's thread).
+    // The sink of the read the calling thread is making for the key ring cycle: set by ReadKeys around Data Protection's
+    // GetAllKeys, which reads the ring synchronously on the caller's thread. Touched by that thread only.
     [ThreadStatic]
-    private static (ContinuationKeyRingRepository Ring, IReadOnlyCollection<XElement> Elements, bool Whole)? t_lastRead;
+    private static RingReadSink? t_sink;
+
+    /// <summary>
+    /// Reads every key through Data Protection, as the key ring cycle's ring read, putting each element read into
+    /// <paramref name="sink"/> as soon as it is read. Runs on the ring call's own thread and touches nothing else.
+    /// </summary>
+    /// <param name="keys">The key manager over this ring.</param>
+    /// <param name="sink">The read's sink, owned by the call.</param>
+    /// <returns>The keys.</returns>
+    public static IReadOnlyCollection<IKey> ReadKeys(IKeyManager keys, RingReadSink sink)
+    {
+        t_sink = sink;
+        try
+        {
+            return keys.GetAllKeys();
+        }
+        finally
+        {
+            t_sink = null;
+        }
+    }
 
     /// <inheritdoc />
     public override void StoreElement(XElement element, string friendlyName)
@@ -152,64 +179,9 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
         }
     }
 
-    /// <summary>
-    /// The ring's revocation elements, which <see cref="IKey"/> doesn't tell apart (the dates of its revoke-alls, Data
-    /// Protection's <c>RevokeAllKeys</c>: a <c>revocation</c> naming key <c>*</c>, which revokes every key created before
-    /// it; and the keys revoked one by one), as the last read of this ring on the calling thread returned them, without
-    /// reading the ring again: what the keys that read returned were revoked by.
-    /// </summary>
-    /// <returns><see langword="null"/> when this thread's last read of the ring failed, or there was none.</returns>
-    /// <exception cref="FormatException">A revocation is malformed.</exception>
-    public RingRevocations? RevocationsOfLastRead()
-    {
-        if (t_lastRead is not { Whole: true } last || !ReferenceEquals(last.Ring, this))
-        {
-            return null;
-        }
-
-        var all = new List<DateTimeOffset>();
-        var keys = new HashSet<Guid>();
-        foreach (XElement revocation in last.Elements.Where(e => e.Name.LocalName == "revocation"))
-        {
-            Parse(revocation, all, keys);
-        }
-
-        return new RingRevocations(all, keys);
-    }
-
-    /// <summary>
-    /// Every revocation the last read of this ring on the calling thread found, whether or not that read failed (a file
-    /// that couldn't be read, a revocation Data Protection couldn't parse): each one that can be parsed, skipping those
-    /// that can't. For refusing what the read found when the check it was for fails.
-    /// </summary>
-    /// <returns><see langword="null"/> when this thread has no read of this ring.</returns>
-    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
-        Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
-    public RingRevocations? RevocationsFoundByLastRead()
-    {
-        if (t_lastRead is not { } last || !ReferenceEquals(last.Ring, this))
-        {
-            return null;
-        }
-
-        var all = new List<DateTimeOffset>();
-        var keys = new HashSet<Guid>();
-        foreach (XElement revocation in last.Elements.Where(e => e.Name.LocalName == "revocation"))
-        {
-            try
-            {
-                Parse(revocation, all, keys);
-            }
-            catch (Exception)
-            {
-                // That one can't be parsed (malformed, or a date out of range); the others still count.
-            }
-        }
-
-        return new RingRevocations(all, keys);
-    }
-
-    private static void Parse(XElement revocation, List<DateTimeOffset> all, HashSet<Guid> keys)
+    /// <summary>Parses one revocation element into the revoke-all dates or the keys revoked one by one.</summary>
+    /// <exception cref="FormatException">The revocation is malformed.</exception>
+    internal static void Parse(XElement revocation, List<DateTimeOffset> all, HashSet<Guid> keys)
     {
         string id = (string?)revocation.Elements().FirstOrDefault(k => k.Name.LocalName == "key")?.Attribute("id")
             ?? throw new FormatException("A revocation names no key.");
@@ -222,6 +194,83 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
         {
             keys.Add(Guid.Parse(id));
         }
+    }
+}
+
+/// <summary>
+/// What one read of the ring for the key ring cycle has read so far. Owned by that read's call: the read puts a copy of
+/// each element here as soon as it has read it, so a read that fails or hangs part-way still shows the cycle every
+/// revocation it found. Only revocations are ever taken from a read that didn't return in time; its keys and their dates
+/// are not used. Thread-safe: the read adds on its thread while the cycle takes snapshots on its own.
+/// </summary>
+internal sealed class RingReadSink
+{
+    private readonly System.Collections.Concurrent.ConcurrentQueue<XElement> _found = new();
+    private List<XElement> _pass = [];
+    private XElement[]? _whole;
+
+    /// <summary>Starts one pass over the ring's files (the read's thread).</summary>
+    public void Begin() => _pass = [];
+
+    /// <summary>Keeps a copy of an element just read (the read's thread); a copy, so the cycle never shares Data Protection's.</summary>
+    public void Add(XElement element)
+    {
+        var copy = new XElement(element);
+        _pass.Add(copy);
+        _found.Enqueue(copy);
+    }
+
+    /// <summary>Marks the pass just ended as a read of every file (the read's thread).</summary>
+    public void Whole() => Volatile.Write(ref _whole, [.. _pass]);
+
+    /// <summary>
+    /// Every revocation this read has found so far, whether or not it read the whole ring, skipping any that can't be
+    /// parsed. For refusing what a read found when it failed, hung, or returned too late to be used.
+    /// </summary>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
+    public RingRevocations Found()
+    {
+        var all = new List<DateTimeOffset>();
+        var keys = new HashSet<Guid>();
+        foreach (XElement revocation in _found.ToArray().Where(e => e.Name.LocalName == "revocation"))
+        {
+            try
+            {
+                ContinuationKeyRingRepository.Parse(revocation, all, keys);
+            }
+            catch (Exception)
+            {
+                // That one can't be parsed (malformed, or a date out of range); the others still count.
+            }
+        }
+
+        return new RingRevocations(all, keys);
+    }
+
+    /// <summary>
+    /// The ring's revocation elements, which <see cref="IKey"/> doesn't tell apart (the dates of its revoke-alls, Data
+    /// Protection's <c>RevokeAllKeys</c>: a <c>revocation</c> naming key <c>*</c>, which revokes every key created before
+    /// it; and the keys revoked one by one), as the read that returned the keys saw them. Read by the cycle once the call
+    /// has returned.
+    /// </summary>
+    /// <returns><see langword="null"/> when the read didn't read every file.</returns>
+    /// <exception cref="FormatException">A revocation is malformed.</exception>
+    public RingRevocations? OfTheWholeRead()
+    {
+        if (Volatile.Read(ref _whole) is not { } whole)
+        {
+            return null;
+        }
+
+        var all = new List<DateTimeOffset>();
+        var keys = new HashSet<Guid>();
+        foreach (XElement revocation in whole.Where(e => e.Name.LocalName == "revocation"))
+        {
+            ContinuationKeyRingRepository.Parse(revocation, all, keys);
+        }
+
+        return new RingRevocations(all, keys);
     }
 }
 

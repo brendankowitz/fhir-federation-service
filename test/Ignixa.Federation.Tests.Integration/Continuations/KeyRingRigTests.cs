@@ -71,7 +71,7 @@ public sealed class KeyRingRigTests
     // Holds the first check that starts once armed at its first call for Data Protection's ring (its first probe), and
     // serves that check the ring kept before the new key, whatever Data Protection has loaded since: a stand-in for a check
     // descheduled after a probe that saw the old key, whose wait for the new one then runs out. Later checks get the real
-    // ring. The cycle is told by its CheckRing frame, too large to be inlined, not by a small frame tiering may inline.
+    // ring. The cycle's probes are told by their CheckRing frame (CheckRing itself, or the probe's lambda in it, which runs as a bounded ring call), not by a small frame tiering may inline.
     private sealed class ProbeParker : IDisposable
     {
         private readonly ManualResetEventSlim _release = new(initialState: false);
@@ -135,7 +135,7 @@ public sealed class KeyRingRigTests
         public IKeyRing GetCurrentKeyRing()
         {
             IKeyRing ring = _inner.GetCurrentKeyRing();
-            return Environment.StackTrace.Contains(nameof(ContinuationKeyRing) + ".CheckRing", StringComparison.Ordinal) ? _parker.ForCycle(ring) : ring;
+            return Environment.StackTrace.Contains("CheckRing", StringComparison.Ordinal) ? _parker.ForCycle(ring) : ring;
         }
     }
 }
