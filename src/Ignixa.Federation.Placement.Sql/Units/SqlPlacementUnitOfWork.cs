@@ -44,7 +44,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     // position (FORCESEEK, #178): UQ_Receipt_Position is its only index a position can seek, and it covers AttemptId (the
     // clustered key) but not ContentHash, so the plan is that seek and a key lookup. Unhinted, a nearly empty Receipt was
     // scanned and waited on another unit's uncommitted receipts (CI run 52293629350).
-    private const string ReadHead =
+    internal const string ReadHead =
         """
         SELECT h.[Sequence], h.[ContentHash], h.[AttemptId], a.[ManifestContentHash], r.[AttemptId], r.[ContentHash]
         FROM [unit].[ChainHead] h WITH (READCOMMITTEDLOCK)

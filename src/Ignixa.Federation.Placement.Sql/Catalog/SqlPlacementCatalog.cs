@@ -82,11 +82,11 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         + "LEFT JOIN [placement].[CreatePair] p{hint} ON p.[TargetKeyId] = i.[IdentityKeyId]";
 
     // The committed catalog version base. Never hinted: A3.3c's committer holds it, and a read needs only its committed value.
-    private const string CounterBranch =
+    internal const string CounterBranch =
         "SELECT CAST(0 AS tinyint), c.[Value], " + NoAssignment + ", " + NoIdentity + ", " + NoAssignment + ", " + NoPair
         + " FROM [placement].[CatalogCounter] c WHERE c.[Singleton] = 1";
 
-    private const string AssignmentBranch =
+    internal const string AssignmentBranch =
         "SELECT CAST(1 AS tinyint), CAST(NULL AS bigint), k.[PlacementKeyId], k.[PlacementKey], k.[ShardAlias], k.[PlacementEpoch], k.[Version], "
         + NoIdentity + ", " + NoAssignment + ", " + NoPair
         + " FROM [placement].[Assignment] k{hint} WHERE k.[PlacementKeyId] = @key";
@@ -95,7 +95,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     // at (owner, type, id) come from one read of k. The owner is not known before the read, so {owners} is a VALUES list
     // of (alias, keyed id) parameters, one per registered shard: k's alias picks its entry, and the destination is a
     // PK_Identity seek on that keyed id. An alias the registry does not hold picks none; the caller refuses it.
-    private const string OwnerProbeBranch =
+    internal const string OwnerProbeBranch =
         "SELECT CAST(1 AS tinyint), CAST(NULL AS bigint), k.[PlacementKeyId], k.[PlacementKey], k.[ShardAlias], k.[PlacementEpoch], k.[Version], "
         + IdentityColumns
         + " FROM [placement].[Assignment] k{hint}"
@@ -106,19 +106,19 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     // {names} is a VALUES list of keyed-id parameters: each name is a PK_Identity seek on the keyed id derived from it.
     // A row is trusted only if its stored name re-derives that id, so the row found is the exact name asked for.
-    private const string IdentityBranch =
+    internal const string IdentityBranch =
         "SELECT CAST(2 AS tinyint), CAST(NULL AS bigint), " + NoAssignment + ", " + IdentityColumns
         + " FROM (VALUES {names}) n([k])"
         + " JOIN [placement].[Identity] i{hint} ON i.[IdentityKeyId] = n.[k] "
         + IdentityJoins;
 
-    private const string HeadBranch =
+    internal const string HeadBranch =
         "SELECT CAST(3 AS tinyint), h.[Sequence], " + NoAssignment + ", " + NoIdentity + ", " + NoAssignment + ", " + NoPair
         + " FROM [unit].[ChainHead] h{hint} WHERE h.[Stream] = 0 AND h.[RecordKey] = @head";
 
     // The latest attempt on any consumed key that has no seal. {keys} is a VALUES list of (class, keyed) parameters;
     // {hint} is the read's table hint, as for the data read.
-    private const string Barrier =
+    internal const string Barrier =
         """
         SELECT TOP (1) p.[AttemptId]
         FROM (VALUES {keys}) d([KeyClass], [Keyed])
@@ -889,14 +889,19 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     private static SqlParameter Text(string name, string value, int size) => new(name, SqlDbType.VarChar, size) { Value = value };
 
+    /// <summary>The table hint every catalog statement's <c>{hint}</c> takes, enlisted or standalone.</summary>
+    /// <remarks>
+    /// Enlisted, every row is latest-committed, so the rows under the unit's K cannot change under it, and every table is
+    /// sought by key (FORCESEEK, #178): a scan would ask for a shared lock on other units' uncommitted, unrelated rows and
+    /// wait for them (the barrier did, unhinted, in CI run 52293629350). Each table here has a key or key prefix to seek
+    /// on. Standalone, no hint: each statement reads one READ_COMMITTED_SNAPSHOT snapshot and waits on no other
+    /// transaction's locks, whatever its access path.
+    /// </remarks>
+    internal static string TableHint(bool enlisted) => enlisted ? " WITH (READCOMMITTEDLOCK, FORCESEEK)" : string.Empty;
+
     private readonly record struct Session(SqlConnection Connection, SqlTransaction Transaction, bool Enlisted)
     {
-        // Enlisted, every row is latest-committed, so the rows under the unit's K cannot change under it, and every table
-        // is sought by key (FORCESEEK, #178): a scan would ask for a shared lock on other units' uncommitted, unrelated
-        // rows and wait for them (the barrier did, unhinted, in CI run 52293629350). Each table here has a key or key
-        // prefix to seek on. Standalone, no hint: each statement reads one READ_COMMITTED_SNAPSHOT snapshot and waits on
-        // no other transaction's locks, whatever its access path.
-        public string TableHint => Enlisted ? " WITH (READCOMMITTEDLOCK, FORCESEEK)" : string.Empty;
+        public string TableHint => SqlPlacementCatalog.TableHint(Enlisted);
     }
 
     private sealed record CatalogRead(long? Counter, StoredAssignment? KeyAssignment, IReadOnlyList<StoredIdentity> Identities, long? HeadSequence);

@@ -424,11 +424,13 @@ public sealed partial class CommitSequenceTests
 
     public static TheoryData<string> Predecessors => ["there", "gone"];
 
-    // #178, parent: settlement's position read (SqlAttemptSettler.ReadPosition: Receipt by UQ_Receipt_Position and a key
-    // lookup), which runs only for a member whose predecessor is another attempt's record. The second attempt on a chain
-    // commits but its seal fails, so settlement reads its predecessor's receipt by position: there, it seals; gone (the
-    // receipt deleted), it finds none and is Uncertain. A plan failure or a wait is a 503 instead. The other transaction
-    // holds an unrelated attempt, memberships, receipt and seal. Not run in the unhinted experiment.
+    // #178, parent and Copilot: settlement's position read (SqlAttemptSettler.ReadPosition: Receipt by UQ_Receipt_Position
+    // and a key lookup) and its dependency read (ReadManifestHash: the attempt row by primary key), which a ledger-only
+    // first attempt never runs. The second attempt on a chain commits but its seal fails; its member's predecessor is the
+    // first attempt's record, and its manifest depends on the first attempt's. Settlement reads that receipt by position
+    // and then the first manifest's hash: with the receipt there, it seals; gone (the receipt deleted), it finds none and
+    // is Uncertain. A plan failure or a wait is a 503 instead. The other transaction holds an unrelated attempt,
+    // memberships, a receipt in each stream and a seal. Not run in the unhinted experiment.
     [Theory]
     [MemberData(nameof(Predecessors))]
     public async Task Settlement_ReadsAnExternalPredecessorByPosition_WithASeek(string predecessor)
@@ -442,6 +444,9 @@ public sealed partial class CommitSequenceTests
         store.FailNext(Boundary.Seal, Fault.FailBeforeWrite);
         await Should.ThrowAsync<PlacementUnavailableException>(() => AppendSyntheticAsync(units, locks, headLock, target, recordKey, (2, EvidenceTransitions.Dispatched)));
         IReadOnlyList<Guid> attempts = await AttemptsAsync(db);
+        EvidenceManifest second = (await store.GetManifestAsync(attempts[1], Ct))!.Value.Manifest;
+        second.Members.Single().Predecessor!.AttemptId.ShouldBe(attempts[0], "an external predecessor: the position read runs");
+        second.Dependencies.Single().AttemptId.ShouldBe(attempts[0], "a dependency: the manifest-hash read runs");
         if (predecessor == "gone")
         {
             await db.ExecuteAsync("DELETE FROM [unit].[Receipt] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempts[0]));
@@ -549,10 +554,13 @@ public sealed partial class CommitSequenceTests
         /// <summary>An assignment, two identities under it and their create pair.</summary>
         Catalog = 1,
 
-        /// <summary>A receipt. Every unit-table row belongs to one unrelated attempt row, also held.</summary>
+        /// <summary>
+        /// A receipt in each stream, so a read that sought on the stream alone would still pass one in its own stream.
+        /// Every unit-table row belongs to one unrelated attempt row, also held.
+        /// </summary>
         Receipts = 2,
 
-        /// <summary>A chain head.</summary>
+        /// <summary>A chain head in each stream.</summary>
         ChainHeads = 4,
 
         /// <summary>A pending membership row in each of the four key classes.</summary>
@@ -583,9 +591,10 @@ public sealed partial class CommitSequenceTests
                 VALUES (@attempt, NEWID(), @o, @o, 0, NULL);
                 DECLARE @seq bigint = SCOPE_IDENTITY();
                 IF @receipts = 1
-                    INSERT INTO [unit].[Receipt] ([AttemptId], [Ordinal], [Stream], [RecordKey], [Sequence], [ContentHash]) VALUES (@attempt, 0, 1, @k, 1, @o);
+                    INSERT INTO [unit].[Receipt] ([AttemptId], [Ordinal], [Stream], [RecordKey], [Sequence], [ContentHash])
+                    VALUES (@attempt, 0, 0, @k, 1, @o), (@attempt, 1, 1, @k, 1, @o);
                 IF @heads = 1
-                    INSERT INTO [unit].[ChainHead] ([Stream], [RecordKey], [Sequence], [ContentHash], [AttemptId]) VALUES (1, @k, 1, @o, @attempt);
+                    INSERT INTO [unit].[ChainHead] ([Stream], [RecordKey], [Sequence], [ContentHash], [AttemptId]) VALUES (0, @k, 1, @o, @attempt), (1, @k, 1, @o, @attempt);
                 IF @memberships = 1
                     INSERT INTO [unit].[PendingMembership] ([KeyClass], [Keyed], [AttemptSeq], [AttemptId])
                     VALUES (1, @k, @seq, @attempt), (2, @k, @seq, @attempt), (3, @k, @seq, @attempt), (4, @k, @seq, @attempt);
