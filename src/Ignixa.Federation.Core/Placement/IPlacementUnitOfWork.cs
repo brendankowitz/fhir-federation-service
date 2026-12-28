@@ -66,8 +66,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <remarks>
     /// Every lock-requiring operation must be covered by it; otherwise the unit is doomed and the operation throws
     /// <see cref="PlacementLockWideningRequiredException"/> with this set united with the discovered keys. On
-    /// commit it becomes the manifest's affected keys and the K part of the pending-seal obligation, unchanged; a
-    /// control change's obligation also holds its control keys.
+    /// commit it becomes the manifest's affected keys and the K part of the pending-seal obligation, unchanged. A
+    /// control change's obligation will also hold its control keys, but the Part 1 candidate excludes control-bearing
+    /// units and its manifest has no <c>controlKeys</c> member; that member is reserved for control evidence (#187).
     /// </remarks>
     PlacementLockSet Locks { get; }
 
@@ -267,9 +268,10 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <para>
     /// <b>Receipts.</b> Append the complete manifest after all members. Persist the attempt, exact manifest
     /// receipt, member receipts, canonical heads and a pending-seal obligation that persists the complete frozen
-    /// <see cref="Locks"/> and is indexed by every key in it and, for a control change, by each of the control keys
-    /// its manifest records, in this same transaction. Neither members nor manifest carry final watermarks. Persist
-    /// the contiguous range
+    /// <see cref="Locks"/> and is indexed by every key in it, in this same transaction. A control change would also be
+    /// indexed by its control keys, but the Part 1 candidate excludes control-bearing units and its manifest has no
+    /// <c>controlKeys</c> member, which is reserved for control evidence (#187). Neither members nor manifest carry
+    /// final watermarks. Persist the contiguous range
     /// and ordered catalog member map just before COMMIT. After confirmed commit release transaction locks and
     /// settle as in <see cref="IEvidenceRecovery.SettleAsync"/>. A seal or cleanup failure leaves recoverable
     /// committed work, not rollback. Unsealed bytes alone prove neither commit nor authorization. Even a durable

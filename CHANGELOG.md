@@ -468,6 +468,18 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race, oversized-blob and
   missing-container tests against Azurite, and its stub-transport tests.
 
+- **Control-bearing units are excluded from the Part 1 candidate; control evidence is a prerequisite of the final v1
+  freeze (Addendum 14, #180, #187).** A ruling and its contract text, no behaviour change and no golden vector changed.
+  Evidence format v1 stays NOT FROZEN: the Part 1 candidate excludes control-bearing units, so it carries no control
+  keys, the pending-membership `CHECK` stays at key classes 1-4 and `SqlPlacementCatalog` still refuses control stages M
+  and E (the message now names the ruling). The manifest reserves an optional `controlKeys` member, after `affectedKeys`
+  and before `dependencies`, omitted when empty, for classes 5 and 6; the Part 1 decoder refuses it wherever it occurs,
+  an empty array included, and now has tests pinning that and the refusal of a class 5 or 6 lock key. Control evidence
+  (#187), with the `CHECK`-widening migration, is mandatory before the final v1 freeze and before any provider takes
+  stages M or E. Production dispatch stays off until then, and Joined is required for every backend send, a
+  single-replica preview included. See
+  [the ruling](docs/vnext/decisions.md#v4-ruling-control-evidence-and-the-final-v1-freeze-addendum-14-180).
+
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled
   and its seal verified, and a resolution records that sealed attempt as an evidence dependency. Besides its own
