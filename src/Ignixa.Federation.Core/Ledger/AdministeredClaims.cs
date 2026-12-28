@@ -14,9 +14,9 @@ namespace Ignixa.Federation.Core.Ledger;
 /// its chain's record at sequence 1, but neither checks that record's transition: decode accepts a Dispatched at 1
 /// followed by an Administered at 2. This check supplies the predecessor: an Administered must follow its chain's census
 /// Claimed in the same unit, which at sequence 2 is the record directly before it. The unit rebuild reads records other
-/// units wrote, so it cannot rely on this check: <see cref="ClaimEvidence.RebuildUnit"/> refuses every Administered and
-/// every census claim, so it never accepts an Administered whatever its predecessor, nor any record after one, until
-/// census rebuilds (Part 2).
+/// units wrote, so it cannot rely on this check: <see cref="ClaimEvidence.RebuildUnit"/> refuses every Administered member
+/// and every census claim, and accepts no ledger record past genesis, so it never accepts an Administered whatever its
+/// predecessor, nor any record after one, until census rebuilds (Part 2).
 /// </remarks>
 public static class AdministeredClaims
 {
