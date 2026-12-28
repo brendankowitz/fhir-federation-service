@@ -21,6 +21,11 @@
 --   * @databaseName must equal DB_NAME() exactly, byte for byte (51024): the caller names the database it means to
 --     bootstrap, and a database reached by mistake is refused rather than recorded. It is a routing check, so it comes
 --     before a retry is resolved: a retry sent to the wrong database fails rather than reporting success;
+--   * when the activation row exists, its DatabaseName must equal @databaseName the same way, by byte length and then
+--     under Latin1_General_100_BIN2 (51030), also before a retry is resolved: a restored or renamed copy keeps the
+--     activation row and its transitions, so a retry on a copy under another name would otherwise report the source's
+--     bootstrap as its own. A transition recorded with no activation row is still resolved as a retry: no supported
+--     path removes the row, and without one every unit's F refuses, so reporting the recorded outcome opens nothing;
 --   * @keyId must be 1 to 64 characters of the alphabet CK_Activation_KeyId allows (A-Z, a-z, 0-9, '.', '_', '-'),
 --     checked on the nvarchar argument by its byte length first and then code unit by code unit: UNICODE of each
 --     UTF-16 code unit (under Latin1_General_100_BIN2, which is not supplementary-character aware, so a surrogate pair
@@ -75,8 +80,8 @@ BEGIN
     IF @@TRANCOUNT = 0
         THROW 51021, N''The activation is bootstrapped only inside a transaction.'', 1;
 
-    DECLARE @existing uniqueidentifier = NULL;
-    SELECT @existing = [ActivationId]
+    DECLARE @existing uniqueidentifier = NULL, @storedDatabase nvarchar(128) = NULL;
+    SELECT @existing = [ActivationId], @storedDatabase = [DatabaseName]
     FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK)
     WHERE [Singleton] = 1;
 
@@ -93,6 +98,11 @@ BEGIN
 
     IF @databaseName <> DB_NAME() COLLATE Latin1_General_100_BIN2
         THROW 51024, N''The database name is not the name of this database.'', 1;
+
+    IF @existing IS NOT NULL
+       AND (@storedDatabase IS NULL OR DATALENGTH(@storedDatabase) <> DATALENGTH(@databaseName)
+            OR @storedDatabase <> @databaseName COLLATE Latin1_General_100_BIN2)
+        THROW 51030, N''The activation row names another database.'', 1;
 
     IF DATALENGTH(@keyId) < 2 OR DATALENGTH(@keyId) > 128
         THROW 51028, N''The key id is not 1 to 64 characters of A-Z, a-z, 0-9, period, underscore or hyphen.'', 1;
