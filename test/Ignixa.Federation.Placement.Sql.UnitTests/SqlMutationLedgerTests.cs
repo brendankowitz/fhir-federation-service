@@ -292,7 +292,7 @@ public sealed class SqlMutationLedgerTests
 
     // An image that differs from the row's replay facts in any field but the claim-facts hash is 503, though the AEAD
     // opens: the read would otherwise restore claim facts sealed for another claim's facts.
-    public static TheoryData<string> ImageDisagreements => ["fingerprint", "caller scope", "grant digest", "token"];
+    public static TheoryData<string> ImageDisagreements => ["stable caller", "fingerprint", "caller scope", "grant digest", "token"];
 
     [Theory]
     [MemberData(nameof(ImageDisagreements))]
@@ -302,6 +302,7 @@ public sealed class SqlMutationLedgerTests
         (EvidenceRecord envelope, LedgerReplayFacts sealedFacts) = SealedClaim(claim, ReplayImage());
         LedgerReplayFacts other = field switch
         {
+            "stable caller" => ReplayImage(stableCaller: "another caller"),
             "fingerprint" => ReplayImage(fingerprint: new string('f', 64)),
             "caller scope" => ReplayImage(callerScopeHash: new string('f', 64)),
             "grant digest" => ReplayImage(grantDigest: new string('f', 64)),
@@ -334,9 +335,10 @@ public sealed class SqlMutationLedgerTests
         new(Admission, "update", [new IdentityMapEntry(0, 0, Identity)], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
 
     // The row's replay facts as a claim's image: no claim-facts hash.
-    private static LedgerReplayFacts ReplayImage(string? fingerprint = null, string? callerScopeHash = null, string? grantDigest = null, string? token = null) =>
+    private static LedgerReplayFacts ReplayImage(
+        string? stableCaller = null, string? fingerprint = null, string? callerScopeHash = null, string? grantDigest = null, string? token = null) =>
         new(
-            StableCaller,
+            stableCaller ?? StableCaller,
             "update",
             token ?? Token,
             fingerprint ?? new string('b', 64),
