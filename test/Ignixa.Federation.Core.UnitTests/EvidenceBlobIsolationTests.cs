@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Shouldly;
 
@@ -8,8 +7,9 @@ namespace Ignixa.Federation.Core.UnitTests;
 // exists (#157). The writer is reachable only from its Azurite test project, so these checks read the source tree
 // instead of referencing it: a reference from here would pull the Azure SDK into Core's tests and is exactly what the
 // first check forbids of production projects. They read build files as text, without evaluating MSBuild, so a reference
-// spelled through a property is out of their reach; the Blob test project checks the built assembly itself.
-public sealed partial class EvidenceBlobIsolationTests
+// spelled through a property is out of their reach. That the writer exports no type and befriends only its test project
+// is checked on the built assembly, by BlobEvidenceWriterAssemblyTests in the Blob test project, not here.
+public sealed class EvidenceBlobIsolationTests
 {
     private const string BlobProject = "Ignixa.Federation.Evidence.Blob";
 
@@ -45,31 +45,6 @@ public sealed partial class EvidenceBlobIsolationTests
         wildcards.ShouldBeEmpty();
     }
 
-    // Loading the built assembly would tie this test to the solution's build order and configuration (Core's tests do not
-    // build the writer), so the source is checked here and the assembly in the Blob test project. File-scoped namespaces
-    // are enforced in the build, so every top-level declaration starts at column 0, and only a top-level public type can
-    // be exported.
-    [Fact]
-    public void TheBlobEvidenceWriter_ExportsNoType_AndBefriendsOnlyItsTestProject()
-    {
-        string project = Path.Combine(RepositoryRoot(), "src", BlobProject);
-        string[] sources = Directory.EnumerateFiles(project, "*.cs", SearchOption.AllDirectories)
-            .Where(path => !IsBuildOutput(project, path))
-            .ToArray();
-        sources.ShouldNotBeEmpty();
-
-        sources.Where(path => TopLevelPublicDeclaration().IsMatch(File.ReadAllText(path)))
-            .Select(Path.GetFileName)
-            .ShouldBeEmpty();
-        sources.Where(path => File.ReadAllText(path).Contains("InternalsVisibleTo", StringComparison.Ordinal))
-            .Select(Path.GetFileName)
-            .ShouldBeEmpty();
-        XDocument.Load(Path.Combine(project, BlobProject + ".csproj"))
-            .Descendants("InternalsVisibleTo")
-            .Select(friend => (string?)friend.Attribute("Include"))
-            .ShouldBe(["Ignixa.Federation.Tests.EvidenceBlob"]);
-    }
-
     private static IEnumerable<string> ProductionBuildFiles(string root) =>
         ProjectFiles(Path.Combine(root, "src"))
             .Concat(ProjectFiles(Path.Combine(root, "samples")))
@@ -81,7 +56,7 @@ public sealed partial class EvidenceBlobIsolationTests
             .Concat(Directory.EnumerateFiles(directory, "*.targets", SearchOption.AllDirectories))
             .Where(path => !IsBuildOutput(directory, path));
 
-    // obj/ holds generated sources, among them the friend-assembly attribute the project file declares.
+    // bin/ and obj/ hold build output, such as restore's generated .props and .targets, not files the project declares.
     private static bool IsBuildOutput(string directory, string path) =>
         Path.GetRelativePath(directory, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             .Any(segment => segment is "bin" or "obj");
@@ -98,7 +73,4 @@ public sealed partial class EvidenceBlobIsolationTests
 
         throw new FileNotFoundException($"Ignixa.Federation.slnx was not found above {AppContext.BaseDirectory}.");
     }
-
-    [GeneratedRegex(@"^public\s", RegexOptions.Multiline)]
-    private static partial Regex TopLevelPublicDeclaration();
 }
