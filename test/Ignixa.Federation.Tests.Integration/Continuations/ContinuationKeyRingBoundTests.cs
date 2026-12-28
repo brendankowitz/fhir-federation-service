@@ -719,7 +719,8 @@ public sealed class ContinuationKeyRingBoundTests
     }
 
     // Serves the cycle's probes the ring Data Protection had at one moment, so a lag shows; then holds them for good. The
-    // cycle's probes are told by its CheckRing frame (the probe is a lambda in it), not by a small frame tiering may inline.
+    // cycle's probes are told by their ProbeKeyId frame, which is never inlined. Not by CheckRing: the probe runs as a ring
+    // call, where CheckRing is only a one-line forwarding lambda that optimized code tail-calls away (#191, CI).
     private sealed class StuckProbes : IDisposable
     {
         private readonly ManualResetEventSlim _released = new(initialState: false);
@@ -775,7 +776,7 @@ public sealed class ContinuationKeyRingBoundTests
         {
             IKeyRing ring = _inner.GetCurrentKeyRing();
             string stack = Environment.StackTrace;
-            return stack.Contains("CheckRing", StringComparison.Ordinal) ? _probes.ForCycle(ring, stack) : ring;
+            return stack.Contains("ProbeKeyId", StringComparison.Ordinal) ? _probes.ForCycle(ring, stack) : ring;
         }
     }
 }

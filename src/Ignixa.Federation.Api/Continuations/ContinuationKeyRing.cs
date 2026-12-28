@@ -725,6 +725,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <param name="probe">The serving provider's probe protector.</param>
     /// <param name="seen">Told the key id as soon as the payload is protected, before the round trip completes.</param>
     /// <exception cref="InvalidOperationException">The payload doesn't start with that header.</exception>
+    /// <remarks>
+    /// Never inlined: its frame is how a test's key ring provider, which sees only a stack, tells the cycle's probes from
+    /// requests. The lambda that runs it as a ring call is tail-called away in optimized code.
+    /// </remarks>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static Guid ProbeKeyId(IDataProtector probe, ProbeSink seen)
     {
         byte[] protectedProbe = probe.Protect([1]);
