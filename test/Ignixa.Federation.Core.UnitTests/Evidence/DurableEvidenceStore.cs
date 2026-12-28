@@ -125,6 +125,28 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         }
     }
 
+    /// <summary>A copy of one attempt's stored manifest bytes, or <see langword="null"/> when it has none.</summary>
+    public byte[]? ManifestBytes(Guid attemptId)
+    {
+        lock (_gate)
+        {
+            return _manifests.TryGetValue(attemptId, out Stored<ManifestReceipt>? stored) ? [.. stored.Bytes] : null;
+        }
+    }
+
+    /// <summary>
+    /// A copy of the record bytes stored at the receipt's path, or <see langword="null"/> when there are none. The bytes are
+    /// not checked against the receipt; decode them with <see cref="EvidenceRecord.Decode"/> to verify them.
+    /// </summary>
+    public byte[]? RecordBytes(EvidenceReceipt receipt)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        lock (_gate)
+        {
+            return _records.TryGetValue(receipt.BlobName, out Stored<EvidenceReceipt>? stored) ? [.. stored.Bytes] : null;
+        }
+    }
+
     /// <summary>Loses one record's bytes, as storage corruption or deletion would: a later read of it is unavailable.</summary>
     public void Lose(string blobName)
     {

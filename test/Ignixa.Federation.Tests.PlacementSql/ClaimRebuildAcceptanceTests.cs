@@ -74,6 +74,8 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
         IReadOnlyList<string> sqlLocks = await db.ColumnAsync(
             "SELECT CONCAT([KeyClass], ':', LOWER(CONVERT(varchar(64), [Keyed], 2))) FROM [unit].[PendingMembership];");
         Guid sqlAttempt = Guid.Parse((await db.ColumnAsync("SELECT [AttemptId] FROM [unit].[Attempt];")).ShouldHaveSingleItem());
+        string sqlManifestHash = (await db.ColumnAsync("SELECT LOWER(CONVERT(varchar(64), [ManifestContentHash], 2)) FROM [unit].[Attempt];")).ShouldHaveSingleItem();
+        string sqlSealHash = (await db.ColumnAsync("SELECT LOWER(CONVERT(varchar(64), [ContentHash], 2)) FROM [unit].[Seal];")).ShouldHaveSingleItem();
         sqlLedgerKey.ShouldBe(fixture.LedgerKey);
         original.Binding.LedgerKey.ShouldBe(sqlLedgerKey);
         original.IdentityKeys.ShouldBe(sqlIdentityKeys);
@@ -96,13 +98,20 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
         (await RowCountsAsync(db)).ShouldBe(rowsBeforeTheClaim);
         (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldBeNull();
 
-        // 4. Rebuild from the evidence store's stored bytes and the protector alone: Rebuild takes no connection.
+        // 4. Rebuild from the evidence store's stored bytes and the protector alone: Rebuild takes no connection. The
+        // manifest and seal bytes decode through the production codecs under the hashes SQL recorded before the delete;
+        // the record bytes go to Rebuild as stored, which decodes them against their receipts itself.
         Guid attempt = store.ManifestAttempts().ShouldHaveSingleItem();
         attempt.ShouldBe(sqlAttempt);
-        (EvidenceManifest manifest, ManifestReceipt manifestReceipt) = (await store.GetManifestAsync(attempt, Ct)).ShouldNotBeNull();
-        SealReceipt seal = (await store.VerifySealAsync(attempt, Ct)).ShouldNotBeNull();
-        (byte[] claimedBytes, EvidenceReceipt claimedReceipt) = await StoredRecordAsync(store, manifest, EvidenceTransitions.Claimed);
-        (byte[] claimFactsBytes, EvidenceReceipt claimFactsReceipt) = await StoredRecordAsync(store, manifest, EvidenceTransitions.ClaimFacts);
+        byte[] manifestBytes = store.ManifestBytes(attempt).ShouldNotBeNull();
+        Sha256(manifestBytes).ShouldBe(sqlManifestHash);
+        var manifestReceipt = new ManifestReceipt(attempt, Sha256(manifestBytes));
+        EvidenceManifest manifest = EvidenceManifest.Decode(manifestBytes, manifestReceipt);
+        byte[] sealBytes = store.SealBytes(attempt).ShouldNotBeNull();
+        Sha256(sealBytes).ShouldBe(sqlSealHash);
+        CommitSeal seal = CommitSeal.Decode(sealBytes, manifest, manifestReceipt);
+        (byte[] claimedBytes, EvidenceReceipt claimedReceipt) = StoredRecord(store, manifest, EvidenceTransitions.Claimed);
+        (byte[] claimFactsBytes, EvidenceReceipt claimFactsReceipt) = StoredRecord(store, manifest, EvidenceTransitions.ClaimFacts);
 
         LedgerRecord rebuilt = ClaimEvidence.Rebuild(
             LedgerFixture.Federation,
@@ -110,7 +119,7 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
             ledger.Sealing.Opener,
             manifest,
             manifestReceipt,
-            seal.Seal,
+            seal,
             claimedBytes,
             claimedReceipt,
             claimFactsBytes,
@@ -131,24 +140,24 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
     // A lock as a pending membership row holds it: its class number and its keyed digest.
     private static string Held(PlacementLockKey key) => $"{(int)key.Class}:{key.Keyed}";
 
-    // The one member record with the transition, as the store holds it: the bytes are the decoded record's canonical
-    // encoding, which the hash check proves are the stored bytes (the store keeps only them and decodes against the receipt).
-    private static async Task<(byte[] Bytes, EvidenceReceipt Receipt)> StoredRecordAsync(DurableEvidenceStore store, EvidenceManifest manifest, string transition)
+    // The one member record with the transition: its stored bytes, which hash to its receipt and decode against it.
+    private static (byte[] Bytes, EvidenceReceipt Receipt) StoredRecord(DurableEvidenceStore store, EvidenceManifest manifest, string transition)
     {
         var found = new List<(byte[], EvidenceReceipt)>();
         foreach (ManifestMember member in manifest.Members)
         {
-            EvidenceRecord record = await store.ReadRecordAsync(member.Receipt, Ct);
-            if (record.Transition == transition)
+            byte[] bytes = store.RecordBytes(member.Receipt).ShouldNotBeNull();
+            Sha256(bytes).ShouldBe(member.Receipt.ContentHash);
+            if (EvidenceRecord.Decode(bytes, member.Receipt).Transition == transition)
             {
-                byte[] bytes = record.Encode();
-                Convert.ToHexStringLower(SHA256.HashData(bytes)).ShouldBe(member.Receipt.ContentHash);
                 found.Add((bytes, member.Receipt));
             }
         }
 
         return found.ShouldHaveSingleItem();
     }
+
+    private static string Sha256(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     // Every user table's row count, as "schema.table=count" in ordinal order.
     private static async Task<IReadOnlyList<string>> RowCountsAsync(TestDatabase db) =>
