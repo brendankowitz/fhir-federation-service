@@ -763,6 +763,51 @@ public sealed class LedgerTests(SqlServerContainer sql)
         evidence.Observed.ShouldBe([(0, 0), (0, 0)], "both evidence reads ran with the ledger's connection closed and no lock of it held");
     }
 
+    // #151 (Copilot JagkR): a seal whose protector cancels itself, with the caller's token still live, is the payload-free
+    // 503, never the caller's cancellation; the claim writes nothing and its unit cannot commit.
+    [Fact]
+    public async Task AClaimWhoseSealCancelsItself_Is503_AndWritesNothing()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        LedgerIntent intent = new LedgerFixture().Intent();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString, new SelfCancellingSealer(Facts));
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(intent, unit, allotment, Ct));
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+    }
+
+    // #151 (Copilot Jagkf): SqlClient's InvalidOperationException (here an exhausted pool: the ledger's only pooled
+    // connection is held, so its open times out waiting) is the payload-free 503 on a read, never SqlClient's message.
+    [Fact]
+    public async Task AReadThatCannotGetAPooledConnection_Is503()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        string onePooled = new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 2, Enlist = false }.ConnectionString;
+        SqlMutationLedger ledger = Ledger(onePooled);
+        await using var holding = new SqlConnection(onePooled);
+        await holding.OpenAsync(Ct);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(new LedgerFixture().LedgerKey, Ct).WaitAsync(Long, Ct));
+    }
+
+    // A protector that cancels itself (its own token, never the caller's) whenever it seals.
+    private sealed class SelfCancellingSealer(IReplayFactProtector inner) : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) =>
+            throw new OperationCanceledException(new CancellationToken(canceled: true));
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => inner.Open(keyVersion, sealedFacts, associatedData);
+    }
+
     // A protector that cancels itself (its own token, never the caller's) when it opens one kind of envelope: the claim
     // facts, whose associated data frames the claimFacts label, or the replay facts.
     private sealed class SelfCancellingOpener(IReplayFactProtector inner, bool claimFacts) : IReplayFactProtector
