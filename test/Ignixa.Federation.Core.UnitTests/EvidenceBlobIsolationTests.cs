@@ -7,17 +7,20 @@ namespace Ignixa.Federation.Core.UnitTests;
 // Addendum 11, T2: no production host can register the Azure Blob evidence writer until the production erasure profile
 // exists (#157). The writer is reachable only from its Azurite test project, so these checks read the source tree
 // instead of referencing it: a reference from here would pull the Azure SDK into Core's tests and is exactly what the
-// first check forbids of production projects.
+// first check forbids of production projects. They read build files as text, without evaluating MSBuild, so a reference
+// spelled through a property is out of their reach; the Blob test project checks the built assembly itself.
 public sealed partial class EvidenceBlobIsolationTests
 {
     private const string BlobProject = "Ignixa.Federation.Evidence.Blob";
 
+    // The root build files apply to every project, so a reference there would reach every host.
+    private static readonly string[] RootBuildFiles = ["Directory.Build.props", "Directory.Build.targets"];
+
     [Fact]
-    public void NoSourceOrSampleProject_ReferencesTheBlobEvidenceWriter()
+    public void NoSourceSampleOrRootBuildFile_ReferencesTheBlobEvidenceWriter()
     {
         string root = RepositoryRoot();
-        string[] referencing = ProjectFiles(Path.Combine(root, "src"))
-            .Concat(ProjectFiles(Path.Combine(root, "samples")))
+        string[] referencing = ProductionBuildFiles(root)
             .Where(path => Path.GetFileNameWithoutExtension(path) != BlobProject)
             .Where(path => File.ReadAllText(path).Contains(BlobProject, StringComparison.OrdinalIgnoreCase))
             .Select(path => Path.GetRelativePath(root, path))
@@ -26,9 +29,26 @@ public sealed partial class EvidenceBlobIsolationTests
         referencing.ShouldBeEmpty();
     }
 
+    // A wildcard reference names no project, so the check above could not see it reach the writer.
+    [Fact]
+    public void NoSourceSampleOrRootBuildFile_ReferencesProjectsByWildcard()
+    {
+        string root = RepositoryRoot();
+        string[] wildcards = ProductionBuildFiles(root)
+            .SelectMany(path => XDocument.Load(path).Descendants()
+                .Where(element => element.Name.LocalName == "ProjectReference")
+                .Select(reference => (string?)reference.Attribute("Include") ?? string.Empty)
+                .Where(include => include.AsSpan().IndexOfAny('*', '?') >= 0)
+                .Select(include => $"{Path.GetRelativePath(root, path)}: {include}"))
+            .ToArray();
+
+        wildcards.ShouldBeEmpty();
+    }
+
     // Loading the built assembly would tie this test to the solution's build order and configuration (Core's tests do not
-    // build the writer), so the source is checked instead. File-scoped namespaces are enforced in the build, so every
-    // top-level declaration starts at column 0, and only a top-level public type can be exported.
+    // build the writer), so the source is checked here and the assembly in the Blob test project. File-scoped namespaces
+    // are enforced in the build, so every top-level declaration starts at column 0, and only a top-level public type can
+    // be exported.
     [Fact]
     public void TheBlobEvidenceWriter_ExportsNoType_AndBefriendsOnlyItsTestProject()
     {
@@ -49,6 +69,11 @@ public sealed partial class EvidenceBlobIsolationTests
             .Select(friend => (string?)friend.Attribute("Include"))
             .ShouldBe(["Ignixa.Federation.Tests.EvidenceBlob"]);
     }
+
+    private static IEnumerable<string> ProductionBuildFiles(string root) =>
+        ProjectFiles(Path.Combine(root, "src"))
+            .Concat(ProjectFiles(Path.Combine(root, "samples")))
+            .Concat(RootBuildFiles.Select(name => Path.Combine(root, name)).Where(File.Exists));
 
     private static IEnumerable<string> ProjectFiles(string directory) =>
         Directory.EnumerateFiles(directory, "*.*proj", SearchOption.AllDirectories)
