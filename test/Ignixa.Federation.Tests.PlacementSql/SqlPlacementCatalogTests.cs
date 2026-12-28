@@ -766,6 +766,32 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         }
     }
 
+    // C4: CK_CatalogCounter_Value keeps the counter non-negative; a negative one, with that check disabled, is untrusted
+    // data refused at the read, never an ArgumentOutOfRangeException from building the catalog version.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReadOfANegativeCatalogCounter_IsAPayloadFree503(bool inUnit)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        await db.ExecuteAsync("ALTER TABLE [placement].[CatalogCounter] NOCHECK CONSTRAINT [CK_CatalogCounter_Value];");
+        await db.ExecuteAsync("UPDATE [placement].[CatalogCounter] SET [Value] = -1;");
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        SqlPlacementUnitOfWork? unit = inUnit ? await units.BeginAsync(ClaimLocks(KeyA), Ct) : null;
+        await using (unit)
+        {
+            (await Should.ThrowAsync<PlacementUnavailableException>(
+                () => catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct))).InnerException.ShouldBeNull();
+            if (unit is not null)
+            {
+                await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+            }
+        }
+    }
+
     [Fact]
     public async Task AnEnlistedRead_ReturnsEveryRow_WhateverTheSessionsRowcount()
     {

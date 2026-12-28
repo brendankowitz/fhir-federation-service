@@ -382,7 +382,8 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         string? keyed = key is null ? null : PlacementKeyed(key);
         string[] nameKeys = [.. names.Select(IdentityKeyed)];
         CatalogRead read = await ReadRowsAsync(session, counter: true, keyed, probe, nameKeys, head: null, cancellationToken).ConfigureAwait(false);
-        if (read.Counter is not long counter)
+        // A counter is never negative (CK_CatalogCounter_Value); one that is, with its check disabled, is untrusted data.
+        if (read.Counter is not long counter || counter < 0)
         {
             throw new PlacementUnavailableException();
         }
