@@ -530,14 +530,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
                 return null;
             }
 
-            // Only now, with F and K released: open the sealed replay facts, which must name this very frame, since the
-            // keys the SQL half read under were derived from the frame, not from the facts.
+            // Only now, with F and K released, open the sealed replay facts. The keys the SQL half read under came from the
+            // frame, not the facts; Verify requires the facts to rebuild the frame's L, so facts of another frame are 503.
             (LedgerReplayFacts facts, Target target) = Open(_opener, ledgerKey, locked.Stored, locked.Identities);
-            if (!LedgerFrame(facts).Equals(frame))
-            {
-                throw new PlacementUnavailableException();
-            }
-
             var row = new ClaimRow(locked.Stored, locked.Identities, facts, target, locked.Claimed, locked.ClaimFacts);
             ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, row, cancellationToken).ConfigureAwait(false);
             return Verify(_federation, _keys, ledgerKey, row.Stored, row.Facts, row.Target, claimFacts, row.Identities);
