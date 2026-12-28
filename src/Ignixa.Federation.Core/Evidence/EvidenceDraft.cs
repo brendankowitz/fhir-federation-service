@@ -30,7 +30,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <param name="Facts">
 /// The sanitized replay facts. Copied on construction into an immutable map with ordinal key comparison. At most 64
 /// entries; each key is 1 to 64 characters and unique under ordinal comparison; each value is at most 2048
-/// characters and never null. A violation, including two keys with the same text, is rejected rather than merged.
+/// characters and never null. Every key and value is printable ASCII (0x20 to 0x7E) without <c>"</c> or <c>\</c>, so
+/// the record's canonical bytes hold each fact exactly as given, never escaped (evidence format version 1; see
+/// <see cref="EvidenceFormat"/>). A violation, including two keys with the same text, is rejected rather than merged.
 /// </param>
 /// <param name="Payload">
 /// The sealed claim facts. Required on, and allowed only on, the <see cref="EvidenceStream.Ledger"/> stream's
@@ -209,6 +211,11 @@ public sealed record EvidenceDraft(
             if (fact.Value is null || fact.Value.Length > MaxFactValueLength)
             {
                 throw new ArgumentException($"A fact value must be non-null and at most {MaxFactValueLength} characters.", nameof(facts));
+            }
+
+            if (!CanonicalJson.IsPlainText(fact.Key) || !CanonicalJson.IsPlainText(fact.Value))
+            {
+                throw new ArgumentException("A fact key or value must be printable ASCII without '\"' or '\\'.", nameof(facts));
             }
 
             if (!copy.TryAdd(fact.Key, fact.Value) || copy.Count > MaxFactCount)

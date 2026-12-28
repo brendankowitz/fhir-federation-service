@@ -355,7 +355,8 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     public override string ToString() =>
         $"ProtectedPayload {{ KeyVersion = {KeyVersion}, Length = {ciphertext.Length}, Ciphertext = <redacted> }}";
 
-    private byte[] CanonicalBytes()
+    /// <summary>The canonical bytes of the value, as <see cref="WriteTo"/> writes them and <see cref="ReadFrom"/> accepts.</summary>
+    internal byte[] CanonicalBytes()
     {
         ReadOnlySpan<byte> start = "{\"keyVersion\":"u8;
         ReadOnlySpan<byte> middle = ",\"ciphertext\":\""u8;

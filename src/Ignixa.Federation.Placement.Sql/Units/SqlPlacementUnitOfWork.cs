@@ -496,7 +496,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
 
         var manifest = new EvidenceManifest(
-            attemptId, ActivationId, bound[0].Facts[UnitChanges.UnitBindingFact], members, Locks.Keys, [.. dependencies.Values]);
+            attemptId, ActivationId, bound[0].Facts[UnitChanges.UnitBindingFact], members, Locks.Keys, EvidenceManifest.CanonicalDependencyOrder(dependencies.Values));
         ManifestReceipt manifestReceipt = await _units.BoundedAsync(token => writer.AppendManifestAsync(manifest, token), cancellationToken).ConfigureAwait(false);
 
         // As for records: the receipt must be the one the store reads back for this attempt's durable manifest.

@@ -39,7 +39,8 @@ public sealed class PlacementLockWideningRequiredException : Exception
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// Nothing in <paramref name="discovered"/> is outside <paramref name="locks"/>, a key is <see langword="null"/>,
-    /// or a key comes from another identity-key lineage.
+    /// a key comes from another identity-key lineage, or the widened set would hold more than
+    /// <see cref="PlacementLockSet.MaxKeys"/> keys.
     /// </exception>
     public PlacementLockWideningRequiredException(PlacementLockSet locks, IEnumerable<PlacementLockKey> discovered)
         : this(locks, stages: null, discovered, discoveredStages: null)
@@ -63,7 +64,8 @@ public sealed class PlacementLockWideningRequiredException : Exception
     /// <exception cref="ArgumentException">
     /// Nothing widens: every key in <paramref name="discovered"/> is in <paramref name="locks"/> and
     /// <paramref name="stages"/> already holds every stage of <paramref name="discoveredStages"/> in at least its mode.
-    /// Also when a key is <see langword="null"/> or comes from another identity-key lineage.
+    /// Also when a key is <see langword="null"/>, comes from another identity-key lineage, or the widened set would hold
+    /// more than <see cref="PlacementLockSet.MaxKeys"/> keys.
     /// </exception>
     public PlacementLockWideningRequiredException(
         PlacementLockSet locks,

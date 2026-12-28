@@ -1,6 +1,4 @@
-using System.Globalization;
 using System.Security.Cryptography;
-using System.Text;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
 
@@ -13,23 +11,32 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Every document has deterministic canonical bytes, and its content hash is their SHA-256. Paths are create-only:
-/// writing an existing path adopts it only when it is the same decision (a record or seal that differs only in its
-/// time, an identical manifest) and returns the original receipt, keeping the original bytes and time; anything else
-/// at that path fails closed with <see cref="PlacementUnavailableException"/>. Records are named with
+/// It keeps only bytes, as the Blob store will: each document's canonical encoding (<see cref="EvidenceRecord.Encode"/>,
+/// <see cref="EvidenceManifest.Encode"/>, <see cref="CommitSeal.Encode"/>), whose SHA-256 is its content hash. Every
+/// read and every adoption decodes those bytes through the strict decoder, so the evidence suite runs through the real
+/// codec. Bytes that do not decode under their receipt fail closed with <see cref="PlacementUnavailableException"/>.
+/// </para>
+/// <para>
+/// Paths are create-only: writing an existing path adopts it only when it is the same decision and returns the
+/// original receipt, keeping the original bytes. A record adopts by <see cref="EvidenceRecord.CanAdopt"/>, and a ledger
+/// record only when both carry every common ledger fact (<see cref="IEvidenceWriter"/>), so a retry
+/// at another time adopts; a manifest or seal adopts only identical bytes, which a seal of the same decision always
+/// has, since it holds no time. Anything else at that path fails closed. Records are named with
 /// <see cref="EvidenceReceipt.ForRecord"/>, the product's one formatter.
 /// </para>
 /// <para>
 /// <see cref="FailNext"/> injects one fault at a boundary: a failure before the write (nothing durable), a lost response
-/// (durable, but the caller sees a failure) or an unavailable read. Thread-safe.
+/// (durable, but the caller sees a failure) or an unavailable read. Thread-safe. Linked into the SQL placement tests,
+/// so it uses only Core's public API.
 /// </para>
 /// </remarks>
-internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEvidenceWriter
+internal sealed class DurableEvidenceStore : IEvidenceWriter
 {
     private readonly object _gate = new();
-    private readonly Dictionary<string, StoredRecord> _records = new(StringComparer.Ordinal);
-    private readonly Dictionary<Guid, StoredManifest> _manifests = [];
-    private readonly Dictionary<Guid, StoredSeal> _seals = [];
+    private readonly Dictionary<string, Stored<EvidenceReceipt>> _records = new(StringComparer.Ordinal);
+    private readonly Dictionary<Guid, Stored<ManifestReceipt>> _manifests = [];
+    private readonly Dictionary<Guid, byte[]> _seals = [];
+    private readonly Dictionary<Boundary, int> _writes = [];
     private readonly Dictionary<Boundary, Fault> _faults = [];
     private readonly HashSet<Guid> _unreadableManifests = [];
 
@@ -59,8 +66,14 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         Unavailable,
     }
 
-    /// <summary>Gets the clock that stamps each seal's time.</summary>
-    public TimeProvider Clock { get; } = clock ?? TimeProvider.System;
+    /// <summary>
+    /// Gets or sets a hook awaited at the start of every append, before cancellation is checked: a test uses it to act
+    /// at an exact point of a commit sequence (cancel, or change SQL under the unit) before the append proceeds.
+    /// </summary>
+    public Func<Boundary, Task>? BeforeAppend { get; set; }
+
+    /// <summary>Gets or sets a hook awaited after every append that returned its receipt: the document is durable.</summary>
+    public Func<Boundary, Task>? AfterAppend { get; set; }
 
     /// <summary>Injects one fault at <paramref name="boundary"/>, consumed by the next operation it applies to.</summary>
     public void FailNext(Boundary boundary, Fault fault)
@@ -85,23 +98,27 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         }
     }
 
-    /// <summary>The time written into the attempt's durable seal.</summary>
-    public DateTimeOffset SealedUtc(Guid attemptId)
+    /// <summary>
+    /// The number of physical writes of a kind: bytes put at a path. An adoption is not a write. It differs from
+    /// <see cref="Count"/> only after <see cref="Lose"/> or <see cref="LoseManifest"/> removed an object, which a later
+    /// append may write again. Seals are write-once and never removed, so for seals it equals <see cref="Count"/>.
+    /// </summary>
+    public int Writes(Boundary boundary)
     {
         lock (_gate)
         {
-            return _seals[attemptId].Utc;
+            return _writes.GetValueOrDefault(boundary);
         }
     }
 
-    /// <summary>
-    /// Gets or sets a hook awaited at the start of every append, before cancellation is checked: a test uses it to act
-    /// at an exact point of a commit sequence (cancel, or change SQL under the unit) before the append proceeds.
-    /// </summary>
-    public Func<Boundary, Task>? BeforeAppend { get; set; }
-
-    /// <summary>Gets or sets a hook awaited after every append that returned its receipt: the document is durable.</summary>
-    public Func<Boundary, Task>? AfterAppend { get; set; }
+    /// <summary>A copy of one attempt's stored seal bytes, or <see langword="null"/> when it has none.</summary>
+    public byte[]? SealBytes(Guid attemptId)
+    {
+        lock (_gate)
+        {
+            return _seals.TryGetValue(attemptId, out byte[]? bytes) ? [.. bytes] : null;
+        }
+    }
 
     /// <summary>Loses one record's bytes, as storage corruption or deletion would: a later read of it is unavailable.</summary>
     public void Lose(string blobName)
@@ -130,14 +147,19 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         }
     }
 
-    /// <summary>Replaces one attempt's stored manifest hash, as if different bytes were stored under its name.</summary>
+    /// <summary>
+    /// Replaces one attempt's stored manifest with a different, valid manifest under the same name (another unit
+    /// binding), so a later read returns a receipt whose hash differs from the one the attempt recorded.
+    /// </summary>
     public void AlterManifestHash(Guid attemptId)
     {
         lock (_gate)
         {
-            StoredManifest stored = _manifests[attemptId];
-            string hash = stored.Receipt.ContentHash;
-            _manifests[attemptId] = stored with { Receipt = new ManifestReceipt(attemptId, (hash[0] == '0' ? "1" : "0") + hash[1..]) };
+            EvidenceManifest stored = DecodeManifest(_manifests[attemptId]);
+            string binding = (stored.UnitBinding[0] == '0' ? "1" : "0") + stored.UnitBinding[1..];
+            byte[] bytes = new EvidenceManifest(
+                attemptId, stored.ActivationId, binding, stored.Members, stored.AffectedKeys.Keys, stored.Dependencies).Encode();
+            _manifests[attemptId] = new Stored<ManifestReceipt>(bytes, new ManifestReceipt(attemptId, Hash(bytes)));
         }
     }
 
@@ -180,76 +202,6 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         return receipt;
     }
 
-    private static Task HookAsync(Func<Boundary, Task>? hook, Boundary boundary) => hook is null ? Task.CompletedTask : hook(boundary);
-
-    // The facts every ledger record must carry for a 412 to adopt it (IEvidenceWriter's adoption rule for the ledger stream).
-    private static readonly string[] CommonLedgerFacts = ["fingerprint", "callerScopeHash", "grantDigest", "interactionKind"];
-
-    private static bool HasFact(EvidenceRecord record, string name) =>
-        record.Facts.TryGetValue(name, out string? value) && !string.IsNullOrEmpty(value);
-
-    private Task<EvidenceReceipt> AppendRecord(EvidenceRecord record, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        byte[] bytes = Canonical(record, withTime: true);
-        string decision = Encoding.UTF8.GetString(Canonical(record, withTime: false));
-        EvidenceReceipt candidate = EvidenceReceipt.ForRecord(
-            record.AttemptId, record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, Hash(bytes));
-        lock (_gate)
-        {
-            Fault? fault = TakeAppendFault(Boundary.Record);
-            if (_records.TryGetValue(candidate.BlobName, out StoredRecord? existing))
-            {
-                // A ClaimFacts payload adopts as production's writer does: the stored payload must be the candidate's,
-                // and its ciphertext hash the one the candidate (the frozen draft) carries. Nothing is decrypted.
-                bool payloadAdopts = (existing.Record.Payload, record.Payload) switch
-                {
-                    (null, null) => true,
-                    ({ } stored, { } frozen) => ProtectedPayload.CanAdoptClaimFacts(stored, frozen, frozen.ComputeCiphertextHash()),
-                    _ => false,
-                };
-                // As production's writer does, a ledger record adopts only when both carry every common ledger fact; the
-                // equal decision then makes them identical. A missing one never adopts (IEvidenceWriter).
-                bool ledgerFactsAdopt = record.Stream != EvidenceStream.Ledger
-                    || CommonLedgerFacts.All(name => HasFact(existing.Record, name) && HasFact(record, name));
-                return existing.Decision == decision && payloadAdopts && ledgerFactsAdopt
-                    ? Task.FromResult(existing.Receipt)
-                    : throw new PlacementUnavailableException();
-            }
-
-            if (fault == Fault.FailBeforeWrite)
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            _records[candidate.BlobName] = new StoredRecord(record, candidate, decision);
-            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
-        }
-    }
-
-    private Task<ManifestReceipt> AppendManifest(EvidenceManifest manifest, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        string canonical = Canonical(manifest);
-        var candidate = new ManifestReceipt(manifest.AttemptId, Hash(Encoding.UTF8.GetBytes(canonical)));
-        lock (_gate)
-        {
-            Fault? fault = TakeAppendFault(Boundary.Manifest);
-            if (_manifests.TryGetValue(manifest.AttemptId, out StoredManifest? existing))
-            {
-                return existing.Canonical == canonical ? Task.FromResult(existing.Receipt) : throw new PlacementUnavailableException();
-            }
-
-            if (fault == Fault.FailBeforeWrite)
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            _manifests[manifest.AttemptId] = new StoredManifest(manifest, candidate, canonical);
-            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
-        }
-    }
-
     /// <inheritdoc/>
     public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default)
     {
@@ -263,7 +215,7 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
             }
 
             return Task.FromResult<(EvidenceManifest, ManifestReceipt)?>(
-                _manifests.TryGetValue(attemptId, out StoredManifest? stored) ? (stored.Manifest, stored.Receipt) : null);
+                _manifests.TryGetValue(attemptId, out Stored<ManifestReceipt>? stored) ? (DecodeManifest(stored), stored.Receipt) : null);
         }
     }
 
@@ -275,36 +227,11 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         lock (_gate)
         {
             ThrowIfUnavailable(Boundary.Record);
-            return _records.TryGetValue(receipt.BlobName, out StoredRecord? stored) && stored.Receipt == receipt
-                ? Task.FromResult(stored.Record)
+
+            // The decoder checks the bytes against the receipt: their hash, and the attempt and position its name holds.
+            return _records.TryGetValue(receipt.BlobName, out Stored<EvidenceReceipt>? stored)
+                ? Task.FromResult(Decoded(() => EvidenceRecord.Decode(stored.Bytes, receipt)))
                 : throw new PlacementUnavailableException();
-        }
-    }
-
-    private Task<SealReceipt> AppendSeal(CommitSeal seal, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        Guid attempt = seal.Manifest.AttemptId;
-        DateTimeOffset utc = Clock.GetUtcNow();
-        string binding = Canonical(seal);
-        lock (_gate)
-        {
-            Fault? fault = TakeAppendFault(Boundary.Seal);
-            if (_seals.TryGetValue(attempt, out StoredSeal? existing))
-            {
-                // The same attempt, manifest and mapping: adopt the original bytes, time and receipt.
-                return existing.Binding == binding ? Task.FromResult(existing.Receipt) : throw new PlacementUnavailableException();
-            }
-
-            if (fault == Fault.FailBeforeWrite)
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            byte[] bytes = Encoding.UTF8.GetBytes(binding + "\nsealedUtc=" + utc.ToString("O", CultureInfo.InvariantCulture));
-            var receipt = new SealReceipt(seal, Hash(bytes));
-            _seals[attempt] = new StoredSeal(receipt, binding, utc);
-            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(receipt);
         }
     }
 
@@ -315,72 +242,137 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         lock (_gate)
         {
             ThrowIfUnavailable(Boundary.Seal);
-            return Task.FromResult(_seals.TryGetValue(attemptId, out StoredSeal? stored) ? stored.Receipt : null);
+            if (!_seals.TryGetValue(attemptId, out byte[]? sealBytes))
+            {
+                return Task.FromResult<SealReceipt?>(null);
+            }
+
+            // As a Blob reader must, it holds only the two documents' bytes: the manifest verifies under the hash of its
+            // own stored bytes, and the seal decodes only when it is the one seal that manifest derives, so a seal whose
+            // stored manifest hash is not that manifest's fails its re-encoding comparison.
+            if (_unreadableManifests.Contains(attemptId) || !_manifests.TryGetValue(attemptId, out Stored<ManifestReceipt>? manifest))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            var named = new ManifestReceipt(attemptId, Hash(manifest.Bytes));
+            EvidenceManifest verified = Decoded(() => EvidenceManifest.Decode(manifest.Bytes, named));
+            CommitSeal seal = Decoded(() => CommitSeal.Decode(sealBytes, verified, named));
+            return Task.FromResult<SealReceipt?>(new SealReceipt(seal, Hash(sealBytes)));
         }
     }
+
+    private static Task HookAsync(Func<Boundary, Task>? hook, Boundary boundary) => hook is null ? Task.CompletedTask : hook(boundary);
+
+    // The facts every ledger record must carry for a 412 to adopt it (IEvidenceWriter's adoption rule for the ledger stream).
+    private static readonly string[] CommonLedgerFacts = ["fingerprint", "callerScopeHash", "grantDigest", "interactionKind"];
+
+    private static bool HasFact(EvidenceRecord record, string name) =>
+        record.Facts.TryGetValue(name, out string? value) && !string.IsNullOrEmpty(value);
 
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
-    private static byte[] Canonical(EvidenceRecord record, bool withTime)
+    // Stored bytes that do not decode under their receipt are invalid evidence, which fails closed, never as absence.
+    private static T Decoded<T>(Func<T> decode)
     {
-        var text = new StringBuilder()
-            .Append(CultureInfo.InvariantCulture, $"record v1\nattempt={record.AttemptId:D}\nstream={record.Stream}\nkey={record.RecordKey}\n")
-            .Append(CultureInfo.InvariantCulture, $"sequence={record.Sequence}\ntransition={record.Transition}\n")
-            .Append(CultureInfo.InvariantCulture, $"target={record.Target.ShardAlias.Value}/{record.Target.Generation}/{record.Target.PlacementEpoch}\n")
-            .Append(CultureInfo.InvariantCulture, $"activation={record.ActivationId:D}\nprev={record.PrevHash}\n");
-        foreach (KeyValuePair<string, string> fact in record.Facts.OrderBy(f => f.Key, StringComparer.Ordinal))
+        try
         {
-            text.Append(CultureInfo.InvariantCulture, $"fact {fact.Key}={fact.Value}\n");
+            return decode();
         }
-
-        if (record.Payload is { } payload)
+        catch (InvalidDataException)
         {
-            text.Append(CultureInfo.InvariantCulture, $"payload {payload.KeyVersion}:{Convert.ToBase64String(payload.Ciphertext)}\n");
+            throw new PlacementUnavailableException();
         }
-
-        if (withTime)
-        {
-            text.Append(CultureInfo.InvariantCulture, $"utc={record.Utc:O}\n");
-        }
-
-        return Encoding.UTF8.GetBytes(text.ToString());
     }
 
-    private static string Canonical(EvidenceManifest manifest)
+    private static EvidenceManifest DecodeManifest(Stored<ManifestReceipt> stored) =>
+        Decoded(() => EvidenceManifest.Decode(stored.Bytes, stored.Receipt));
+
+    private Task<EvidenceReceipt> AppendRecord(EvidenceRecord record, CancellationToken cancellationToken)
     {
-        var text = new StringBuilder()
-            .Append(CultureInfo.InvariantCulture, $"manifest v1\nattempt={manifest.AttemptId:D}\nactivation={manifest.ActivationId:D}\nbinding={manifest.UnitBinding}\n");
-        foreach (ManifestMember member in manifest.Members)
+        cancellationToken.ThrowIfCancellationRequested();
+        byte[] bytes = record.Encode();
+        EvidenceReceipt candidate = EvidenceReceipt.ForRecord(
+            record.AttemptId, record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, Hash(bytes));
+        lock (_gate)
         {
-            text.Append(CultureInfo.InvariantCulture, $"member {member.Receipt.BlobName} {member.Receipt.ContentHash} <- {member.Predecessor?.BlobName ?? "-"} {member.Predecessor?.ContentHash ?? "-"}\n");
-        }
+            Fault? fault = TakeAppendFault(Boundary.Record);
+            if (_records.TryGetValue(candidate.BlobName, out Stored<EvidenceReceipt>? existing))
+            {
+                EvidenceRecord stored = Decoded(() => EvidenceRecord.Decode(existing.Bytes, existing.Receipt));
 
-        foreach (PlacementLockKey key in manifest.AffectedKeys.Keys)
-        {
-            text.Append(CultureInfo.InvariantCulture, $"key {key.Class}:{key.Keyed}:{key.KeyId}\n");
-        }
+                // As production's writer does, a ledger record adopts only when both carry every common ledger fact; the
+                // equal decision then makes them identical. A missing one never adopts (IEvidenceWriter).
+                bool ledgerFactsAdopt = record.Stream != EvidenceStream.Ledger
+                    || CommonLedgerFacts.All(name => HasFact(stored, name) && HasFact(record, name));
+                return EvidenceRecord.CanAdopt(stored, record) && ledgerFactsAdopt
+                    ? Task.FromResult(existing.Receipt)
+                    : throw new PlacementUnavailableException();
+            }
 
-        foreach (ManifestReceipt dependency in manifest.Dependencies)
-        {
-            text.Append(CultureInfo.InvariantCulture, $"dependency {dependency.BlobName} {dependency.ContentHash}\n");
-        }
+            if (fault == Fault.FailBeforeWrite)
+            {
+                throw new PlacementUnavailableException();
+            }
 
-        return text.ToString();
+            _records[candidate.BlobName] = new Stored<EvidenceReceipt>(bytes, candidate);
+            Wrote(Boundary.Record);
+            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
+        }
     }
 
-    // The seal's binding: everything but its time.
-    private static string Canonical(CommitSeal seal)
+    private Task<ManifestReceipt> AppendManifest(EvidenceManifest manifest, CancellationToken cancellationToken)
     {
-        var text = new StringBuilder()
-            .Append(CultureInfo.InvariantCulture, $"seal v1\nmanifest={seal.Manifest.BlobName} {seal.Manifest.ContentHash}\n")
-            .Append(CultureInfo.InvariantCulture, $"range={seal.Range.ActivationId:D} {seal.Range.First} {seal.Range.Count}\n");
-        foreach (EvidenceReceipt mutation in seal.Mutations)
+        cancellationToken.ThrowIfCancellationRequested();
+        byte[] bytes = manifest.Encode();
+        var candidate = new ManifestReceipt(manifest.AttemptId, Hash(bytes));
+        lock (_gate)
         {
-            text.Append(CultureInfo.InvariantCulture, $"mutation {mutation.BlobName} {mutation.ContentHash}\n");
-        }
+            Fault? fault = TakeAppendFault(Boundary.Manifest);
+            if (_manifests.TryGetValue(manifest.AttemptId, out Stored<ManifestReceipt>? existing))
+            {
+                return existing.Bytes.AsSpan().SequenceEqual(bytes) ? Task.FromResult(existing.Receipt) : throw new PlacementUnavailableException();
+            }
 
-        return text.ToString();
+            if (fault == Fault.FailBeforeWrite)
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            _manifests[manifest.AttemptId] = new Stored<ManifestReceipt>(bytes, candidate);
+            Wrote(Boundary.Manifest);
+            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
+        }
     }
+
+    private Task<SealReceipt> AppendSeal(CommitSeal seal, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Guid attempt = seal.Manifest.AttemptId;
+        byte[] bytes = seal.Encode();
+        lock (_gate)
+        {
+            Fault? fault = TakeAppendFault(Boundary.Seal);
+            if (_seals.TryGetValue(attempt, out byte[]? existing))
+            {
+                // The same attempt, manifest and mapping encode to the same bytes: adopt them, so the receipt is the original's.
+                return existing.AsSpan().SequenceEqual(bytes)
+                    ? Task.FromResult(new SealReceipt(seal, Hash(existing)))
+                    : throw new PlacementUnavailableException();
+            }
+
+            if (fault == Fault.FailBeforeWrite)
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            _seals[attempt] = bytes;
+            Wrote(Boundary.Seal);
+            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(new SealReceipt(seal, Hash(bytes)));
+        }
+    }
+
+    private void Wrote(Boundary boundary) => _writes[boundary] = _writes.GetValueOrDefault(boundary) + 1;
 
     private Fault? TakeAppendFault(Boundary boundary) =>
         _faults.TryGetValue(boundary, out Fault fault) && fault is Fault.FailBeforeWrite or Fault.LoseResponse && _faults.Remove(boundary)
@@ -396,9 +388,6 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         }
     }
 
-    private sealed record StoredRecord(EvidenceRecord Record, EvidenceReceipt Receipt, string Decision);
-
-    private sealed record StoredManifest(EvidenceManifest Manifest, ManifestReceipt Receipt, string Canonical);
-
-    private sealed record StoredSeal(SealReceipt Receipt, string Binding, DateTimeOffset Utc);
+    // A durable document: its canonical bytes and the receipt they were written under.
+    private sealed record Stored<TReceipt>(byte[] Bytes, TReceipt Receipt);
 }

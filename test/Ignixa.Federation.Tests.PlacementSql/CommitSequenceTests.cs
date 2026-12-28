@@ -279,11 +279,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
     // 11
     [Fact]
-    public async Task ASealWhoseAppendResponseIsLost_IsAdoptedByTheNextSettlement_WithItsOriginalTime_NotWrittenTwice()
+    public async Task ASealWhoseAppendResponseIsLost_IsAdoptedByTheNextSettlement_WithItsOriginalBytes_NotWrittenTwice()
     {
         await using TestDatabase db = await ActivatedAsync();
-        var clock = new SteppedClock(new DateTimeOffset(2026, 12, 1, 8, 0, 0, TimeSpan.Zero));
-        var store = new DurableEvidenceStore(clock);
+        var store = new DurableEvidenceStore();
         var fixture = new LedgerFixture();
         SqlPlacementUnits units = Units(db, store);
         store.FailNext(Boundary.Seal, Fault.LoseResponse);
@@ -295,15 +294,16 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Seal).ShouldBe(1, "the seal is durable; only its response was lost");
         (await RowsAsync(db)).ShouldBe(UnsealedClaim);
         Guid attempt = (await AttemptsAsync(db)).Single();
-        DateTimeOffset sealedAt = clock.Now;
-        clock.Now = sealedAt.AddHours(1);
+        SealReceipt original = (await store.VerifySealAsync(attempt, Ct)).ShouldNotBeNull();
+        byte[] originalBytes = store.SealBytes(attempt).ShouldNotBeNull();
 
         ClaimRun next = await ClaimAsync(units, Ledger(db, store, units: units), IntentFor(fixture, fixture.Identities));
 
         next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
-        store.Count(Boundary.Seal).ShouldBe(1);
-        store.SealedUtc(attempt).ShouldBe(sealedAt, "adoption keeps the original seal's time");
-        (await SealRowAsync(db, attempt)).ShouldBe((await store.VerifySealAsync(attempt, Ct))!.ContentHash);
+        store.Writes(Boundary.Seal).ShouldBe(1, "settlement adopted the durable seal; it wrote no seal");
+        store.SealBytes(attempt).ShouldBe(originalBytes);
+        (await store.VerifySealAsync(attempt, Ct)).ShouldBe(original);
+        (await SealRowAsync(db, attempt)).ShouldBe(original.ContentHash);
     }
 
     // 12
@@ -537,6 +537,49 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         EvidenceManifest second = (await store.GetManifestAsync(attempts[1], Ct))!.Value.Manifest;
         second.Dependencies.ShouldBe([new ManifestReceipt(attempts[0], first)]);
         (await db.ScalarAsync<Guid>("SELECT [AttemptId] FROM [unit].[ChainHead] WHERE [Sequence] = 2;")).ShouldBe(attempts[1]);
+    }
+
+    // 20b (PR #160)
+    [Fact]
+    public async Task AnAdvanceOnTwoChains_DependsOnExactlyBothPriorManifests_InCanonicalOrder()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        (PlacementLockSet locksA, string keyA, PlacementLockKey headA) = SyntheticChain("synthetic-a");
+        (PlacementLockSet locksB, string keyB, PlacementLockKey headB) = SyntheticChain("synthetic-b");
+        Target target = new LedgerFixture().Target;
+        (await AppendSyntheticAsync(units, locksA, headA, target, keyA, (1, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await AppendSyntheticAsync(units, locksB, headB, target, keyB, (1, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        IReadOnlyList<Guid> priors = await AttemptsAsync(db);
+        var receipts = new List<ManifestReceipt>();
+        foreach (Guid prior in priors)
+        {
+            receipts.Add(new ManifestReceipt(prior, await db.ScalarAsync<string>(
+                "SELECT LOWER(CONVERT(varchar(64), [ManifestContentHash], 2)) FROM [unit].[Attempt] WHERE [AttemptId] = @a;", new SqlParameter("@a", prior))));
+        }
+
+        ManifestReceipt[] expected = EvidenceManifest.CanonicalDependencyOrder(receipts);
+
+        // The unit meets the chain whose prior attempt sorts last first, so its predecessors arrive out of canonical order.
+        var chains = new[] { (Key: keyA, Head: headA, Prior: priors[0]), (Key: keyB, Head: headB, Prior: priors[1]) }
+            .OrderByDescending(c => c.Prior.ToString("D"), StringComparer.Ordinal).ToArray();
+        PlacementUnitOutcome outcome = await units.RunAsync(locksA.Union(locksB), async (unit, token) =>
+        {
+            var drafts = new List<EvidenceDraft>();
+            foreach ((string key, PlacementLockKey head, Guid _) in chains)
+            {
+                unit.RecordChange(new UnitChange(EvidenceStream.Ledger, key, 2, EvidenceTransitions.Dispatched, target, NoFacts, head));
+                drafts.Add(new EvidenceDraft(EvidenceStream.Ledger, key, EvidenceTransitions.Dispatched, target, unit.ActivationId, 2, DateTimeOffset.UtcNow, NoFacts));
+            }
+
+            await unit.CommitAsync(drafts, token);
+            return unit.Outcome;
+        }, Ct);
+
+        outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        Guid advance = (await AttemptsAsync(db))[2];
+        (await store.GetManifestAsync(advance, Ct))!.Value.Manifest.Dependencies.ShouldBe(expected);
     }
 
     // 21
@@ -892,6 +935,31 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await RowsAsync(db)).ShouldBe(SealedClaim);
     }
 
+    // 34 (PR #160): the member cap through the real freeze. A unit with one change more than a manifest has members is
+    // refused when it binds its drafts, before the first append: ArgumentException, rolled back, nothing appended. The
+    // changes share one chain, since a lock set cannot hold a head lock for each of that many chains.
+    [Fact]
+    public async Task AUnitWithMoreChangesThanTheMemberCap_IsRefusedAtFreeze_RollsBack_AndAppendsNothing()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        Target target = new LedgerFixture().Target;
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        (long, string)[] records = [.. Enumerable.Range(1, EvidenceManifest.MaxMembers + 1).Select(s => ((long)s, EvidenceTransitions.Dispatched))];
+
+        await Should.ThrowAsync<ArgumentException>(() => AppendSyntheticAsync(units, locks, headLock, target, recordKey, records));
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Writes(Boundary.Record).ShouldBe(0);
+        store.Writes(Boundary.Manifest).ShouldBe(0);
+        store.Writes(Boundary.Seal).ShouldBe(0);
+
+        // Rolled back, not left open: the same locks are free and the chain still starts at genesis.
+        (await AppendSyntheticAsync(units, locks, headLock, target, recordKey, (1, EvidenceTransitions.Dispatched)))
+            .ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+    }
+
     // Commits a winning claim whose own seal write fails: the attempt is committed and pending, and returned.
     private static async Task<Guid> CommitUnsealedAsync(TestDatabase db, SqlPlacementUnits units, DurableEvidenceStore store, LedgerFixture fixture)
     {
@@ -956,9 +1024,9 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }, Ct);
 
     // A ledger chain no provider writes: its ledger lock and evidence head lock (two keys), its record key and head lock.
-    private static (PlacementLockSet Locks, string RecordKey, PlacementLockKey HeadLock) SyntheticChain()
+    private static (PlacementLockSet Locks, string RecordKey, PlacementLockKey HeadLock) SyntheticChain(string name = "synthetic")
     {
-        var fixture = new LedgerFixture("synthetic");
+        var fixture = new LedgerFixture(name);
         PlacementFrame frame = LedgerFrame(fixture);
         PlacementFrame chain = PlacementFrame.Chain(EvidenceChainKind.Ledger, frame);
         PlacementLockKey head = LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, chain);
@@ -1074,14 +1142,6 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         public PlacementUnitOutcome Outcome { get; set; } = PlacementUnitOutcome.NotFinished;
 
         public Exception? Failure { get; set; }
-    }
-
-    /// <summary>A clock a test moves by hand.</summary>
-    private sealed class SteppedClock(DateTimeOffset start) : TimeProvider
-    {
-        public DateTimeOffset Now { get; set; } = start;
-
-        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     /// <summary>A writer that stores an altered manifest in place of the one it is given, and reports its true receipt.</summary>

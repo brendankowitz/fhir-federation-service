@@ -1,3 +1,4 @@
+using System.Globalization;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
@@ -125,6 +126,27 @@ public sealed class PlacementUnitRunnerTests
 
         thrown.ShouldBeSameAs(failure);
         catalog.Begun.Count.ShouldBe(1);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    // A unit over PlacementLockSet.MaxKeys can never be declared, so the widening is a caller error: no restart, no 503.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Run_RefusesAWideningPastTheKeyCap_AsACallerError_WithoutRestart(bool overflowsOnlyInTheRunner)
+    {
+        var catalog = new FakeCatalog();
+        PlacementLockKey[] identities = [.. Enumerable.Range(0, PlacementLockSet.MaxKeys).Select(i => PlacementLockKey.Parse(
+            PlacementLockKey.FormatVersion, PlacementLockClass.Identity, i.ToString("x64", CultureInfo.InvariantCulture), Placement.KeyId))];
+
+        // The body's own widening overflows when it is built; one built from another set (exactly at the cap) overflows
+        // only when the runner unites it with the set the run holds.
+        await Should.ThrowAsync<ArgumentException>(() =>
+            PlacementUnitRunner.RunAsync<int>(catalog, Initial, (unit, _) => throw (overflowsOnlyInTheRunner
+                ? new PlacementLockWideningRequiredException(PlacementLockSet.Create(identities[1..]), identities[..1])
+                : new PlacementLockWideningRequiredException(unit.Locks, identities)), NoSettle, TestContext.Current.CancellationToken));
+
+        catalog.Begun.ShouldBe([Initial]);
         catalog.Units.ShouldAllBe(u => u.Disposed);
     }
 

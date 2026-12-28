@@ -212,6 +212,34 @@ public sealed class EvidenceRecordTests
         Should.Throw<ArgumentException>(() => Make(facts: tooMany));
     }
 
+    // The v1 fact character set: printable ASCII without '"' or '\', so the canonical bytes hold each fact unescaped.
+    [Theory]
+    [InlineData("\"")]
+    [InlineData("\\")]
+    [InlineData("\u001f")]
+    [InlineData("\u007f")]
+    [InlineData("\n")]
+    [InlineData("\t")]
+    [InlineData("\u00e9")]
+    [InlineData("\u2028")]
+    [InlineData("\ud83d\ude00")]
+    public void Constructor_RejectsAFactKeyOrValueOutsideTheCharacterSet(string character)
+    {
+        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { ["k" + character] = "v" }));
+        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { ["k"] = "v" + character }));
+    }
+
+    [Fact]
+    public void Constructor_AcceptsEveryPrintableAsciiCharacterButQuoteAndBackslash()
+    {
+        string printable = new([.. Enumerable.Range(0x20, 0x7f - 0x20).Select(c => (char)c).Where(c => c is not '"' and not '\\')]);
+
+        EvidenceRecord record = Make(facts: new Dictionary<string, string> { [printable[..64]] = printable, ["empty"] = string.Empty });
+
+        record.Facts[printable[..64]].ShouldBe(printable);
+        record.Facts["empty"].ShouldBeEmpty();
+    }
+
     [Fact]
     public void Constructor_AcceptsFactsAtTheBounds()
     {
@@ -236,7 +264,10 @@ public sealed class EvidenceRecordTests
     [Fact]
     public void FactLimits_AreNotPartOfThePublicApi()
     {
-        typeof(EvidenceRecord).GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance).ShouldBeEmpty();
+        // The record's one public constant is its stored size cap; the fact limits stay internal to the draft.
+        typeof(EvidenceRecord).GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance)
+            .Select(f => f.Name).ShouldBe([nameof(EvidenceRecord.MaxRecordBytes)]);
+        typeof(EvidenceDraft).GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance).ShouldBeEmpty();
     }
 
     [Fact]
