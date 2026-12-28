@@ -6,7 +6,9 @@
 -- with @recoveryId active at phase 1, the approval cleared and GateVersion + 1, in one statement, from an Open or Closed
 -- source row (a restored copy can hold Open). It keeps KeyId, PublishedWatermark, the pins and SealKeyFloor (recovery
 -- inputs that re-pin, the floor raise and reconciliation replace later; Q1, Q3), and records one GateTransition(Rekey)
--- keyed by the caller's @transitionId, carrying the new activation (Q6) and @authorizationDigest as its EvidenceDigest.
+-- keyed by the caller's @transitionId, carrying the new activation (Q6), the replaced activation as its
+-- PredecessorActivationId (unit/0007, so the history keeps the whole lineage) and @authorizationDigest as its
+-- EvidenceDigest.
 -- @authorizationDigest is the SHA-256 of the external authorization document, which binds the old database, the
 -- predecessor activation, the fresh database, the new activation, the recovery id, the transition id and the stable
 -- federation identity. This procedure does not authenticate it: recording a digest proves no authorization. A3.4c
@@ -40,12 +42,14 @@
 --     accepted because the authorization document names the old database and only its digest binds it here;
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Rekey', RecoveryId = @recoveryId, ActivationId =
---     @activationId and EvidenceDigest = @authorizationDigest. Any other recorded row under that id is refused (51049).
+--     @activationId, PredecessorActivationId = @predecessorActivationId and EvidenceDigest = @authorizationDigest. Any
+--     other recorded row under that id is refused (51049).
 --     It is never resolved by GateVersion, and a resolved retry confers no present authority. A row in state (b) whose
 --     transition is not this call's is refused (51048): the result state is reachable only through that transition;
 --   * the expected GateVersion must equal the stored one (51050);
---   * @activationId must be fresh: not the row's PredecessorActivationId and not the ActivationId of any recorded
---     transition (51051). An activation id is never reused;
+--   * @activationId must be fresh (51051): not the row's ActivationId or PredecessorActivationId, and not the
+--     ActivationId or PredecessorActivationId of any recorded transition. Every activation the database has held is in
+--     one of those (unit/0007), the first one of an upgraded pre-gate row included, so an activation id never returns;
 --   * the recovery: @recoveryId continues the active recovery when it is the row's ActiveRecoveryId; otherwise it must
 --     be fresh, recorded in no transition (51053), and then replaces whatever recovery is active (Q2 (b), Addendum 17
 --     section 2). The restored history establishes freshness locally only; before the replacement fixes its cut or
@@ -64,7 +68,8 @@
 --   @transitionId             selects the recorded transition; another one is a new call, refused in state (b)
 --                             (51048), whose result is reachable only through its own transition;
 --   @recoveryId               bound by the recorded transition (RecoveryId), else 51049;
---   @predecessorActivationId  checked against the row's PredecessorActivationId in state (b) (51048);
+--   @predecessorActivationId  checked against the row's PredecessorActivationId in state (b) (51048), and bound by the
+--                             recorded transition (PredecessorActivationId, 51049);
 --   @activationId             checked against the row's ActivationId in state (b) (51048), and bound by the recorded
 --                             transition (ActivationId, 51049);
 --   @expectedGateVersion      deliberately not compared: the recorded GateVersion already fixes the outcome, and a retry
@@ -164,7 +169,9 @@ BEGIN
         DECLARE @recorded bigint = (
             SELECT [GateVersion] FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK)
             WHERE [TransitionId] = @transitionId AND [Kind] = ''Rekey'' AND [RecoveryId] IS NOT NULL AND [RecoveryId] = @recoveryId
-              AND [ActivationId] = @activationId AND [EvidenceDigest] IS NOT NULL AND [EvidenceDigest] = @authorizationDigest);
+              AND [ActivationId] = @activationId
+              AND [PredecessorActivationId] IS NOT NULL AND [PredecessorActivationId] = @predecessorActivationId
+              AND [EvidenceDigest] IS NOT NULL AND [EvidenceDigest] = @authorizationDigest);
         IF @recorded IS NULL
             THROW 51049, N''The transition id is recorded for a different transition.'', 1;
 
@@ -178,8 +185,12 @@ BEGIN
     IF @storedVersion <> @expectedGateVersion
         THROW 51050, N''The gate version is not the expected one.'', 1;
 
-    IF (@storedPredecessor IS NOT NULL AND @storedPredecessor = @activationId)
-       OR EXISTS (SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK) WHERE [ActivationId] = @activationId)
+    IF @storedActivation = @activationId
+       OR (@storedPredecessor IS NOT NULL AND @storedPredecessor = @activationId)
+       OR EXISTS (
+            SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK)
+            WHERE [ActivationId] = @activationId
+               OR ([PredecessorActivationId] IS NOT NULL AND [PredecessorActivationId] = @activationId))
         THROW 51051, N''The activation id has been used before.'', 1;
 
     IF NOT (@activeRecovery IS NOT NULL AND @activeRecovery = @recoveryId)
@@ -203,8 +214,9 @@ BEGIN
         THROW 51055, N''The re-key does not read back.'', 1;
 
     DECLARE @next bigint = @expectedGateVersion + 1;
-    INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest])
-    VALUES (@transitionId, @next, ''Rekey'', @recoveryId, @activationId, @authorizationDigest);
+    INSERT INTO [unit].[GateTransition]
+        ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest], [PredecessorActivationId])
+    VALUES (@transitionId, @next, ''Rekey'', @recoveryId, @activationId, @authorizationDigest, @predecessorActivationId);
 
     IF NOT EXISTS (
         SELECT 1 FROM [unit].[Activation] WITH (READCOMMITTEDLOCK)
@@ -230,6 +242,7 @@ BEGIN
         SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK)
         WHERE [TransitionId] = @transitionId AND [GateVersion] = @next AND [Kind] = ''Rekey''
           AND [RecoveryId] IS NOT NULL AND [RecoveryId] = @recoveryId AND [ActivationId] = @activationId
+          AND [PredecessorActivationId] IS NOT NULL AND [PredecessorActivationId] = @predecessorActivationId
           AND [EvidenceDigest] IS NOT NULL AND [EvidenceDigest] = @authorizationDigest)
         THROW 51055, N''The re-key does not read back.'', 1;
 

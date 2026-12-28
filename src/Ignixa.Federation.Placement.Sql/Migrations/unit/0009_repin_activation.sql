@@ -21,7 +21,7 @@
 --     version. @databaseName is nvarchar(max) and checked by byte length first below;
 --   * @databaseName must equal DB_NAME() (51063) and, when the activation row exists, the row's DatabaseName (51064),
 --     each by byte length and then under Latin1_General_100_BIN2, before a retry is resolved: a restored copy under
---     another name keeps the row and its transitions and is re-keyed (unit/0007) before anything else. A same-name
+--     another name keeps the row and its transitions and is re-keyed (unit/0008) before anything else. A same-name
 --     database on another server is not detected here; reaching the right server is the caller's configuration;
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Repin', RecoveryId = @recoveryId, ActivationId =
