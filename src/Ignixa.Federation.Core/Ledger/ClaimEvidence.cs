@@ -128,7 +128,9 @@ public static class ClaimEvidence
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="federation"/> is empty.</exception>
     /// <exception cref="PlacementUnavailableException">
-    /// The evidence disagrees in any way, or does not open. It carries no detail, so nothing about the evidence leaks.
+    /// The evidence disagrees in any way, or does not open, a protector that cancels its own work included: Rebuild takes no
+    /// token, so no cancellation is the caller's. It carries no detail and no inner exception, so nothing about the
+    /// evidence or the protector leaks.
     /// </exception>
     public static LedgerRecord Rebuild(
         string federation,
@@ -196,8 +198,10 @@ public static class ClaimEvidence
                 version: 0,
                 keys);
         }
-        catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException)
+        catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException or OperationCanceledException)
         {
+            // Rebuild takes no token, so a cancellation here is never the caller's: it is the opener or the key protector
+            // cancelling its own work (a timeout, say), and fails like any other open.
             throw new PlacementUnavailableException();
         }
     }

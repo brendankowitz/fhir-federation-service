@@ -117,6 +117,25 @@ public sealed class ClaimEvidenceRebuildTests
         failure.InnerException.ShouldBeNull();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Rebuild_AnOpenerThatCancelsItsOwnWork_IsRefusedWithoutDetail(bool taskCanceled)
+    {
+        // Rebuild takes no token, so a cancellation while opening is the opener's own (a protector timeout, say): it is
+        // unavailable like any open that fails, and neither its message nor the exception itself leaves.
+        var unit = new ClaimUnit(new LedgerFixture());
+        Inputs inputs = unit.Commit();
+        const string Detail = "protector timed out on key version 1";
+        Exception cancellation = taskCanceled ? new TaskCanceledException(Detail) : new OperationCanceledException(Detail);
+
+        PlacementUnavailableException failure = Should.Throw<PlacementUnavailableException>(
+            () => Rebuild(inputs, new CancellingOpener(unit.Protector, cancellation)));
+
+        failure.InnerException.ShouldBeNull();
+        failure.Message.ShouldNotContain(Detail);
+    }
+
     [Fact]
     public void Rebuild_NullArguments_AreCallerErrors_NotUnavailability()
     {
@@ -327,5 +346,16 @@ public sealed class ClaimEvidenceRebuildTests
             return (bytes, EvidenceReceipt.ForRecord(
                 Attempt, EvidenceStream.Ledger, Convert.FromHexString(draft.RecordKey), draft.Sequence, Convert.ToHexStringLower(SHA256.HashData(bytes))));
         }
+    }
+
+    // An opener that cancels its own work on every open, as a protector that times out does; it seals through the inner one.
+    private sealed class CancellingOpener(IReplayFactProtector inner, Exception cancellation) : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) =>
+            inner.Seal(keyVersion, plaintext, associatedData);
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw cancellation;
     }
 }

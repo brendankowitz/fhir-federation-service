@@ -260,7 +260,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   records, with no SQL, no I/O and no encryption. It checks the seal and membership, genesis, activation, unit binding
   and target, `claimFactsHash`, the canonical admission, both record keys (rebuilt from the image, which gives L), both
   records' common ledger facts and the manifest's lock coverage, then finishes through `LedgerRecord.Restore` at version 0. Any
-  disagreement is a payload-free 503. The claim-facts associated data binds the activation instead of L, because a
+  disagreement is a payload-free 503. So is an opener or key protector that cancels its own work during a rebuild, which
+  takes no token: the cancellation is never the caller's, and it leaves no message or inner exception. The claim-facts
+  associated data binds the activation instead of L, because a
   rebuild cannot know L before opening; the record key fixes L instead. `ClaimFacts.Seal` takes the activation and the
   replay facts whose image it embeds, and `ClaimFacts.Open` takes the activation and returns the claim facts with the
   image. The ledger's derivations (`ClaimEvidence`: frame, record keys, chains, `ClaimLocks`) and `ClaimedFactNames`
