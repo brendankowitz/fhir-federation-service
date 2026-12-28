@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Metrics;
 using System.Security.Cryptography;
 using System.Text;
@@ -47,6 +48,7 @@ internal sealed partial class SigningConfiguration(
     private readonly Channel<bool> _hints = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { SingleReader = true });
     private Counter<long>? _failures;
     private Snapshot? _snapshot;
+    private HttpMessageHandler? _suppliedHandler;
     private long _lastSuccessMilliseconds = long.MinValue;
 
     public long? FreshPublicationTimestamp => GetFreshSnapshot()?.PublishedAt;
@@ -80,29 +82,46 @@ internal sealed partial class SigningConfiguration(
             : HealthCheckResult.Unhealthy("Caller signing configuration is not ready."));
 
     /// <inheritdoc />
+    [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "The host's IMeterFactory owns the meter and disposes it with the host.")]
+    public override Task StartAsync(CancellationToken cancellationToken)
+    {
+        // Everything this service needs from the container is taken here, on the host's start path while the container is
+        // alive: the named options for the backchannel (not in the constructor, which their configuration depends on) and
+        // the host's meter. The refresh loop runs on the thread pool and can first run after a refused startup has disposed
+        // the host, so it never touches the container.
+        _suppliedHandler = getBackchannelHandler();
+        Meter meter = meters.Create(new MeterOptions(FederationTelemetry.Name) { Version = FederationTelemetry.Meter.Version });
+        _failures = meter.CreateCounter<long>(RefreshFailuresName, "{refresh}", "Failed caller signing-key refreshes.");
+        meter.CreateObservableGauge(
+            LastSuccessName, ObserveLastSuccess, "s", "Wall-clock time of the last successful caller signing-key refresh, in Unix seconds.");
+        return base.StartAsync(cancellationToken);
+    }
+
+    /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Only the hosted loop resolves the named options for its backchannel, after DI has constructed this service.
         string baseAddress = authority.AbsoluteUri;
         Uri metadata = new(baseAddress + (baseAddress[^1] == '/' ? "" : "/") + ".well-known/openid-configuration");
-        using HttpMessageHandler handler = CreateBackchannelHandler(getBackchannelHandler());
+        using HttpMessageHandler handler = CreateBackchannelHandler(_suppliedHandler);
         using var client = new HttpClient(handler, disposeHandler: false)
         {
             Timeout = Timeout.InfiniteTimeSpan,
         };
 
-        // The host's IMeterFactory owns this meter and releases it with the host; disposing it here does nothing.
-        using Meter meter = meters.Create(new MeterOptions(FederationTelemetry.Name) { Version = FederationTelemetry.Meter.Version });
-        _failures = meter.CreateCounter<long>(RefreshFailuresName, "{refresh}", "Failed caller signing-key refreshes.");
-        meter.CreateObservableGauge(
-            LastSuccessName, ObserveLastSuccess, "s", "Wall-clock time of the last successful caller signing-key refresh, in Unix seconds.");
-        _failures.Add(0);
-        while (!stoppingToken.IsCancellationRequested)
+        _failures?.Add(0);
+        try
         {
-            _hints.Reader.TryRead(out _);
-            long started = time.GetTimestamp();
-            bool succeeded = await RefreshAsync(client, metadata, started, stoppingToken);
-            await WaitForNextAttemptAsync(started, succeeded, stoppingToken);
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                _hints.Reader.TryRead(out _);
+                long started = time.GetTimestamp();
+                bool succeeded = await RefreshAsync(client, metadata, started, stoppingToken);
+                await WaitForNextAttemptAsync(started, succeeded, stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Stopping, including a host disposed after a refused startup: the loop ends quietly.
         }
     }
 
