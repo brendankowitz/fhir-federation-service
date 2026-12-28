@@ -812,9 +812,16 @@ internal sealed class SqlMutationLedger : IMutationLedger
         {
             return await BoundedEvidenceCall.RunAsync(read, bound, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception failure) when (failure is not (PlacementUnavailableException or OutOfMemoryException))
+        catch (Exception failure) when (failure is not OutOfMemoryException)
         {
+            // The caller's own cancellation first, whatever failed, the store's own 503 included; then an existing 503
+            // passes through unchanged and anything else becomes one.
             cancellationToken.ThrowIfCancellationRequested();
+            if (failure is PlacementUnavailableException)
+            {
+                throw;
+            }
+
             throw new PlacementUnavailableException();
         }
     }
