@@ -94,14 +94,15 @@ public static class ClaimEvidence
     /// attempt and the hash of its canonical bytes; and both record receipts are members of the manifest, so of its
     /// attempt;</item>
     /// <item>each record decodes against its receipt (its hash, path and position) as genesis of its ledger chain with its
-    /// transition, under the manifest's activation; both name the same target; and the ClaimFacts record carries a
+    /// transition, under the manifest's activation, and carries the manifest's unit binding
+    /// (<see cref="EvidenceRecord.UnitBindingFact"/>); both name the same target; and the ClaimFacts record carries a
     /// payload;</item>
     /// <item>the SHA-256 of that payload's canonical bytes is the Claimed record's <c>claimFactsHash</c>;</item>
     /// <item>the payload opens for the ClaimFacts record's record key and activation and the Claimed record's canonical
     /// <c>admissionId</c>, and the claim facts and their replay-fact image decode strictly and agree;</item>
     /// <item>the ledger frame rebuilt from the image, under <paramref name="federation"/>, derives both record keys, so it
     /// is the claim's frame and gives its ledger key L;</item>
-    /// <item>the Claimed record's fingerprint, caller scope hash, grant digest and interaction kind are the image's;</item>
+    /// <item>both records' fingerprint, caller scope hash, grant digest and interaction kind are the image's;</item>
     /// <item>the manifest's affected keys cover every lock the claim writes under (<see cref="ClaimLocks"/>);</item>
     /// <item><see cref="LedgerRecord.Restore"/> accepts the result, which rechecks L, the admission, the identity keys
     /// and that the claim facts belong to the admission and the target.</item>
@@ -175,10 +176,8 @@ public static class ClaimEvidence
             PlacementFrame frame = LedgerFrame(federation, image);
             if (!string.Equals(LedgerRecordKey(keys, frame), claimed.RecordKey, StringComparison.Ordinal)
                 || !string.Equals(ClaimFactsRecordKey(keys, frame), envelope.RecordKey, StringComparison.Ordinal)
-                || !Names(claimed, ClaimedFactNames.Fingerprint, image.Fingerprint)
-                || !Names(claimed, ClaimedFactNames.CallerScopeHash, image.CallerScopeHash)
-                || !Names(claimed, ClaimedFactNames.GrantDigest, image.GrantDigest)
-                || !Names(claimed, ClaimedFactNames.InteractionKind, image.InteractionKind)
+                || !NamesImageFacts(claimed, image)
+                || !NamesImageFacts(envelope, image)
                 || !ClaimLocks(federation, keys, image).All(manifest.AffectedKeys.Covers))
             {
                 throw new PlacementUnavailableException();
@@ -207,7 +206,7 @@ public static class ClaimEvidence
         manifest.Members.Any(member => member.Receipt == receipt);
 
     // One of the claim's records: decoded against its receipt, and genesis of its ledger chain (whose PrevHash is the zero
-    // hash) with the expected transition, under the unit's activation.
+    // hash) with the expected transition, under the unit's activation and carrying the unit's binding.
     private static EvidenceRecord Genesis(ReadOnlySpan<byte> bytes, EvidenceReceipt receipt, string transition, EvidenceManifest manifest)
     {
         EvidenceRecord record = EvidenceRecord.Decode(bytes, receipt);
@@ -215,9 +214,17 @@ public static class ClaimEvidence
             && string.Equals(record.Transition, transition, StringComparison.Ordinal)
             && record.Sequence == 1
             && record.ActivationId == manifest.ActivationId
+            && Names(record, EvidenceRecord.UnitBindingFact, manifest.UnitBinding)
             ? record
             : throw new PlacementUnavailableException();
     }
+
+    // The common ledger facts every ledger record of the claim carries, each the image's.
+    private static bool NamesImageFacts(EvidenceRecord record, LedgerReplayFacts image) =>
+        Names(record, ClaimedFactNames.Fingerprint, image.Fingerprint)
+        && Names(record, ClaimedFactNames.CallerScopeHash, image.CallerScopeHash)
+        && Names(record, ClaimedFactNames.GrantDigest, image.GrantDigest)
+        && Names(record, ClaimedFactNames.InteractionKind, image.InteractionKind);
 
     // A missing fact never agrees.
     private static bool Names(EvidenceRecord record, string name, string expected) =>

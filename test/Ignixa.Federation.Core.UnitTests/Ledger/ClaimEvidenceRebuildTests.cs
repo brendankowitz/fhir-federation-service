@@ -90,6 +90,20 @@ public sealed class ClaimEvidenceRebuildTests
     [InlineData("missing:callerScopeHash")]
     [InlineData("missing:grantDigest")]
     [InlineData("missing:interactionKind")]
+    [InlineData("tampered:unitBinding")]
+    [InlineData("missing:unitBinding")]
+    [InlineData("empty:unitBinding")]
+    [InlineData("claim-facts-tampered:unitBinding")]
+    [InlineData("claim-facts-missing:unitBinding")]
+    [InlineData("claim-facts-empty:unitBinding")]
+    [InlineData("claim-facts-tampered:fingerprint")]
+    [InlineData("claim-facts-tampered:callerScopeHash")]
+    [InlineData("claim-facts-tampered:grantDigest")]
+    [InlineData("claim-facts-tampered:interactionKind")]
+    [InlineData("claim-facts-missing:fingerprint")]
+    [InlineData("claim-facts-missing:callerScopeHash")]
+    [InlineData("claim-facts-missing:grantDigest")]
+    [InlineData("claim-facts-missing:interactionKind")]
     [InlineData("admission-uppercase")]
     [InlineData("admission-without-hyphens")]
     public void Rebuild_EvidenceThatDisagrees_IsRefusedWithoutDetail(string refusal)
@@ -150,6 +164,10 @@ public sealed class ClaimEvidenceRebuildTests
             "lock-missing" => (unit with { DroppedLock = int.Parse(parts[1], CultureInfo.InvariantCulture) }).Commit(),
             "tampered" => (unit with { ClaimedFacts = facts => facts[parts[1]] = Tampered(parts[1], unit.Fixture) }).Commit(),
             "missing" => (unit with { ClaimedFacts = facts => facts.Remove(parts[1]) }).Commit(),
+            "empty" => (unit with { ClaimedFacts = facts => facts[parts[1]] = string.Empty }).Commit(),
+            "claim-facts-tampered" => (unit with { ClaimFactsFacts = facts => facts[parts[1]] = Tampered(parts[1], unit.Fixture) }).Commit(),
+            "claim-facts-missing" => (unit with { ClaimFactsFacts = facts => facts.Remove(parts[1]) }).Commit(),
+            "claim-facts-empty" => (unit with { ClaimFactsFacts = facts => facts[parts[1]] = string.Empty }).Commit(),
             "admission-uppercase" =>
                 (unit with { ClaimedFacts = facts => facts[ClaimedFactNames.AdmissionId] = unit.Fixture.AdmissionId.ToString("D").ToUpperInvariant() }).Commit(),
             "admission-without-hyphens" =>
@@ -219,7 +237,11 @@ public sealed class ClaimEvidenceRebuildTests
 
         public long ClaimedSequence { get; init; } = 1;
 
+        // Changes the Claimed record's facts, unit binding included.
         public Action<Dictionary<string, string>>? ClaimedFacts { get; init; }
+
+        // Changes the ClaimFacts record's facts, unit binding included.
+        public Action<Dictionary<string, string>>? ClaimFactsFacts { get; init; }
 
         // The transition of the record the manifest leaves out.
         public string? OmitMember { get; init; }
@@ -250,14 +272,18 @@ public sealed class ClaimEvidenceRebuildTests
                 [ClaimedFactNames.AdmissionId] = Fixture.AdmissionId.ToString("D"),
                 [ClaimedFactNames.ClaimFactsHash] = hash,
             };
-            ClaimedFacts?.Invoke(claimed);
 
-            // The unit binding covers each change's stream, record key, sequence and transition, never its facts.
+            // The unit binding covers each change's stream, record key, sequence and transition, never its facts, so a
+            // record's facts change after it without touching the receipts, the manifest or the seal.
             EvidenceDraft ClaimFactsDraft(IReadOnlyDictionary<string, string> facts) =>
                 new(EvidenceStream.Ledger, claimFactsKey, EvidenceTransitions.ClaimFacts, ClaimFactsTarget ?? Fixture.Target, recordActivation, 1, Utc, facts, payload);
             EvidenceDraft ClaimedDraft(IReadOnlyDictionary<string, string> facts) =>
                 new(EvidenceStream.Ledger, ledgerKey, EvidenceTransitions.Claimed, ClaimedTarget ?? Fixture.Target, recordActivation, ClaimedSequence, Utc, facts);
             string unitBinding = EvidenceManifest.ComputeUnitBinding([ClaimFactsDraft(common), ClaimedDraft(claimed)]);
+            Dictionary<string, string> envelopeFacts = WithBinding(common, unitBinding);
+            ClaimFactsFacts?.Invoke(envelopeFacts);
+            claimed = WithBinding(claimed, unitBinding);
+            ClaimedFacts?.Invoke(claimed);
 
             // A Claimed record past genesis follows a head another attempt wrote, which the manifest depends on.
             Guid priorAttempt = Guid.NewGuid();
@@ -265,8 +291,8 @@ public sealed class ClaimEvidenceRebuildTests
                 ? null
                 : EvidenceReceipt.ForRecord(priorAttempt, EvidenceStream.Ledger, Convert.FromHexString(ledgerKey), ClaimedSequence - 1, new string('a', 64));
 
-            (byte[] envelopeBytes, EvidenceReceipt envelopeReceipt) = Write(ClaimFactsDraft(WithBinding(common, unitBinding)), null);
-            (byte[] claimedBytes, EvidenceReceipt claimedReceipt) = Write(ClaimedDraft(WithBinding(claimed, unitBinding)), predecessor);
+            (byte[] envelopeBytes, EvidenceReceipt envelopeReceipt) = Write(ClaimFactsDraft(envelopeFacts), null);
+            (byte[] claimedBytes, EvidenceReceipt claimedReceipt) = Write(ClaimedDraft(claimed), predecessor);
 
             var members = new List<ManifestMember>();
             if (OmitMember != EvidenceTransitions.ClaimFacts)
@@ -293,7 +319,7 @@ public sealed class ClaimEvidenceRebuildTests
         }
 
         private static Dictionary<string, string> WithBinding(IReadOnlyDictionary<string, string> facts, string unitBinding) =>
-            new(facts, StringComparer.Ordinal) { ["unitBinding"] = unitBinding };
+            new(facts, StringComparer.Ordinal) { [EvidenceRecord.UnitBindingFact] = unitBinding };
 
         private (byte[] Bytes, EvidenceReceipt Receipt) Write(EvidenceDraft draft, EvidenceReceipt? predecessor)
         {

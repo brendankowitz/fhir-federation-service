@@ -257,9 +257,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
   `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,
   public) restores a `Claimed` update or delete claim from the unit's verified manifest and seal and the claim's two
-  records, with no SQL, no I/O and no encryption. It checks the seal and membership, genesis, activation and target,
-  `claimFactsHash`, the canonical admission, both record keys (rebuilt from the image, which gives L), the common
-  ledger facts and the manifest's lock coverage, then finishes through `LedgerRecord.Restore` at version 0. Any
+  records, with no SQL, no I/O and no encryption. It checks the seal and membership, genesis, activation, unit binding
+  and target, `claimFactsHash`, the canonical admission, both record keys (rebuilt from the image, which gives L), both
+  records' common ledger facts and the manifest's lock coverage, then finishes through `LedgerRecord.Restore` at version 0. Any
   disagreement is a payload-free 503. The claim-facts associated data binds the activation instead of L, because a
   rebuild cannot know L before opening; the record key fixes L instead. `ClaimFacts.Seal` takes the activation and the
   replay facts whose image it embeds, and `ClaimFacts.Open` takes the activation and returns the claim facts with the
