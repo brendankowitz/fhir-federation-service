@@ -522,6 +522,20 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   single-replica preview included. See
   [the ruling](docs/vnext/decisions.md#v4-ruling-control-evidence-and-the-final-v1-freeze-addendum-14-180).
 
+- **Manifest dependency accounting closed, bound retained at 64 (vNext
+  [#181](https://github.com/brendankowitz/fhir-federation-service/issues/181), Astra Addendum 15; docs and tests
+  only).** `docs/vnext/write-placement.md` now states the accounting: a manifest's dependencies are one canonical set
+  in which an attempt counts once however many references reach it, an external predecessor attempt is mandatory but
+  does not count against `MaxReliedOnDependencies` (64), and a producer checks the bound before its first append and
+  refuses an over-bound unit without appending. The catalog reliance exemption is conditional on recovery proving
+  completeness independently ([#193](https://github.com/brendankowitz/fhir-federation-service/issues/193), required
+  before production writes), recovery must not exclude a named dependency, and the control producers' capacity proof
+  is tracked by [#187](https://github.com/brendankowitz/fhir-federation-service/issues/187) before the final freeze.
+  No constant, vector or source change. New tests pin that references to one attempt count once, that predecessor
+  attempts consume no allowance (70 predecessors plus 64 others is accepted, 65 refused, through the constructor and
+  the decoder), that a dependency on the manifest's own attempt is refused, and that recovery refuses to exclude an
+  attempt a sealed unit names as a relied-on dependency.
+
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled
   and its seal verified, and a resolution records that sealed attempt as an evidence dependency. Besides its own

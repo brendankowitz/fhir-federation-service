@@ -105,7 +105,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // report an operation in flight as absent. (It could not claim again: the claim takes UPDLOCK, HOLDLOCK.) A locking
     // read waits for that claim to commit or roll back, bounded by the command timeout (503). The intent is one row by its
     // primary key; its identities are several rows on the prefix of PK_OperationIdentity, sought (FORCESEEK, #178) so the
-    // read waits only on its own L, never on another unit's uncommitted identity rows.
+    // access path touches only its own L's rows, never another unit's uncommitted identity rows. That is the access path
+    // only: SQL Server still chooses the lock granularity, so a page or table lock, or a schema lock, can still wait.
     private const string ReadIntent =
         """
         SELECT [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]

@@ -12,9 +12,11 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// </summary>
 /// <remarks>
 /// The container tests show each read finishes while another transaction holds unrelated rows, but a read that happens to
-/// seek without its hint passes them with the hint removed. These pin every table's hint in each statement's text, and
-/// require every text in the assembly that names one of those tables to be classified: sought, with each table's hint, or
-/// exempt, with the reason it needs no seek. A new or changed statement that nobody classified fails here.
+/// seek without its hint passes them with the hint removed. Two checks close that. The inventory finds NEW statements:
+/// every text in the assembly that names one of those tables must be listed, and every listed one must still exist. The
+/// pinned text covers the listed ones: each lists every table it names, in order, with that table's hint, whether it is
+/// sought or exempt (with the reason it needs no seek), so adding a hint, removing one or naming another table in any
+/// listed statement fails until it is reclassified.
 /// <para>
 /// What is found: every string constant, read from its metadata (no type initializer runs), and every other string
 /// literal in a method body, read from the IL (<c>ldstr</c>): a static field's initializer, a literal built into a
@@ -35,21 +37,22 @@ public sealed partial class SeekHintTests
         .OfType<OpCode>()
         .ToDictionary(code => code.Value);
 
-    // Every text that names a [unit], [placement] or [ledger] table: sought, with every table it names in order and that
-    // table's hint (a catalog statement as the product composes it, enlisted), or exempt, with why it needs no seek.
+    // Every text that names a [unit], [placement] or [ledger] table, with every table it names in order and that table's
+    // hint (a catalog statement as the product composes it, enlisted): sought, or exempt with why it needs no seek. An
+    // exempt text is pinned as closely as a sought one, so changing its tables or hints fails until it is reclassified.
     private static readonly Dictionary<string, Classification> Classified = new(StringComparer.Ordinal)
     {
         // The catalog (enlisted; a standalone read takes no hint, see below).
-        ["SqlPlacementCatalog.CounterBranch"] = Exempt("one row by primary key (Singleton = 1), never hinted: it reads the committed counter as a row version and waits on no lock"),
+        ["SqlPlacementCatalog.CounterBranch"] = Exempt("one row by primary key (Singleton = 1), never hinted: it reads the committed counter as a row version, so it does not wait on another unit's row lock (schema-stability locks still apply)", "CatalogCounter"),
         ["SqlPlacementCatalog.AssignmentBranch"] = Seek($"Assignment {Sought}"),
         ["SqlPlacementCatalog.OwnerProbeBranch"] = Seek($"Assignment {Sought}", $"Identity {Sought}", $"Assignment {Sought}", $"CreatePair {Sought}"),
         ["SqlPlacementCatalog.IdentityBranch"] = Seek($"Identity {Sought}", $"Assignment {Sought}", $"CreatePair {Sought}"),
-        ["SqlPlacementCatalog.IdentityJoins"] = Exempt("a fragment of OwnerProbeBranch and IdentityBranch, checked in both"),
+        ["SqlPlacementCatalog.IdentityJoins"] = Exempt("a fragment of OwnerProbeBranch and IdentityBranch, checked in both", $"Assignment {Sought}", $"CreatePair {Sought}"),
         ["SqlPlacementCatalog.HeadBranch"] = Seek($"ChainHead {Sought}"),
         ["SqlPlacementCatalog.Barrier"] = Seek($"PendingMembership {Sought}", $"Seal {Sought}"),
-        ["SqlPlacementCatalog.InsertAssignment"] = Exempt("a write of the unit's own new row"),
-        ["SqlPlacementCatalog.InsertPair"] = Exempt("a write of the unit's own new rows"),
-        ["SqlPlacementCatalog.UpdateState"] = Exempt("a write of one row by primary key"),
+        ["SqlPlacementCatalog.InsertAssignment"] = Exempt("a write of the unit's own new row", "Assignment"),
+        ["SqlPlacementCatalog.InsertPair"] = Exempt("a write of the unit's own new rows", "Identity", "CreatePair"),
+        ["SqlPlacementCatalog.UpdateState"] = Exempt("a write of one row by primary key", "Identity"),
 
         // The freeze-time read-back (#175).
         ["CatalogReadBack.AssignmentSelect"] = Seek($"Assignment {Sought}"),
@@ -57,32 +60,32 @@ public sealed partial class SeekHintTests
         ["CatalogReadBack.PairSelect"] = Seek($"CreatePair {Sought}"),
 
         // Units.
-        ["SqlPlacementUnits.Fence"] = Exempt("one row by primary key (Singleton = 1), held to the end of the unit (HOLDLOCK, ROWLOCK)"),
+        ["SqlPlacementUnits.Fence"] = Exempt("one row by primary key (Singleton = 1), held to the end of the unit (HOLDLOCK, ROWLOCK)", "Activation HOLDLOCK, ROWLOCK"),
         ["SqlPlacementUnits.LatestAttempt"] = Seek($"Seal {Sought}", $"PendingMembership {Sought}"),
         ["SqlPlacementUnitOfWork.ReadHead"] = Seek("ChainHead READCOMMITTEDLOCK", "Attempt READCOMMITTEDLOCK", $"Receipt {Sought}"),
-        ["SqlPlacementUnitOfWork.InsertAttempt"] = Exempt("the attempt insert procedure's name, not a table"),
-        ["SqlPlacementUnitOfWork.InsertReceipt"] = Exempt("a write of the unit's own new rows"),
-        ["SqlPlacementUnitOfWork.InsertHead"] = Exempt("a write of the unit's own new row"),
-        ["SqlPlacementUnitOfWork.AdvanceHead"] = Exempt("a compare-and-set write of one row by primary key"),
-        ["SqlPlacementUnitOfWork.InsertMembership"] = Exempt("a write of the unit's own new rows"),
-        ["SqlPlacementUnitOfWork.CountWritten"] = Exempt("unhinted, so a row-version read under READ_COMMITTED_SNAPSHOT that waits on no lock; it counts the unit's own rows"),
+        ["SqlPlacementUnitOfWork.InsertAttempt"] = Exempt("the attempt insert procedure's name, not a table", "InsertAttempt"),
+        ["SqlPlacementUnitOfWork.InsertReceipt"] = Exempt("a write of the unit's own new rows", "Receipt"),
+        ["SqlPlacementUnitOfWork.InsertHead"] = Exempt("a write of the unit's own new row", "ChainHead"),
+        ["SqlPlacementUnitOfWork.AdvanceHead"] = Exempt("a compare-and-set write of one row by primary key", "ChainHead"),
+        ["SqlPlacementUnitOfWork.InsertMembership"] = Exempt("a write of the unit's own new rows", "PendingMembership"),
+        ["SqlPlacementUnitOfWork.CountWritten"] = Exempt("unhinted, so a row-version read under READ_COMMITTED_SNAPSHOT: it counts the unit's own rows and does not wait on another unit's row lock (schema-stability locks still apply). A locking hint here would make it the multi-row read this test exists to catch", "Receipt", "PendingMembership"),
         ["SqlAttemptSettler.ReadAttempt"] = Seek("Attempt UPDLOCK, ROWLOCK", $"PendingMembership {Sought}", $"Receipt {Sought}", "Seal READCOMMITTEDLOCK"),
         ["SqlAttemptSettler.ReadPosition"] = Seek($"Receipt {Sought}"),
-        ["SqlAttemptSettler.ReadManifestHash"] = Exempt("one row by primary key (AttemptId)"),
-        ["SqlAttemptSettler.InsertSeal"] = Exempt("a write of one new row"),
+        ["SqlAttemptSettler.ReadManifestHash"] = Exempt("one row by primary key (AttemptId)", "Attempt READCOMMITTEDLOCK"),
+        ["SqlAttemptSettler.InsertSeal"] = Exempt("a write of one new row", "Seal"),
 
         // The ledger.
-        ["SqlMutationLedger.InsertIntent"] = Exempt("a write of one new row; its existence check is one row by primary key (UPDLOCK, HOLDLOCK)"),
+        ["SqlMutationLedger.InsertIntent"] = Exempt("a write of one new row; its existence check is one row by primary key (UPDLOCK, HOLDLOCK)", "Intent", "Intent UPDLOCK, HOLDLOCK"),
         ["SqlMutationLedger.VerifyIdentities"] = Seek($"OperationIdentity {Sought}"),
         ["SqlMutationLedger.LatestLedgerAttempt"] = Seek($"Seal {Sought}", $"PendingMembership {Sought}"),
         ["SqlMutationLedger.ReadClaimReceipts"] = Seek($"Receipt {Sought}"),
         ["SqlMutationLedger.ReadIntent"] = Seek("Intent READCOMMITTEDLOCK", $"OperationIdentity {Sought}"),
         ["SqlMutationLedger: INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey]) VALUES"] =
-            Exempt("a write of the claim's own new rows, built with one VALUES row per identity"),
-        ["SqlEncryptionCounter.Reserve"] = Exempt("one row by primary key (KeyVersion), read and updated"),
+            Exempt("a write of the claim's own new rows, built with one VALUES row per identity", "OperationIdentity"),
+        ["SqlEncryptionCounter.Reserve"] = Exempt("one row by primary key (KeyVersion), read and updated", "EncryptionCounter", "EncryptionCounter"),
     };
 
-    public static TheoryData<string> SoughtStatements => [.. Classified.Where(entry => entry.Value.Tables is not null).Select(entry => entry.Key)];
+    public static TheoryData<string> ClassifiedStatements => [.. Classified.Keys];
 
     [Fact]
     public void EveryTextNamingAUnitPlacementOrLedgerTable_IsClassified()
@@ -91,16 +94,16 @@ public sealed partial class SeekHintTests
 
         found.Keys.Except(Classified.Keys).ShouldBeEmpty("unclassified: each needs its tables' hints, or a reason it needs no seek");
         Classified.Keys.Except(found.Keys).ShouldBeEmpty("classified, but no longer in the assembly");
-        Classified.Values.Where(entry => entry.Tables is null).ShouldAllBe(entry => !string.IsNullOrWhiteSpace(entry.Reason));
+        Classified.Values.Where(entry => entry.Reason is not null).ShouldAllBe(entry => !string.IsNullOrWhiteSpace(entry.Reason));
     }
 
     [Theory]
-    [MemberData(nameof(SoughtStatements))]
-    public void EveryTableASoughtStatementNames_HasItsHint(string statement)
+    [MemberData(nameof(ClassifiedStatements))]
+    public void EveryListedStatement_NamesExactlyItsPinnedTablesAndHints(string statement)
     {
         string text = Found()[statement].Replace("{hint}", SqlPlacementCatalog.TableHint(enlisted: true), StringComparison.Ordinal);
 
-        Tables(text).ShouldBe(Classified[statement].Tables!, statement);
+        Tables(text).ShouldBe(Classified[statement].Tables, statement);
     }
 
     [Fact]
@@ -127,7 +130,7 @@ public sealed partial class SeekHintTests
 
     private static Classification Seek(params string[] tables) => new(tables, null);
 
-    private static Classification Exempt(string reason) => new(null, reason);
+    private static Classification Exempt(string reason, params string[] tables) => new(tables, reason);
 
     // Every text in the assembly that names a [unit], [placement] or [ledger] table: each string constant as "Type.Field",
     // and every other literal in a method body as "OutermostType: its first line".
@@ -206,5 +209,5 @@ public sealed partial class SeekHintTests
     [GeneratedRegex(@"\[(?:unit|placement|ledger)\]\.\[(?<table>\w+)\](?:\s+(?!(?:WITH|WHERE|ON|JOIN|LEFT|ORDER|CROSS|OUTPUT|SET|VALUES)\b)\w+)?(?:\s+WITH\s*\((?<hint>[^)]*)\))?", RegexOptions.CultureInvariant)]
     private static partial Regex TableReference();
 
-    private sealed record Classification(string[]? Tables, string? Reason);
+    private sealed record Classification(string[] Tables, string? Reason);
 }
