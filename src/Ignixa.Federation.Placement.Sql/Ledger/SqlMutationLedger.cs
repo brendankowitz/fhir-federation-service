@@ -230,22 +230,25 @@ internal sealed class SqlMutationLedger : IMutationLedger
                 unit.RecordChange(ClaimChange(intent, sealedClaimFacts.ComputeCiphertextHash()));
             }
         }
-        catch (SqlException sql)
+        catch (SqlException sql) when (!cancellationToken.IsCancellationRequested
+            && sql.Errors.Cast<SqlError>().Any(error => error.Number == SqlPlacementUnits.DeadlockVictimError))
         {
-            if (sql.Errors.Cast<SqlError>().Any(error => error.Number == SqlPlacementUnits.DeadlockVictimError) && !cancellationToken.IsCancellationRequested)
+            unit.MarkDeadlockVictim();
+            throw new PlacementDeadlockVictimException();
+        }
+        catch (Exception failure)
+        {
+            // Every failure dooms the unit. SqlClient's failures and a cancellation that is not the caller's own (a seal
+            // whose protector cancels itself, #151) are the payload-free 503; anything else, a doomed unit's error
+            // included, propagates as it is.
+            unit.Doom();
+            Exception translated = PlacementSqlFailures.Translate(failure, cancellationToken);
+            if (ReferenceEquals(translated, failure))
             {
-                unit.MarkDeadlockVictim();
-                throw new PlacementDeadlockVictimException();
+                throw;
             }
 
-            unit.Doom();
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new PlacementUnavailableException();
-        }
-        catch
-        {
-            unit.Doom();
-            throw;
+            throw translated;
         }
 
         return won;
@@ -470,15 +473,18 @@ internal sealed class SqlMutationLedger : IMutationLedger
             ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, row, cancellationToken).ConfigureAwait(false);
             return Verify(_federation, _keys, ledgerKey, row.Stored, row.Facts, row.Target, claimFacts, row.Identities);
         }
-        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PlacementUnavailableException();
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception failure)
         {
             // Only the caller's own cancellation is cancellation (#151): anything else, a protector cancelling itself while
-            // opening the replay facts or the claim facts included, is the payload-free 503.
-            throw new PlacementUnavailableException();
+            // opening the replay facts or the claim facts included, is the payload-free 503, as is any SqlClient failure,
+            // an exhausted pool or a broken connection's InvalidOperationException included.
+            Exception translated = PlacementSqlFailures.Translate(failure, cancellationToken);
+            if (ReferenceEquals(translated, failure))
+            {
+                throw;
+            }
+
+            throw translated;
         }
     }
 

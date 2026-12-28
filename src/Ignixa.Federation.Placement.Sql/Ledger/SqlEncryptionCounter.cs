@@ -1,6 +1,7 @@
 using System.Data;
 using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
 
 namespace Ignixa.Federation.Placement.Sql.Ledger;
@@ -106,11 +107,17 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
             {
             }
         }
-        catch (Exception failure) when (failure is SqlException or InvalidOperationException)
+        catch (Exception failure)
         {
-            // Never rethrown: a SQL error can quote values. Whether the server counted is unknown, so the block is used.
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new PlacementUnavailableException();
+            // A SQL error is never rethrown as it is, since it can quote values (PlacementSqlFailures). Whether the server
+            // counted is unknown, so the block is used.
+            Exception translated = PlacementSqlFailures.Translate(failure, cancellationToken);
+            if (ReferenceEquals(translated, failure))
+            {
+                throw;
+            }
+
+            throw translated;
         }
 
         return Outcome(granted, durability, current, count);
