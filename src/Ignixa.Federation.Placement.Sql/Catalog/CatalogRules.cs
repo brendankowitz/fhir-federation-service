@@ -108,7 +108,9 @@ internal static class CatalogRules
 
     /// <summary>
     /// The identity-chain transition a legal step records: either exit from quarantine is
-    /// <see cref="EvidenceTransitions.QuarantineCleared"/>, whose facts name the state the identity returns to.
+    /// <see cref="EvidenceTransitions.QuarantineCleared"/>. The spec requires that record to carry operator attribution,
+    /// an audited attestation reference and facts naming the resulting state before catalog commits are enabled; none of
+    /// them is recorded today, since the operator procedure that supplies them does not exist yet.
     /// </summary>
     /// <param name="from">The current state.</param>
     /// <param name="to">The next state.</param>
