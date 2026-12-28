@@ -22,6 +22,25 @@ internal sealed record ContinuationKeyRingTiming(TimeSpan Check, TimeSpan Retry)
     public TimeSpan RecordStuckCeiling { get; init; } = TimeSpan.FromMinutes(10);
 
     /// <summary>
+    /// Gets how long one call to the ring may take: checking its marker, the exposure scan, the write check, taking its
+    /// lock, one key written or revoked, expiring Data Protection's cached ring, one probe. A call that overruns is left
+    /// running and the check ends there, as in a ring outage; no other ring call starts until it returns.
+    /// </summary>
+    public TimeSpan RingCallTimeout { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Gets the most one check spends on the ring. Reading the ring's keys may use all of it that is left, so a slow but
+    /// working share is still read.
+    /// </summary>
+    public TimeSpan RingBudget { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Gets how long a ring call may stay stuck before one replacement call is allowed; never more than two ring calls are
+    /// outstanding.
+    /// </summary>
+    public TimeSpan RingStuckCeiling { get; init; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>
     /// Gets how long one cycle waits for Data Protection to load the current key after its cache is expired. The framework
     /// refreshes in the background and serves its old ring meanwhile, so without this wait every replica would report not
     /// ready at once at each rotation.

@@ -26,6 +26,12 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     /// <summary>Gets a value indicating whether the operator's marker is present.</summary>
     public bool IsProvisioned => File.Exists(System.IO.Path.Combine(Directory.FullName, MarkerFileName));
 
+    /// <summary>
+    /// Gets or sets what is called as a read of the ring lists its files (with <see langword="null"/>) and after each file
+    /// it has read. Production sets none; tests make it wait, to stand in for a share that hangs part-way through a read.
+    /// </summary>
+    internal Action<FileInfo?>? Reading { get; set; }
+
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
@@ -41,12 +47,17 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
         System.Runtime.ExceptionServices.ExceptionDispatchInfo? failed = null;
         try
         {
+            Reading?.Invoke(null);
             foreach (FileInfo file in Directory.EnumerateFiles("*.xml", SearchOption.TopDirectoryOnly))
             {
                 try
                 {
-                    using FileStream stream = file.OpenRead();
-                    elements.Add(XElement.Load(stream));
+                    using (FileStream stream = file.OpenRead())
+                    {
+                        elements.Add(XElement.Load(stream));
+                    }
+
+                    Reading?.Invoke(file);
                 }
                 catch (Exception ex)
                 {

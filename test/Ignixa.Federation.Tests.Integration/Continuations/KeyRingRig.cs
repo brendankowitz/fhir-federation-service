@@ -24,6 +24,10 @@ internal static class KeyRingRig
     /// <summary>A cycle fast enough for a test to watch several passes.</summary>
     public static readonly ContinuationKeyRingTiming Fast = new(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100)) { RecordTimeout = TimeSpan.FromSeconds(2) };
 
+    /// <summary>The shared ring's repository a replica reads through, to hold or slow its reads.</summary>
+    public static ContinuationKeyRingRepository RingRepositoryOf(SearchHost replica) =>
+        (ContinuationKeyRingRepository)replica.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<KeyManagementOptions>>().Value.XmlRepository!;
+
     /// <summary>
     /// Waits until a check that started after this call has completed and left the replica serving the current key: the
     /// ring checked, no lag. <see cref="IssuedUnderAsync"/> can return as soon as Data Protection's own refresh loads a new
@@ -294,6 +298,8 @@ internal static class KeyRingRig
     /// </param>
     /// <param name="frameworkRefreshDelay">Slows only Data Protection's own ring refreshes by this much, as a slow share would.</param>
     /// <param name="afterCycleRead">Runs after each of the key ring cycle's own reads has returned, not Data Protection's.</param>
+    /// <param name="cycleReadStarting">Runs as each of the key ring cycle's own reads starts, before anything holds it.</param>
+    /// <param name="revokesOpen">Holds every key revocation made through this replica (the cycle's re-revocations) until set.</param>
     public static Action<IServiceCollection> GateKeyReads(
         ManualResetEventSlim open,
         Func<bool>? failWrites = null,
@@ -303,11 +309,13 @@ internal static class KeyRingRig
         Func<bool>? failFrameworkRefreshes = null,
         TimeSpan? frameworkRefreshDelay = null,
         Action? afterCycleRead = null,
-        Action<IReadOnlyCollection<IKey>>? afterCycleKeys = null) => services =>
+        Action<IReadOnlyCollection<IKey>>? afterCycleKeys = null,
+        Action? cycleReadStarting = null,
+        ManualResetEventSlim? revokesOpen = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
         services.AddSingleton<IKeyManager>(sp => new GatedKeyManager(
-            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay, afterCycleRead, afterCycleKeys));
+            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay, afterCycleRead, afterCycleKeys, cycleReadStarting, revokesOpen));
     };
 
     /// <summary>
@@ -360,7 +368,9 @@ internal static class KeyRingRig
         Func<bool>? failFrameworkRefreshes,
         TimeSpan? frameworkRefreshDelay,
         Action? afterCycleRead,
-        Action<IReadOnlyCollection<IKey>>? afterCycleKeys) : IKeyManager
+        Action<IReadOnlyCollection<IKey>>? afterCycleKeys,
+        Action? cycleReadStarting,
+        ManualResetEventSlim? revokesOpen) : IKeyManager
     {
         public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate)
         {
@@ -370,6 +380,11 @@ internal static class KeyRingRig
 
         public IReadOnlyCollection<IKey> GetAllKeys()
         {
+            if (cycleReadStarting is not null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                cycleReadStarting();
+            }
+
             open.Wait();
             onRead?.Invoke();
 
@@ -403,7 +418,11 @@ internal static class KeyRingRig
 
         public void RevokeAllKeys(DateTimeOffset revocationDate, string? reason = null) => inner.RevokeAllKeys(revocationDate, reason);
 
-        public void RevokeKey(Guid keyId, string? reason = null) => inner.RevokeKey(keyId, reason);
+        public void RevokeKey(Guid keyId, string? reason = null)
+        {
+            revokesOpen?.Wait();
+            inner.RevokeKey(keyId, reason);
+        }
     }
 }
 
