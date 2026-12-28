@@ -268,7 +268,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 - **Placement SQL: the freeze-time catalog read-back (vNext A3.3c-2b; catalog commits still refused).** At freeze,
   before the create pair match and before any evidence append, a unit reads back every catalog row it wrote. That covers
   assignment inserts, identity rows from reservations and transitions, and create pair rows. It reads on its own
-  transaction under F and K, with `READCOMMITTEDLOCK`, in batches of at most 2,000 keys. Each row must be exactly what
+  transaction under F and K, seeking each row by primary key (`READCOMMITTEDLOCK, FORCESEEK`), in batches of at most
+  2,000 keys. Each row must be exactly what
   the catalog recorded when it wrote, under the keyed ids it already held, so no protector call is added. The recorded
   writes must also be exactly the unit's Placement-stream changes. A trigger that alters a stored row while `OUTPUT`
   still reports its key, a missing, extra or duplicate row, a row written twice in one unit (so reserve-then-transition

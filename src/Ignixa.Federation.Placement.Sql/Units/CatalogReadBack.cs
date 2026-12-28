@@ -22,10 +22,14 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// change either, is outside what the unit can see.
 /// </para>
 /// <para>
-/// <b>Locks.</b> It runs under F and K and before C, on the unit's transaction. Each read is <c>READCOMMITTEDLOCK</c>
-/// alone, never with <c>ROWLOCK</c>: the rows are the unit's own uncommitted writes, under its own K, so it waits on no
-/// other transaction. Batches of at most <see cref="MaxKeysPerBatch"/> keys keep each request under SQL Server's
-/// 2,100-parameter limit; a unit has up to 8,192 members, and K keeps every row still between batches.
+/// <b>Locks.</b> It runs under F and K and before C, on the unit's transaction. Each table is read
+/// <c>WITH (READCOMMITTEDLOCK, FORCESEEK)</c>, never with <c>ROWLOCK</c>: every key is the table's whole primary key, so
+/// the plan seeks each row by key (the <c>VALUES</c> list outer, the table inner) and takes shared locks only on the rows
+/// the unit itself wrote, under its own K. An unhinted plan could scan a small table and wait on another unit's
+/// uncommitted rows while this unit holds its own exclusively, a deadlock between units with disjoint K. Lock escalation
+/// by another, large unit can still make it wait, up to the command timeout, which is then the 503. Batches of at most
+/// <see cref="MaxKeysPerBatch"/> keys keep each request under SQL Server's 2,100-parameter limit; a unit has up to 8,192
+/// members, and K keeps every row still between batches.
 /// </para>
 /// <para>
 /// <b>A row is written at most once per unit.</b> Each stored row is checked against the one write that produced it, so a
@@ -41,15 +45,15 @@ internal static class CatalogReadBack
 
     private const string AssignmentSelect =
         "SELECT a.[PlacementKeyId], a.[PlacementKey], a.[ShardAlias], a.[PlacementEpoch], a.[Version] "
-        + "FROM (VALUES {keys}) n([k]) JOIN [placement].[Assignment] a WITH (READCOMMITTEDLOCK) ON a.[PlacementKeyId] = n.[k];";
+        + "FROM (VALUES {keys}) n([k]) JOIN [placement].[Assignment] a WITH (READCOMMITTEDLOCK, FORCESEEK) ON a.[PlacementKeyId] = n.[k];";
 
     private const string IdentitySelect =
         "SELECT i.[IdentityKeyId], i.[ShardAlias], i.[ResourceType], i.[ResourceId], i.[PlacementKeyId], i.[PlacementEpoch], i.[State], i.[ReservationOwner] "
-        + "FROM (VALUES {keys}) n([k]) JOIN [placement].[Identity] i WITH (READCOMMITTEDLOCK) ON i.[IdentityKeyId] = n.[k];";
+        + "FROM (VALUES {keys}) n([k]) JOIN [placement].[Identity] i WITH (READCOMMITTEDLOCK, FORCESEEK) ON i.[IdentityKeyId] = n.[k];";
 
     private const string PairSelect =
         "SELECT p.[TargetKeyId], p.[SentinelKeyId], p.[ExpectedOwner] "
-        + "FROM (VALUES {keys}) n([k]) JOIN [placement].[CreatePair] p WITH (READCOMMITTEDLOCK) ON p.[TargetKeyId] = n.[k];";
+        + "FROM (VALUES {keys}) n([k]) JOIN [placement].[CreatePair] p WITH (READCOMMITTEDLOCK, FORCESEEK) ON p.[TargetKeyId] = n.[k];";
 
     /// <summary>
     /// Reads back every row <paramref name="recorded"/> wrote, on the unit's transaction, and decides

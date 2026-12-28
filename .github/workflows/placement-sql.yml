@@ -77,7 +77,7 @@ jobs:
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 458
+          --minimum-expected-tests 459
 
       - name: Upload the regenerated schema manifest
         if: failure()
