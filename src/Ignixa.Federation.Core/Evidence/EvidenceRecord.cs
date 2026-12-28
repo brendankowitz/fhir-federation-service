@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 
@@ -73,7 +74,10 @@ public sealed record EvidenceRecord
     /// target, writing activation, predecessor hash and each fact (ordinal). A retry whose time differs is the same
     /// decision, which is why adoption compares fields and never the stored bytes, which hold the time. A payload adopts
     /// only when <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it against the candidate's own ciphertext
-    /// hash: byte-identical, never decrypted. See <see cref="IEvidenceWriter"/>.
+    /// hash: byte-identical, never decrypted. A ledger-stream record adopts only when both records carry each common
+    /// ledger fact non-empty (<see cref="ClaimedFactNames.Fingerprint"/>, <see cref="ClaimedFactNames.CallerScopeHash"/>,
+    /// <see cref="ClaimedFactNames.GrantDigest"/> and <see cref="ClaimedFactNames.InteractionKind"/>): one missing on
+    /// both sides is still never adopted. See <see cref="IEvidenceWriter"/>.
     /// </remarks>
     /// <param name="stored">The record decoded from the blob already at the path.</param>
     /// <param name="candidate">The record being appended.</param>
@@ -92,6 +96,7 @@ public sealed record EvidenceRecord
 
         // Utc is the one field left out: a retry at another time is the same decision.
         return payloadAdopts
+            && (stored.Stream != EvidenceStream.Ledger || (HasCommonLedgerFacts(stored) && HasCommonLedgerFacts(candidate)))
             && stored.AttemptId == candidate.AttemptId
             && string.Equals(stored.PrevHash, candidate.PrevHash, StringComparison.Ordinal)
             && stored.Stream == candidate.Stream
@@ -103,6 +108,15 @@ public sealed record EvidenceRecord
             && stored.Facts.Count == candidate.Facts.Count
             && stored.Facts.All(f => candidate.Facts.TryGetValue(f.Key, out string? value) && string.Equals(f.Value, value, StringComparison.Ordinal));
     }
+
+    private static bool HasCommonLedgerFacts(EvidenceRecord record) =>
+        HasFact(record, ClaimedFactNames.Fingerprint)
+        && HasFact(record, ClaimedFactNames.CallerScopeHash)
+        && HasFact(record, ClaimedFactNames.GrantDigest)
+        && HasFact(record, ClaimedFactNames.InteractionKind);
+
+    private static bool HasFact(EvidenceRecord record, string name) =>
+        record.Facts.TryGetValue(name, out string? value) && value.Length > 0;
 
     /// <summary>Encodes the record as its canonical bytes, whose SHA-256 is its content hash.</summary>
     /// <remarks>

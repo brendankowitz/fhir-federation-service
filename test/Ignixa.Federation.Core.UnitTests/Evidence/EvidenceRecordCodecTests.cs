@@ -305,11 +305,63 @@ public sealed class EvidenceRecordCodecTests
     [Fact]
     public void CanAdopt_AClaimFactsRecord_OnlyWithTheByteIdenticalPayload()
     {
-        EvidenceRecord stored = Decoded(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3)));
+        EvidenceRecord stored = Decoded(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3), CommonLedgerFacts()));
 
-        EvidenceRecord.CanAdopt(stored, ClaimFactsRecord(DateTimeOffset.UnixEpoch.AddMinutes(5), Payload(1, 2, 3))).ShouldBeTrue();
-        EvidenceRecord.CanAdopt(stored, ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 4))).ShouldBeFalse("another ciphertext");
-        EvidenceRecord.CanAdopt(stored, ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(2, [1, 2, 3]))).ShouldBeFalse("another key version");
+        EvidenceRecord.CanAdopt(stored, ClaimFactsRecord(DateTimeOffset.UnixEpoch.AddMinutes(5), Payload(1, 2, 3), CommonLedgerFacts())).ShouldBeTrue();
+        EvidenceRecord.CanAdopt(stored, ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 4), CommonLedgerFacts())).ShouldBeFalse("another ciphertext");
+        EvidenceRecord.CanAdopt(stored, ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(2, [1, 2, 3]), CommonLedgerFacts())).ShouldBeFalse("another key version");
+    }
+
+    [Fact]
+    public void CanAdopt_ALedgerRecordWithEveryCommonFact()
+    {
+        EvidenceRecord stored = Decoded(LedgerRecord(CommonLedgerFacts()));
+
+        EvidenceRecord.CanAdopt(stored, LedgerRecord(CommonLedgerFacts())).ShouldBeTrue();
+    }
+
+    // IEvidenceWriter: for the ledger stream the fingerprint, caller scope, grant digest and interaction kind must be
+    // identical, and a missing one never adopts, even when the other record lacks it the same way.
+    [Theory]
+    [InlineData(ClaimedFactNames.Fingerprint, false)]
+    [InlineData(ClaimedFactNames.Fingerprint, true)]
+    [InlineData(ClaimedFactNames.CallerScopeHash, false)]
+    [InlineData(ClaimedFactNames.CallerScopeHash, true)]
+    [InlineData(ClaimedFactNames.GrantDigest, false)]
+    [InlineData(ClaimedFactNames.GrantDigest, true)]
+    [InlineData(ClaimedFactNames.InteractionKind, false)]
+    [InlineData(ClaimedFactNames.InteractionKind, true)]
+    public void CanAdopt_ALedgerRecordLackingACommonFact_NeverAdopts(string fact, bool empty)
+    {
+        Dictionary<string, string> lacking = CommonLedgerFacts();
+        if (empty)
+        {
+            lacking[fact] = string.Empty;
+        }
+        else
+        {
+            lacking.Remove(fact);
+        }
+
+        EvidenceRecord complete = LedgerRecord(CommonLedgerFacts());
+        EvidenceRecord stored = Decoded(LedgerRecord(lacking));
+
+        EvidenceRecord.CanAdopt(stored, LedgerRecord(lacking)).ShouldBeFalse("both lack it identically");
+        EvidenceRecord.CanAdopt(stored, complete).ShouldBeFalse("the stored record lacks it");
+        EvidenceRecord.CanAdopt(complete, LedgerRecord(lacking)).ShouldBeFalse("the candidate lacks it");
+
+        EvidenceRecord claimFacts = Decoded(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3), lacking));
+        EvidenceRecord.CanAdopt(claimFacts, ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3), lacking))
+            .ShouldBeFalse("a ClaimFacts record is a ledger record too");
+    }
+
+    [Fact]
+    public void CanAdopt_APlacementRecord_NeedsNoCommonLedgerFact()
+    {
+        EvidenceRecord stored = PlacementRecord();
+
+        stored.Facts.Keys.ShouldNotContain(ClaimedFactNames.Fingerprint);
+        EvidenceRecord.CanAdopt(stored, PlacementRecord()).ShouldBeTrue();
     }
 
     [Fact]
@@ -375,10 +427,18 @@ public sealed class EvidenceRecordCodecTests
             attempt ?? Attempt,
             prevHash ?? string.Concat(Enumerable.Repeat("ab", 32)));
 
-    private static EvidenceRecord LedgerRecord() =>
+    private static EvidenceRecord LedgerRecord(Dictionary<string, string>? facts = null) =>
         new EvidenceDraft(
             EvidenceStream.Ledger, LedgerKey, EvidenceTransitions.Claimed, KatTarget, Activation, 1, DateTimeOffset.UnixEpoch,
-            new Dictionary<string, string>()).Bind(Attempt, predecessor: null);
+            facts ?? new Dictionary<string, string>()).Bind(Attempt, predecessor: null);
+
+    private static Dictionary<string, string> CommonLedgerFacts() => new(StringComparer.Ordinal)
+    {
+        [ClaimedFactNames.Fingerprint] = new string('f', 64),
+        [ClaimedFactNames.CallerScopeHash] = new string('c', 64),
+        [ClaimedFactNames.GrantDigest] = new string('9', 64),
+        [ClaimedFactNames.InteractionKind] = "create",
+    };
 
     private static EvidenceRecord ClaimFactsRecord(
         DateTimeOffset utc, ProtectedPayload payload, Dictionary<string, string>? facts = null) =>

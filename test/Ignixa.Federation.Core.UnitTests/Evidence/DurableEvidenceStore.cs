@@ -18,8 +18,7 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// </para>
 /// <para>
 /// Paths are create-only: writing an existing path adopts it only when it is the same decision and returns the
-/// original receipt, keeping the original bytes. A record adopts by <see cref="EvidenceRecord.CanAdopt"/>, and a ledger
-/// record only when both carry every common ledger fact (<see cref="IEvidenceWriter"/>), so a retry
+/// original receipt, keeping the original bytes. A record adopts by <see cref="EvidenceRecord.CanAdopt"/>, so a retry
 /// at another time adopts; a manifest or seal adopts only identical bytes, which a seal of the same decision always
 /// has, since it holds no time. Anything else at that path fails closed. Records are named with
 /// <see cref="EvidenceReceipt.ForRecord"/>, the product's one formatter.
@@ -264,12 +263,6 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
 
     private static Task HookAsync(Func<Boundary, Task>? hook, Boundary boundary) => hook is null ? Task.CompletedTask : hook(boundary);
 
-    // The facts every ledger record must carry for a 412 to adopt it (IEvidenceWriter's adoption rule for the ledger stream).
-    private static readonly string[] CommonLedgerFacts = ["fingerprint", "callerScopeHash", "grantDigest", "interactionKind"];
-
-    private static bool HasFact(EvidenceRecord record, string name) =>
-        record.Facts.TryGetValue(name, out string? value) && !string.IsNullOrEmpty(value);
-
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     // Stored bytes that do not decode under their receipt are invalid evidence, which fails closed, never as absence.
@@ -300,12 +293,7 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
             if (_records.TryGetValue(candidate.BlobName, out Stored<EvidenceReceipt>? existing))
             {
                 EvidenceRecord stored = Decoded(() => EvidenceRecord.Decode(existing.Bytes, existing.Receipt));
-
-                // As production's writer does, a ledger record adopts only when both carry every common ledger fact; the
-                // equal decision then makes them identical. A missing one never adopts (IEvidenceWriter).
-                bool ledgerFactsAdopt = record.Stream != EvidenceStream.Ledger
-                    || CommonLedgerFacts.All(name => HasFact(stored, name) && HasFact(record, name));
-                return EvidenceRecord.CanAdopt(stored, record) && ledgerFactsAdopt
+                return EvidenceRecord.CanAdopt(stored, record)
                     ? Task.FromResult(existing.Receipt)
                     : throw new PlacementUnavailableException();
             }
