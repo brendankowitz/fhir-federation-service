@@ -159,8 +159,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
     /// <summary>
     /// Gets the freeze-time create pair match's result (Addendum 9 R3): <see langword="null"/> until <see cref="CommitAsync"/>
-    /// reaches it, then whether every reserved pair matched a create entry of the unit's winning claims. Both a mismatch and
-    /// the later catalog commit refusal are the same payload-free 503, so this tells which one refused the unit.
+    /// reaches it, then whether the newly reserved pairs equal, as whole pairs (target and epoch, sentinel, key, owner), exactly
+    /// the pairs <see cref="CreateEvidence.PairsOf"/> derives from the unit's winning claims. Both a mismatch and the later catalog
+    /// commit refusal are the same payload-free 503, so this tells which one refused the unit.
     /// </summary>
     internal bool? CreatePairsMatched { get; private set; }
 
@@ -321,9 +322,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _commitStarted = true;
         EvidenceDraft[] frozen = [.. evidence];
 
-        // At freeze, before any evidence append (Addendum 9 R3): every newly reserved create pair matches exactly one create
-        // entry of the claims this unit won, with the owner derived from that claim's ledger key. Anything missing,
-        // ambiguous or differing aborts the unit.
+        // At freeze, before any evidence append (Addendum 9 R3): the newly reserved pairs equal, as whole pairs (target and
+        // epoch, sentinel, key, owner), exactly the pairs CreateEvidence.PairsOf derives from the claims this unit won. A
+        // missing, extra, duplicate or differing pair aborts the unit.
         CreatePairsMatched = CreatePairs.MatchAtFreeze(_winningClaims, _reservedCreates);
         if (!CreatePairsMatched.Value)
         {

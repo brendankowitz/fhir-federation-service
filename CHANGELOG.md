@@ -463,11 +463,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   layout changed in place because evidence format v1 is not frozen: no create claim was ever sealed (the ledger
   refused creates), but an update or delete claim's payload sealed before this change no longer decodes, so reading or
   rebuilding that claim is `503`. Discard pre-release ledger evidence and SQL rather than carry it across. The
-  constructor takes the list as a new last parameter (breaking; only tests call it). The placement key, which can name
-  a resource id, is held only inside the sealed payload. `LedgerIntent.Create`
-  now admits the interaction kind `create` and requires the binding's sentinel to be the placement's, and
-  `ClaimEvidence.Rebuild` refuses a claim with placements (`503`): rebuilding a create from evidence alone is #164's
-  next part. See [Claim facts](docs/vnext/write-placement.md#claim-facts).
+  constructor takes the list as a new last parameter (breaking; only tests call it). The placement key can name a
+  resource such as a patient (`Patient/123`). It is held only inside the sealed, encrypted claim facts payload, which
+  links that patient to the created resource in evidence we keep, so the erasure profile covers it (#157).
+  `LedgerIntent.Create` now admits the interaction kind `create` and requires the binding's sentinel to be the
+  placement's, and `ClaimEvidence.Rebuild` refuses a claim with placements (`503`): rebuilding a create from evidence
+  alone is #164's next part. See [Claim facts](docs/vnext/write-placement.md#claim-facts).
 - **Placement: the freeze-time create match compares the whole pair (#164).** `CreatePairs.MatchAtFreeze` takes the
   unit's winning `LedgerIntent`s instead of their admission bindings, and each reserved pair must equal, in target,
   shard alias, sentinel, placement key, placement epoch and owner, the pair its claim facts' `CreatePair` names

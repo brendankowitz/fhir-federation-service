@@ -858,7 +858,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     private string PlacementKeyed(PlacementKey key) => CreateEvidence.PlacementKeyId(_keys, key);
 
     // An identity row's [IdentityKeyId] is its exact identity's lock keyed id, so a name is a PK_Identity seek.
-    private string IdentityKeyed(QualifiedIdentity identity) => _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity)).Keyed;
+    private string IdentityKeyed(QualifiedIdentity identity) => CreateEvidence.IdentityKeyId(_keys, identity);
 
     private static StoredAssignment AssignmentAt(SqlDataReader reader, int at) => new(
         reader.GetFieldValue<byte[]>(at),

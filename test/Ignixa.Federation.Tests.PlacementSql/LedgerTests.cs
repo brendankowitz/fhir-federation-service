@@ -280,9 +280,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
     /// sees the wrong rows, which is what the check reads; a fresh connection finds neither the intent nor any identity.
     /// </summary>
     /// <remarks>
-    /// Every claimable intent binds exactly one identity until the catalog slice admits a multi-identity claim, so SET
-    /// ROWCOUNT cannot truncate a claim's identity insert yet; the multi-identity SET ROWCOUNT versions of this test and of
-    /// the read below return in the catalog slice.
+    /// Every claimable intent binds exactly one identity until #170 admits a multi-identity claim, so SET ROWCOUNT cannot
+    /// truncate a claim's identity insert yet; the multi-identity SET ROWCOUNT versions of this test and of the read below
+    /// return with #170.
     /// </remarks>
     [Theory]
     [InlineData(
@@ -538,8 +538,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     // A read whose identity rows are not exactly the ones the sealed facts recompute is refused, never returned as a smaller
     // or larger identity set: one row too few (as a truncated read would see) or one too many. The rows are changed after
-    // a committed one-identity claim; the SET ROWCOUNT version of this test returns with multi-identity claims in the
-    // catalog slice.
+    // a committed one-identity claim; the SET ROWCOUNT version of this test returns with #170's multi-identity claims.
     [Theory]
     [InlineData("DELETE FROM [ledger].[OperationIdentity];", 0)]
     [InlineData(
@@ -1760,8 +1759,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         Guid admission = Guid.NewGuid();
         QualifiedIdentity[] frozen = identities ?? fixture.Identities;
 
-        // The fixture's kind is "update", a standalone update that binds one identity. A claim of more is a transaction's,
-        // which no claim admits until the catalog slice.
+        // The fixture's kind is "update", a standalone update that binds one identity. A standalone create is now claimable
+        // too, but it also binds one identity. A claim of more is a transaction's, which no claim admits until #170.
         return LedgerIntent.Create(
             LedgerFixture.Federation,
             new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, frozen),
