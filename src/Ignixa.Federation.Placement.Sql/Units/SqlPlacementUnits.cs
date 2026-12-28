@@ -113,11 +113,8 @@ internal sealed class SqlPlacementUnits
         }
 
         Writer = writer ?? throw new InvalidOperationException(NoEvidenceWriter);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lockTimeout, TimeSpan.Zero);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(lockTimeout, TimeSpan.FromMinutes(10));
-        EvidenceTimeout = evidenceTimeout ?? TimeSpan.FromSeconds(30);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(EvidenceTimeout, TimeSpan.Zero, nameof(evidenceTimeout));
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(EvidenceTimeout, TimeSpan.FromMinutes(10), nameof(evidenceTimeout));
+        PlacementTimeouts.Require(lockTimeout);
+        EvidenceTimeout = PlacementTimeouts.Require(evidenceTimeout ?? TimeSpan.FromSeconds(30), nameof(evidenceTimeout));
 
         // Its own pool: a unit's session settings never reach another component's pooled connection.
         _connectionString = new SqlConnectionStringBuilder(connectionString) { Enlist = false, ApplicationName = "Ignixa placement unit" }.ConnectionString;

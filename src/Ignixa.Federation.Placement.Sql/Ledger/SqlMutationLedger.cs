@@ -124,7 +124,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// bounded.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="keys"/> or <paramref name="evidence"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="evidenceTimeout"/> is not positive.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="evidenceTimeout"/> is not positive or is longer than <see cref="PlacementTimeouts.Max"/>.
+    /// </exception>
     /// <exception cref="InvalidOperationException">No replay fact sealing is configured (<see cref="NoReplayFactSealing"/>).</exception>
     public SqlMutationLedger(
         string connectionString, string federation, IPlacementKeyProtector keys, ReplayFactSealing? sealing, IEvidenceWriter evidence, TimeSpan? evidenceTimeout = null)
@@ -134,8 +136,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
         ArgumentNullException.ThrowIfNull(keys);
         ArgumentNullException.ThrowIfNull(evidence);
         _evidence = evidence;
-        _evidenceTimeout = evidenceTimeout ?? TimeSpan.FromSeconds(30);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_evidenceTimeout, TimeSpan.Zero, nameof(evidenceTimeout));
+        _evidenceTimeout = PlacementTimeouts.Require(evidenceTimeout ?? TimeSpan.FromSeconds(30), nameof(evidenceTimeout));
         // Never enlisted, whatever the string says: a read inside a caller's TransactionScope must not join it, see its
         // uncommitted work or keep it, and any lock taken in it, open across the evidence reads. Never an infinite command
         // timeout: a locking replay read waits on a claim in flight only as long as the command timeout allows.

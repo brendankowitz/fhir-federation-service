@@ -106,15 +106,14 @@ public sealed class ReplayFactSealing
     /// The deadline of one refill, <see cref="DefaultRefillTimeout"/> when omitted: past it the refill fails (503), its
     /// reservation counts as used whenever it answers and never enters memory, and a later taker starts a fresh refill.
     /// </param>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="blockSize"/> is outside its bound, or <paramref name="refillTimeout"/> is not positive.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="blockSize"/> is outside its bound, or <paramref name="refillTimeout"/> is not positive or is longer than <see cref="PlacementTimeouts.Max"/>.</exception>
     public ReplayFactSealing(IReplayFactProtector protector, IEncryptionCounter counter, int blockSize = DefaultBlockSize, TimeSpan? refillTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(protector);
         ArgumentNullException.ThrowIfNull(counter);
         ArgumentOutOfRangeException.ThrowIfLessThan(blockSize, MinBlockSize);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(blockSize, MaxBlockSize);
-        _refillTimeout = refillTimeout ?? DefaultRefillTimeout;
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_refillTimeout, TimeSpan.Zero, nameof(refillTimeout));
+        _refillTimeout = PlacementTimeouts.Require(refillTimeout ?? DefaultRefillTimeout, nameof(refillTimeout));
         _protector = protector;
         _counter = counter;
         _blockSize = blockSize;
