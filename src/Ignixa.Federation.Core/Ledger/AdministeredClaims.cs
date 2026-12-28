@@ -10,8 +10,11 @@ namespace Ignixa.Federation.Core.Ledger;
 /// A census claim is administered, never dispatched. The kind is the one a ledger <see cref="EvidenceTransitions.Claimed"/>
 /// record carries (<see cref="ClaimedFactNames.InteractionKind"/>), so the check reads only the unit's bound drafts:
 /// the facts it reads are the ones sealed into the evidence, and a rebuild can apply the same function to the records
-/// it verified. <see cref="EvidenceDraft"/> already places an Administered at sequence 2 only, and binding puts it
-/// directly after its chain's sequence 1, which on a ledger chain is its Claimed; this check adds the kind.
+/// it verified. <see cref="EvidenceDraft"/> places an Administered at sequence 2 only and binding puts it directly after
+/// its chain's record at sequence 1, but neither checks that record's transition: decode accepts a Dispatched at 1
+/// followed by an Administered at 2. This check supplies the predecessor: an Administered must follow its chain's census
+/// Claimed in the same unit, which at sequence 2 is the record directly before it. A unit rebuild (PR2) reads records
+/// other units wrote, so it must check the predecessor's transition itself, and refuse any record after an Administered.
 /// </remarks>
 public static class AdministeredClaims
 {
@@ -26,8 +29,8 @@ public static class AdministeredClaims
     /// Returns whether the unit's ledger drafts bind census to Administered both ways. Census to Administered: every
     /// in-unit census Claimed is followed, on its own chain, by exactly one Administered and nothing else. Administered
     /// to census: every Administered follows an in-unit census Claimed on its chain. A Claimed that carries no
-    /// interaction kind cannot be classified and fails the unit. Placement drafts and ClaimFacts envelopes are not
-    /// claims; a unit with no census claim and no Administered agrees.
+    /// interaction kind cannot be classified and fails the unit. Placement drafts are not claims; a unit with no census
+    /// claim and no Administered agrees.
     /// </summary>
     /// <param name="drafts">The unit's bound drafts, in manifest order.</param>
     /// <returns><see langword="true"/> when they agree; <see langword="false"/> otherwise, and the unit must abort.</returns>
@@ -39,7 +42,7 @@ public static class AdministeredClaims
         var census = new Dictionary<string, bool>(StringComparer.Ordinal);
         foreach (EvidenceDraft draft in drafts)
         {
-            if (draft.Stream != EvidenceStream.Ledger || draft.Transition == EvidenceTransitions.ClaimFacts)
+            if (draft.Stream != EvidenceStream.Ledger)
             {
                 continue;
             }

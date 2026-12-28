@@ -61,10 +61,13 @@ public static class EvidenceTransitions
     public const string Dispatched = "Dispatched";
 
     /// <summary>
-    /// Ledger: the terminal of a census claim (#169, Addendum 12). A census claim is administered, never dispatched:
-    /// exactly sequence 2 (<see cref="EvidenceDraft"/> refuses any other), directly after its <see cref="Claimed"/>
-    /// in the same unit, and nothing follows it. Freeze binds it to the census interaction kind in both directions
-    /// (<see cref="Ledger.AdministeredClaims.AgreeAtFreeze"/>), and it is not a dispatch state.
+    /// Ledger: the terminal of a census claim (#169, Addendum 12). A census claim is administered, never dispatched.
+    /// <see cref="EvidenceDraft"/> accepts it at sequence 2 only, which does not fix its predecessor's transition; freeze
+    /// (<see cref="Ledger.AdministeredClaims.AgreeAtFreeze"/>) requires it directly after its chain's census
+    /// <see cref="Claimed"/> in the same unit, with nothing after it in that unit. Across units nothing refuses a later
+    /// record at append yet: no provider can continue the chain, since <see cref="Ledger.LedgerRecord.Restore"/> restores
+    /// a <see cref="Claimed"/> head only and <see cref="Placement.DispatchState.Restore"/> refuses this one, and the unit
+    /// rebuild (PR2) must refuse any record after it. It is not a dispatch state.
     /// </summary>
     public const string Administered = "Administered";
 

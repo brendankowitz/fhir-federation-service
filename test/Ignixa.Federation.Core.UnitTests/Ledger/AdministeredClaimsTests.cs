@@ -55,7 +55,7 @@ public sealed class AdministeredClaimsTests
     }
 
     [Fact]
-    public void PlacementDraftsAndClaimFacts_AreNotClaims()
+    public void PlacementDrafts_AreNotClaims()
     {
         EvidenceDraft[] unit =
         [
