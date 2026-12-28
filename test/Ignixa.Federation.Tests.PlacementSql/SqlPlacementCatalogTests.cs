@@ -266,6 +266,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     // InvalidOperationException), opening is a payload-free 503; cancelled by its caller while it waits, it is the
     // caller's cancellation. Nothing is held either way. A SqlClient cancellation while the caller's token is live cannot
     // be produced on demand against a real server; PlacementSqlBoundaryTests proves that it is a 503.
+    // Pools: SqlPlacementUnits rewrites its connection string (Enlist, ApplicationName), so a connection opened on the raw
+    // string is in another pool. Killed and cancelled need no shared pool: their holder blocks the opener through F.
+    // Pool-exhausted must share one: its holder is a unit opened through the opener's own SqlPlacementUnits, whose
+    // string keeps Max Pool Size 1 and Connect Timeout 2 through the rewrite, and once the holder is disposed the same
+    // opening succeeds.
     [Theory]
     [InlineData("killed", false)]
     [InlineData("killed", true)]
@@ -276,21 +281,16 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     public async Task Opening_InterruptedAtItsFence_IsA503_UnlessItsCallerCancelled(string interruption, bool unit)
     {
         await using TestDatabase db = await ActivatedAsync();
-        string pooled = new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 2 }.ConnectionString;
-        SqlPlacementUnits units = Units(db, interruption == "pool-exhausted" ? pooled : null);
+        bool poolExhausted = interruption == "pool-exhausted";
+        SqlPlacementUnits units = Units(
+            db, poolExhausted ? new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 2 }.ConnectionString : null);
         SqlPlacementCatalog catalog = Catalog(units);
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
 
-        // Holds the only pooled connection, or exclusive F, so the opening cannot complete.
-        await using var holder = new SqlConnection(interruption == "pool-exhausted" ? pooled : db.ConnectionString);
-        await holder.OpenAsync(Ct);
-        await using var held = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
-        if (interruption != "pool-exhausted")
-        {
-            await using var fence = new SqlCommand(
-                "SELECT [GateState] FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;", holder, held);
-            await fence.ExecuteScalarAsync(Ct);
-        }
+        // Holds the units' only pooled connection, or exclusive F, so the opening cannot complete.
+        await using SqlPlacementUnitOfWork? poolHolder = poolExhausted ? await units.BeginAsync(TransitionLocks(Target), Ct) : null;
+        await using var holder = new SqlConnection(db.ConnectionString);
+        await using SqlTransaction? held = poolExhausted ? null : await HoldExclusiveFenceAsync(holder);
 
         Task opening = unit
             ? OpenAndDisposeAsync(units, TransitionLocks(Target), cancel.Token)
@@ -311,6 +311,12 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
                 break;
             case "pool-exhausted":
                 (await Should.ThrowAsync<PlacementUnavailableException>(() => opening.WaitAsync(Long, Ct))).InnerException.ShouldBeNull();
+
+                // The refused opening holds nothing: with the holder's connection back in the pool, it succeeds.
+                await poolHolder!.DisposeAsync();
+                await (unit
+                    ? OpenAndDisposeAsync(units, TransitionLocks(Target), Ct)
+                    : catalog.FindIdentityAsync(Target, cancellationToken: Ct)).WaitAsync(Long, Ct);
                 break;
             default:
                 await WaitForRowLockWaitAsync(db, "[unit].[Activation]");
@@ -319,7 +325,20 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
                 break;
         }
 
-        await held.RollbackAsync(Ct);
+        if (held is not null)
+        {
+            await held.RollbackAsync(Ct);
+        }
+
+        static async Task<SqlTransaction> HoldExclusiveFenceAsync(SqlConnection connection)
+        {
+            await connection.OpenAsync(Ct);
+            var transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct);
+            await using var fence = new SqlCommand(
+                "SELECT [GateState] FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;", connection, transaction);
+            await fence.ExecuteScalarAsync(Ct);
+            return transaction;
+        }
 
         static async Task OpenAndDisposeAsync(SqlPlacementUnits opener, PlacementLockSet lockSet, CancellationToken token)
         {
