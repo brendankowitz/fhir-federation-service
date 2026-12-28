@@ -45,6 +45,14 @@ namespace Ignixa.Federation.Core.Evidence;
 /// write-activated), so a change to version 1's shape breaks no stored document. After the freeze, any shape change
 /// ships as version 2.
 /// </para>
+/// <para>
+/// The freeze is split in two (#169). The outer format (envelope, record, manifest, seal and the closed transition set
+/// of <see cref="EvidenceTransitions"/>, <see cref="EvidenceTransitions.Registered"/> and
+/// <see cref="EvidenceTransitions.Administered"/> included) is proposed for freeze after #168, #169 and the
+/// evidence-only unit rebuild. The protected claim-facts plaintext layout, its census and import placement tags 2 and 3
+/// included, has its own version discriminator and freezes only once those codecs exist and the unit rebuild rebuilds
+/// them; until then it stays unfrozen and no production evidence may be written.
+/// </para>
 /// </remarks>
 public static class EvidenceFormat
 {

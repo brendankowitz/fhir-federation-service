@@ -9,6 +9,20 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Census and import placement contract, `Registered`, `Administered` and the evidence sequence rule (#169).** Two
+  evidence transitions join the closed sets: placement `Registered`, a census genesis that enters an identity already on
+  the shard directly as committed with no sentinel (named and decodable; nothing writes it yet), and ledger
+  `Administered`, the census claim's terminal. The census kind and `Administered` go together both ways:
+  `AdministeredClaims.AgreeAtFreeze` refuses, at freeze before any append, a census claim not administered in its own
+  unit and an `Administered` on any other kind (refusal stage `AdministeredAgreement`, `503`); `DispatchState.Restore`
+  refuses `Administered`, so it can never be authorized. `census` and `import` claims stay inadmissible.
+  `EvidenceDraft`, and so the decoder, now refuses placement `Reserved` and `Registered` after sequence 1, placement
+  `Committed`, `Retired`, `Quarantined` and `QuarantineCleared` at sequence 1, and `Administered` anywhere but sequence
+  2; `Assigned` is exempt, because rebalancing moves an assignment on its existing chain. write-placement.md records
+  Addendum 12 (census runs as chunked ledger entries, and the separate census-owner derivation is retired), the tag 2
+  `Register` and tag 3 `ReserveExplicit` bodies with the genesis-coverage and count rules as contract only, and the split
+  freeze: the outer evidence format may freeze first, and the claim-facts plaintext layout only once the census and
+  import codecs exist.
 - **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
   `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
   same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
