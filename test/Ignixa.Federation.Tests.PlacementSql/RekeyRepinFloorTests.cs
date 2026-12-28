@@ -1025,7 +1025,136 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
             recovery, (connection, transaction) => ActivationProcedures.RaiseSealKeyFloorAsync(connection, transaction, FloorArgs(db, Guid.NewGuid(), expected: 3) with { ActivationId = Fresh }))).ShouldBe(4);
     }
 
+    // ---- One argument changed on a retry (each header's retry table) -------------------------------------------------
+
+    // Against a successful re-key followed by a floor raise: every argument changed alone gets the documented outcome,
+    // and an unchanged retry, or one with another expected version or another valid old name, returns the original.
+    [Theory]
+    [InlineData("nothing", 0)]
+    [InlineData("transitionId", RekeyNotTheAuthorizedPair)]
+    [InlineData("recoveryId", RekeyTransitionMismatch)]
+    [InlineData("predecessorActivationId", RekeyNotTheAuthorizedPair)]
+    [InlineData("activationId", RekeyNotTheAuthorizedPair)]
+    [InlineData("expectedGateVersion", 0)]
+    [InlineData("expectedOldDatabaseName", 0)]
+    [InlineData("databaseName", RekeyNotThisDatabase)]
+    [InlineData("authorizationDigest", RekeyTransitionMismatch)]
+    public async Task ARekeyRetry_WithOneArgumentChanged_IsTreatedAsTheHeaderDocuments(string changed, int refusal)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await ReadyAsync(Procedure.Rekey, db);
+        RekeyArguments original = RekeyArgs(db, Guid.NewGuid(), expected: 2);
+        (await RekeyAsync(db, original)).ShouldBe(3);
+        await FloorAsync(db, FloorArgs(db, Guid.NewGuid(), expected: 3) with { ActivationId = Fresh });
+        string before = await RowAsync(db);
+        IReadOnlyList<string> history = await TransitionsAsync(db);
+        RekeyArguments retry = changed switch
+        {
+            "transitionId" => original with { TransitionId = Guid.NewGuid() },
+            "recoveryId" => original with { RecoveryId = RecoveryB },
+            "predecessorActivationId" => original with { PredecessorActivationId = Guid.NewGuid() },
+            "activationId" => original with { ActivationId = Guid.NewGuid() },
+            "expectedGateVersion" => original with { ExpectedGateVersion = 4 },
+            "expectedOldDatabaseName" => original with { ExpectedOldDatabaseName = "another_source" },
+            "databaseName" => original with { DatabaseName = db.Name + " " },
+            "authorizationDigest" => original with { AuthorizationDigest = [.. Enumerable.Repeat((byte)0x5b, 32)] },
+            _ => original,
+        };
+
+        await RetriedAsync(refusal, () => RekeyAsync(db, retry), changed);
+
+        (await RowAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).ShouldBe(history);
+    }
+
+    // Against a successful re-pin followed by a floor raise.
+    [Theory]
+    [InlineData("nothing", 0)]
+    [InlineData("transitionId", RepinVersionMismatch)]
+    [InlineData("activationId", RepinTransitionMismatch)]
+    [InlineData("recoveryId", RepinTransitionMismatch)]
+    [InlineData("expectedGateVersion", 0)]
+    [InlineData("databaseName", RepinNotThisDatabase)]
+    [InlineData("registryVersion", RepinTransitionMismatch)]
+    [InlineData("policyVersion", RepinTransitionMismatch)]
+    [InlineData("topologyGeneration", RepinTransitionMismatch)]
+    public async Task ARepinRetry_WithOneArgumentChanged_IsTreatedAsTheHeaderDocuments(string changed, int refusal)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await ReadyAsync(Procedure.Repin, db);
+        RepinArguments original = RepinArgs(db, Guid.NewGuid(), expected: 2);
+        (await RepinAsync(db, original)).ShouldBe(3);
+        await FloorAsync(db, FloorArgs(db, Guid.NewGuid(), expected: 3));
+        string before = await RowAsync(db);
+        IReadOnlyList<string> history = await TransitionsAsync(db);
+        RepinArguments retry = changed switch
+        {
+            "transitionId" => original with { TransitionId = Guid.NewGuid() },
+            "activationId" => original with { ActivationId = Guid.NewGuid() },
+            "recoveryId" => original with { RecoveryId = RecoveryB },
+            "expectedGateVersion" => original with { ExpectedGateVersion = 4 },
+            "databaseName" => original with { DatabaseName = db.Name + " " },
+            "registryVersion" => original with { RegistryVersion = RegistryTwo },
+            "policyVersion" => original with { PolicyVersion = 2 },
+            "topologyGeneration" => original with { TopologyGeneration = 2 },
+            _ => original,
+        };
+
+        await RetriedAsync(refusal, () => RepinAsync(db, retry), changed);
+
+        (await RowAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).ShouldBe(history);
+    }
+
+    // Against a successful floor raise followed by a re-pin.
+    [Theory]
+    [InlineData("nothing", 0)]
+    [InlineData("transitionId", FloorVersionMismatch)]
+    [InlineData("activationId", FloorTransitionMismatch)]
+    [InlineData("recoveryId", FloorTransitionMismatch)]
+    [InlineData("expectedGateVersion", 0)]
+    [InlineData("databaseName", FloorNotThisDatabase)]
+    [InlineData("sealKeyFloor", FloorTransitionMismatch)]
+    public async Task AFloorRetry_WithOneArgumentChanged_IsTreatedAsTheHeaderDocuments(string changed, int refusal)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await ReadyAsync(Procedure.Floor, db);
+        FloorArguments original = FloorArgs(db, Guid.NewGuid(), expected: 2);
+        (await FloorAsync(db, original)).ShouldBe(3);
+        await RepinAsync(db, RepinArgs(db, Guid.NewGuid(), expected: 3));
+        string before = await RowAsync(db);
+        IReadOnlyList<string> history = await TransitionsAsync(db);
+        FloorArguments retry = changed switch
+        {
+            "transitionId" => original with { TransitionId = Guid.NewGuid() },
+            "activationId" => original with { ActivationId = Guid.NewGuid() },
+            "recoveryId" => original with { RecoveryId = RecoveryB },
+            "expectedGateVersion" => original with { ExpectedGateVersion = 4 },
+            "databaseName" => original with { DatabaseName = db.Name + " " },
+            "sealKeyFloor" => original with { SealKeyFloor = 2 },
+            _ => original,
+        };
+
+        await RetriedAsync(refusal, () => FloorAsync(db, retry), changed);
+
+        (await RowAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).ShouldBe(history);
+    }
+
     // ---- Helpers -----------------------------------------------------------------------------------------------------
+
+    // A retry's documented outcome: the refusal, or (0) the original GateVersion, 3 in every retry theory.
+    private static async Task RetriedAsync(int refusal, Func<Task<long?>> retry, string changed)
+    {
+        if (refusal == 0)
+        {
+            (await retry()).ShouldBe(3, changed);
+        }
+        else
+        {
+            await RefusedAsync(refusal, retry, changed);
+        }
+    }
 
     private static string Hex(byte value) => Convert.ToHexString([.. Enumerable.Repeat(value, 32)]);
 
