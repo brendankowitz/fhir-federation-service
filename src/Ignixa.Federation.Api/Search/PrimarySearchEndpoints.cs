@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using Ignixa.Federation.Api.Diagnostics;
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Budgets;
@@ -95,6 +96,7 @@ internal static class PrimarySearchEndpoints
             services.GetRequiredService<TimeProvider>(),
             () => services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
                 .Get(FederationCallerAuthentication.SchemeName).BackchannelHttpHandler,
+            services.GetRequiredService<IMeterFactory>(),
             services.GetRequiredService<ILogger<SigningConfiguration>>()));
         builder.Services.AddHostedService(services => services.GetRequiredService<SigningConfiguration>());
         builder.Services.AddHealthChecks().AddCheck<SigningConfiguration>(SigningConfiguration.HealthCheckName, tags: ["ready"]);

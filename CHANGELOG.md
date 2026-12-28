@@ -9,6 +9,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Caller signing-key refresh metrics and alerts (#133).** Each replica exports
+  `federation.caller_signing.refresh_failures`, one per failed fetch of the authority's discovery document or JWKS, from
+  zero, and `federation.caller_signing.last_success`, the time of its last successful fetch. `FederationCallerSigningRefreshFailing`
+  tickets when that is over 15 minutes old (firing at about 17), and `FederationCallerSigningKeysExpiring` pages when it
+  is over 40 (at about 42), about 18 minutes before the replica's keys reach their 1-hour maximum age and it refuses every
+  caller. The alerts compare the replica's wall clock with Prometheus's, so the lead time holds only while they agree. The A3a drill bounds the
+  retired-key window at 5 minutes while fetches succeed and the maximum key age at 1 hour while they fail. The 5-minute
+  interval is unchanged.
 - **High-availability drills A2, A3 and A4, and the recovery runbook.** `test/Ignixa.Federation.Tests.Integration/Drills`
   runs, in the normal suite, a lost and restored continuation store, a caller signing-key rotation and discovery
   outage, a continuation key-ring rotation, revocation, backup and restore, and a slow, flaky, down or unauthorised

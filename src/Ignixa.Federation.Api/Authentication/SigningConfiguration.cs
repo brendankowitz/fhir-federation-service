@@ -1,8 +1,10 @@
 using System.Collections.Immutable;
+using System.Diagnostics.Metrics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using Ignixa.Federation.Core.Diagnostics;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
@@ -11,15 +13,27 @@ using Microsoft.IdentityModel.Tokens;
 namespace Ignixa.Federation.Api.Authentication;
 
 /// <summary>Owns signing discovery for one host. Request callers only read the published snapshot or queue a hint.</summary>
+/// <remarks>
+/// Its refresh metrics are on the host's own <c>Ignixa.Federation</c> meter from <see cref="IMeterFactory"/>, so they
+/// describe this host only: a counter of failed refreshes, created at zero when the refresh loop starts, and the wall-clock
+/// time of the last successful one, absent until the first success.
+/// </remarks>
 internal sealed partial class SigningConfiguration(
     Uri authority,
     string issuer,
     TimeProvider time,
     Func<HttpMessageHandler?> getBackchannelHandler,
+    IMeterFactory meters,
     ILogger<SigningConfiguration> logger)
     : BackgroundService, IConfigurationManager<OpenIdConnectConfiguration>, IHealthCheck
 {
     public const string HealthCheckName = "caller-signing";
+
+    /// <summary>The counter of failed signing-key refreshes, untagged.</summary>
+    public const string RefreshFailuresName = "federation.caller_signing.refresh_failures";
+
+    /// <summary>The gauge of the last successful signing-key refresh, in Unix seconds, untagged.</summary>
+    public const string LastSuccessName = "federation.caller_signing.last_success";
 
     // Independent of the request budget: one 10 s attempt, scheduled every 5 min or at most once per 30 s
     // for retries and key-miss hints. An outage never extends the one-hour lifetime of a previous snapshot.
@@ -31,7 +45,9 @@ internal sealed partial class SigningConfiguration(
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private readonly Channel<bool> _hints = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { SingleReader = true });
+    private Counter<long>? _failures;
     private Snapshot? _snapshot;
+    private long _lastSuccessMilliseconds = long.MinValue;
 
     public long? FreshPublicationTimestamp => GetFreshSnapshot()?.PublishedAt;
 
@@ -75,12 +91,27 @@ internal sealed partial class SigningConfiguration(
             Timeout = Timeout.InfiniteTimeSpan,
         };
 
+        // The host's IMeterFactory owns this meter and releases it with the host; disposing it here does nothing.
+        using Meter meter = meters.Create(new MeterOptions(FederationTelemetry.Name) { Version = FederationTelemetry.Meter.Version });
+        _failures = meter.CreateCounter<long>(RefreshFailuresName, "{refresh}", "Failed caller signing-key refreshes.");
+        meter.CreateObservableGauge(
+            LastSuccessName, ObserveLastSuccess, "s", "Wall-clock time of the last successful caller signing-key refresh, in Unix seconds.");
+        _failures.Add(0);
         while (!stoppingToken.IsCancellationRequested)
         {
             _hints.Reader.TryRead(out _);
             long started = time.GetTimestamp();
             bool succeeded = await RefreshAsync(client, metadata, started, stoppingToken);
             await WaitForNextAttemptAsync(started, succeeded, stoppingToken);
+        }
+    }
+
+    private IEnumerable<Measurement<double>> ObserveLastSuccess()
+    {
+        long milliseconds = Volatile.Read(ref _lastSuccessMilliseconds);
+        if (milliseconds != long.MinValue)
+        {
+            yield return new Measurement<double>(milliseconds / 1000.0);
         }
     }
 
@@ -123,6 +154,9 @@ internal sealed partial class SigningConfiguration(
 
             long completed = time.GetTimestamp();
             CheckFetchDeadline(started, completed, cancel);
+            // The success time is stored before the snapshot is published, so whoever observes the new snapshot (readiness, or
+            // a test arming a clock hook) also sees its metric, and the clock read is already done.
+            Volatile.Write(ref _lastSuccessMilliseconds, time.GetUtcNow().ToUnixTimeMilliseconds());
             Volatile.Write(ref _snapshot, new Snapshot(completed, keys));
             return true;
         }
@@ -132,6 +166,7 @@ internal sealed partial class SigningConfiguration(
             stoppingToken.ThrowIfCancellationRequested();
             // Never log an exception from HTTP or parsing: its message can carry a URL, a body or key data.
             LogRefreshFailed(logger);
+            _failures?.Add(1);
             return false;
         }
     }

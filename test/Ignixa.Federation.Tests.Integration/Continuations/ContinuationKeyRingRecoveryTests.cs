@@ -101,24 +101,35 @@ public sealed class ContinuationKeyRingRecoveryTests
         await IssuedUnderAsync(second, replacement);
         (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
-        using (ServiceProvider writer = ring.Writer())
-        {
-            writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
-        }
-
-        // Within one check: each replica runs exactly one check that began after the revocation and is held at the start
-        // of the next, and the very next request there is refused.
+        // Within one check: both replicas are parked at the start of a ring read before the revocation, so the read each
+        // is then let through is the first to see it. That check completes when the next read starts, which is held, and
+        // the very next request there must be refused. The time limit is on the test's own steps; the gates hold until
+        // the explicit release below.
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        bound.CancelAfter(TimeSpan.FromSeconds(60));
         try
         {
             foreach (CheckGate check in checks)
             {
-                check.AllowOneCheck();
+                check.ParkNextRead();
             }
 
+            await Task.WhenAll(checks.Select(c => c.Parked)).WaitAsync(bound.Token);
+            using (ServiceProvider writer = ring.Writer())
+            {
+                writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
+            }
+
+            foreach (CheckGate check in checks)
+            {
+                check.LetTheParkedReadThrough();
+            }
+
+            SearchHost[] replicas = [first, second];
             for (int replica = 0; replica < checks.Length; replica++)
             {
-                await checks[replica].OneCheckCompleted.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                (await new[] { first, second }[replica].FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+                await checks[replica].OneCheckCompleted.WaitAsync(bound.Token);
+                (await replicas[replica].FollowAsync(issued).WaitAsync(bound.Token)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
             }
         }
         finally
@@ -1086,14 +1097,19 @@ public sealed class ContinuationKeyRingRecoveryTests
             throw new NotSupportedException();
     }
 
-    // Lets exactly one of a replica's own ring checks run, then holds the next one at its start. Reads by Data Protection's
-    // refreshes don't count. Each check must read the ring once (no check can take the lock while a peer holds it).
+    // Parks a replica's own ring check at the start of its next read, lets exactly that read through, then holds the next
+    // read, which starts the following check. Reads by Data Protection's refreshes don't count. Each check must read the
+    // ring once (no check can take the lock while a peer holds it). Every hold lasts until Release.
     private sealed class CheckGate : IDisposable
     {
-        private readonly ManualResetEventSlim _held = new(initialState: true);
+        private readonly ManualResetEventSlim _parkedReadGoes = new(initialState: true);
+        private readonly ManualResetEventSlim _nextReadGoes = new(initialState: true);
+        private readonly TaskCompletionSource _parked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _armed;
         private int _reads;
+
+        public Task Parked => _parked.Task;
 
         public Task OneCheckCompleted => _completed.Task;
 
@@ -1104,23 +1120,38 @@ public sealed class ContinuationKeyRingRecoveryTests
                 return;
             }
 
-            // The first read after arming began after the revocation; the second starts the next check, so the first check
-            // has finished. Hold that one until the test has made its request.
-            if (Interlocked.Increment(ref _reads) == 2)
+            int read = Interlocked.Increment(ref _reads);
+            if (read == 1)
+            {
+                _parked.TrySetResult();
+                _parkedReadGoes.Wait();
+            }
+            else if (read == 2)
             {
                 _completed.TrySetResult();
-                _held.Wait(TimeSpan.FromSeconds(60));
+                _nextReadGoes.Wait();
             }
         }
 
-        public void AllowOneCheck()
+        public void ParkNextRead()
         {
-            _held.Reset();
+            _parkedReadGoes.Reset();
+            _nextReadGoes.Reset();
             Volatile.Write(ref _armed, 1);
         }
 
-        public void Release() => _held.Set();
+        public void LetTheParkedReadThrough() => _parkedReadGoes.Set();
 
-        public void Dispose() => _held.Dispose();
+        public void Release()
+        {
+            _parkedReadGoes.Set();
+            _nextReadGoes.Set();
+        }
+
+        public void Dispose()
+        {
+            _parkedReadGoes.Dispose();
+            _nextReadGoes.Dispose();
+        }
     }
 }

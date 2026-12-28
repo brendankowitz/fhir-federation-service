@@ -7,7 +7,9 @@ namespace Ignixa.Federation.Core.Diagnostics;
 /// <summary>
 /// Central OpenTelemetry-compatible instrumentation sources for Ignixa Federation (design spec §14).
 /// Every span and metric emitted by the federation pipeline is created from these two instances so a single
-/// <c>AddSource</c>/<c>AddMeter</c> registration of <see cref="Name"/> captures all of it.
+/// <c>AddSource</c>/<c>AddMeter</c> registration of <see cref="Name"/> captures all of it. The one exception is a
+/// per-host signal, such as the caller-signing refresh metrics: it uses a meter of the same name and version from the
+/// host's <c>IMeterFactory</c>, which the same registration also captures.
 /// </summary>
 public static class FederationTelemetry
 {
