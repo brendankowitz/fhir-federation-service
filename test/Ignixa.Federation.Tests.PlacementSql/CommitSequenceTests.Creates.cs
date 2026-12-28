@@ -20,6 +20,11 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 // lets the create commit.
 public sealed partial class CommitSequenceTests
 {
+    // The one key two creates of different resources share. A resource key places only the resource it names (the claim
+    // facts refuse any other, PlacementGuard.KeyFor), so a key two resources share is a partition key, which places any
+    // resource in its scope.
+    private static readonly PlacementKey SharedCreateKey = PlacementKey.CreatePartition(PlacementScope.Parse("shared-create"));
+
     // a (the create's test 10): the create COMMITs, its seal fails, and the unit is a 503 that is never reported sealed.
     // Settlement then seals the attempt with the range its COMMIT allocated, versions 1 to 3, and RebuildUnit over the
     // evidence alone gives the rows SQL holds: the claim, the key's assignment at epoch 1, version 1, and the pair.
@@ -105,8 +110,8 @@ public sealed partial class CommitSequenceTests
         var store = new DurableEvidenceStore();
         SqlPlacementUnits units = Units(db, store);
         SqlMutationLedger ledger = Ledger(db, store, units: units);
-        var first = new LedgerFixture(suffix: "c1", interactionKind: "create");
-        var second = new LedgerFixture(suffix: "c2", interactionKind: "create", key: first.Key);
+        var first = new LedgerFixture(suffix: "c1", interactionKind: "create", key: SharedCreateKey);
+        var second = new LedgerFixture(suffix: "c2", interactionKind: "create", key: SharedCreateKey);
         long counterBefore = await CounterAsync(db);
 
         ClaimRun[] runs = await Task.WhenAll(
@@ -136,8 +141,8 @@ public sealed partial class CommitSequenceTests
         var store = new DurableEvidenceStore();
         SqlPlacementUnits units = Units(db, store);
         SqlMutationLedger ledger = Ledger(db, store, units: units);
-        var first = new LedgerFixture(suffix: "d1", interactionKind: "create");
-        var second = new LedgerFixture(suffix: "d2", interactionKind: "create", key: first.Key);
+        var first = new LedgerFixture(suffix: "d1", interactionKind: "create", key: SharedCreateKey);
+        var second = new LedgerFixture(suffix: "d2", interactionKind: "create", key: SharedCreateKey);
         long counterBefore = await CounterAsync(db);
         store.FailNext(Boundary.Seal, Fault.FailBeforeWrite);
 

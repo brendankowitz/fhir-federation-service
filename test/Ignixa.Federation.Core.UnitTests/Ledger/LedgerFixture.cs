@@ -21,7 +21,8 @@ internal sealed class LedgerFixture
 
     // The identity's shard is the fixture's alias unless another is given, for a create placed on another shard. The
     // admission, the resource and the sentinel are fresh (the resource by the suffix) unless given, for two claims of one
-    // unit that share one. A create's placement key is its resource's unless given, for two creates under one key.
+    // unit that share one. A create's placement key is its resource's unless given, for two creates under one key, which must
+    // then be a partition key: a resource key places only the resource it names.
     public LedgerFixture(
         string suffix = "1", string interactionKind = InteractionKind, string alias = Alias, Guid? admissionId = null, string? resource = null, SentinelId? sentinel = null,
         PlacementKey? key = null)
