@@ -28,7 +28,7 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// SQL Server behaviour on one container, not Azure SQL failover; the evidence store is a fake standing in for Blob
 /// storage. The COMMIT cuts use <see cref="TdsCommitCutter"/>, a TCP relay, not a product seam.
 /// </remarks>
-public sealed class CommitSequenceTests(SqlServerContainer sql)
+public sealed partial class CommitSequenceTests(SqlServerContainer sql)
 {
     private const string Runtime = "commit_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";

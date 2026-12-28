@@ -306,6 +306,18 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   still reports its key, a missing, extra or duplicate row, a row written twice in one unit (so reserve-then-transition
   is refused), or an unrecorded write rolls the unit back with a payload-free 503 and nothing appended. No migration and
   no grant change. See [write placement](docs/vnext/write-placement.md#a33c-2b-implementation-freeze-time-catalog-read-back-refusal-kept).
+- **Placement SQL: index seeks on the multi-key reads (#178; catalog commits still refused).** The settlement barrier,
+  the catalog's owner probe and identity read, the chain head read's `Receipt` join, the latest-attempt reads (a unit
+  opening, a ledger read), the ledger's claim-receipt read, the ledger's identity reads (a claim's read-back and a replay
+  read) and settlement's membership, receipt and position reads now read `WITH (READCOMMITTEDLOCK, FORCESEEK)`. Unhinted, CI showed the barrier, the `Receipt` join and the
+  claim-receipt read scanning nearly empty tables and waiting on another unit's uncommitted, unrelated rows, which can
+  block or deadlock two units with disjoint keys. A seek by key does not scan unrelated rows; SQL Server still chooses
+  the lock granularity, so page or table locks, or lock escalation, can still make a read wait, up to the command
+  timeout, which is then a 503; nor does an unnamed `FORCESEEK` rule out a seek on a shorter key prefix. Reads of one row
+  by primary key stay unhinted (the catalog's enlisted branches share one hint), and so do standalone catalog reads,
+  which read a snapshot. A unit test requires every statement naming a `[unit]`, `[placement]` or `[ledger]` table to be
+  classified as sought or exempt. No migration and no grant change. See
+  [write placement](docs/vnext/write-placement.md#178-implementation-index-seeks-on-the-multi-key-reads).
 - **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
   `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
   row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same
@@ -500,6 +512,20 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   stages M or E. Production dispatch stays off until then, and Joined is required for every backend send, a
   single-replica preview included. See
   [the ruling](docs/vnext/decisions.md#v4-ruling-control-evidence-and-the-final-v1-freeze-addendum-14-180).
+
+- **Manifest dependency accounting closed, bound retained at 64 (vNext
+  [#181](https://github.com/brendankowitz/fhir-federation-service/issues/181), Astra Addendum 15; docs and tests
+  only).** `docs/vnext/write-placement.md` now states the accounting: a manifest's dependencies are one canonical set
+  in which an attempt counts once however many references reach it, an external predecessor attempt is mandatory but
+  does not count against `MaxReliedOnDependencies` (64), and a producer checks the bound before its first append and
+  refuses an over-bound unit without appending. The catalog reliance exemption is conditional on recovery proving
+  completeness independently ([#193](https://github.com/brendankowitz/fhir-federation-service/issues/193), required
+  before production writes), recovery must not exclude a named dependency, and the control producers' capacity proof
+  is tracked by [#187](https://github.com/brendankowitz/fhir-federation-service/issues/187) before the final freeze.
+  No constant, vector or source change. New tests pin that references to one attempt count once, that predecessor
+  attempts consume no allowance (70 predecessors plus 64 others is accepted, 65 refused, through the constructor and
+  the decoder), that a dependency on the manifest's own attempt is refused, and that recovery refuses to exclude an
+  attempt a sealed unit names as a relied-on dependency.
 
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled
