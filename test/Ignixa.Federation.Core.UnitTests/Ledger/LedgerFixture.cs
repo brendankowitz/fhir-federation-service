@@ -19,14 +19,15 @@ internal sealed class LedgerFixture
     public const string InteractionKind = "update";
     public const string Alias = "k7q2";
 
-    public LedgerFixture(string suffix = "1", string interactionKind = InteractionKind)
+    // The identity's shard is the fixture's alias unless another is given, for a create placed on another shard.
+    public LedgerFixture(string suffix = "1", string interactionKind = InteractionKind, string alias = Alias)
     {
         Interaction = interactionKind;
         RawIdempotencyKey = $"raw-idempotency-key-5d0c-{suffix}";
         StableCaller = $"caller-oid-8b14-{suffix}";
         ResourceIdText = $"resource-id-3e71-{suffix}";
         Body = $$"""{"resourceType":"Patient","id":"{{ResourceIdText}}","name":[{"family":"Body-Marker-{{suffix}}"}]}""";
-        Identities = [new QualifiedIdentity(ShardAlias.Parse(Alias), ResourceType.Parse("Patient"), ResourceId.Parse(ResourceIdText))];
+        Identities = [new QualifiedIdentity(ShardAlias.Parse(alias), ResourceType.Parse("Patient"), ResourceId.Parse(ResourceIdText))];
         Token = Keys.ProtectIdempotencyKey(Encoding.UTF8.GetBytes(RawIdempotencyKey));
         LedgerKey = Keys.ProtectLedgerLookup(PlacementFrame.Ledger(Federation, StableCaller, Interaction, Token));
         Fingerprint = Keys.ProtectFingerprint(Encoding.UTF8.GetBytes(Body));
