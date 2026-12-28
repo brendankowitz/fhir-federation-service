@@ -46,6 +46,8 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
     private readonly List<Socket> _sockets = [];
     private readonly CancellationTokenSource _stop = new();
     private readonly TaskCompletionSource _cut = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _rowConsumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _rowConsumedBeforeTheCut;
     private volatile bool _armed;
     private volatile TdsRequest? _cutRequest;
     private Task? _accepting;
@@ -80,6 +82,16 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
         /// unknown (a statement can send its OUTPUT rows before it commits). Arm only while the connection is idle.
         /// </summary>
         AfterNextReplyStarts,
+
+        /// <summary>
+        /// Forward the next whole request, withhold its reply until its last packet (so an autocommitted statement in it
+        /// committed), then deliver only the reply up to the end of its first <c>ROW</c> token, as one packet without the
+        /// end-of-message bit, and drop both sides: the client reads that row (an <c>OUTPUT</c> row) and loses the rest.
+        /// The reply's first packet must hold that row. The drop waits for the client to report, through
+        /// <see cref="OutputRowReadAsync"/>, that it read the row (at most ten seconds; <see cref="RowConsumedBeforeTheCut"/>
+        /// says whether it did), so the cut always falls after the row was consumed. Arm only while the connection is idle.
+        /// </summary>
+        AfterTheFirstRowOfTheNextReply,
     }
 
     /// <summary>
@@ -117,6 +129,28 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
 
     /// <summary>Starts watching the connections already open, and only those. Call only while the relayed connection is idle.</summary>
     public void Arm() => _armed = true;
+
+    /// <summary>
+    /// Whether, in <see cref="CutMode.AfterTheFirstRowOfTheNextReply"/>, the client reported reading the row before the
+    /// relay dropped the connection. False when it never did within ten seconds: the cut then tested nothing about the row.
+    /// </summary>
+    public bool RowConsumedBeforeTheCut => _rowConsumedBeforeTheCut;
+
+    /// <summary>
+    /// The handshake a client calls right after reading the row of <see cref="CutMode.AfterTheFirstRowOfTheNextReply"/>
+    /// (as <c>SqlEncryptionCounter.AfterOutputRowRead</c>): once armed, it lets the relay drop the connection and completes
+    /// with <see cref="Cut"/>, so the client reads on only after the cut. Before arming, it does nothing.
+    /// </summary>
+    public Task OutputRowReadAsync()
+    {
+        if (!_armed)
+        {
+            return Task.CompletedTask;
+        }
+
+        _rowConsumed.TrySetResult();
+        return Cut;
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -199,7 +233,7 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
                     {
                         // The request under test has gone; anything after it (an attention, say) passes.
                     }
-                    else if (_mode is CutMode.AfterNextReplyCompletes or CutMode.AfterNextReplyStarts)
+                    else if (_mode is CutMode.AfterNextReplyCompletes or CutMode.AfterNextReplyStarts or CutMode.AfterTheFirstRowOfTheNextReply)
                     {
                         // The next SQL batch or RPC, whole: on its last packet (end-of-message status bit), its reply is
                         // what is dropped. Any other request passes with its reply.
@@ -272,12 +306,74 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
                     CloseAll();
                     return;
                 }
+
+                if (_mode == CutMode.AfterTheFirstRowOfTheNextReply && EndsAReply(withheld, buffer.AsSpan(0, read)))
+                {
+                    await SendAllAsync(client, UpToTheFirstRow([.. withheld]));
+
+                    // The handshake: drop only once the client has read the row. A client that never reads it leaves
+                    // RowConsumedBeforeTheCut false, and the test fails on that rather than pass on an earlier failure.
+                    try
+                    {
+                        await _rowConsumed.Task.WaitAsync(TimeSpan.FromSeconds(10), _stop.Token);
+                        _rowConsumedBeforeTheCut = true;
+                    }
+                    catch (TimeoutException)
+                    {
+                        _rowConsumedBeforeTheCut = false;
+                    }
+
+                    _cut.TrySetResult();
+                    CloseAll();
+                    return;
+                }
             }
         }
         catch (Exception failure) when (failure is SocketException or OperationCanceledException or ObjectDisposedException)
         {
             // The cut, or the end of the test.
         }
+    }
+
+    // The reply's first packet, cut after the end of its first ROW token and re-framed without the end-of-message bit. The
+    // tokens before it are the few a reservation's reply starts with: ENVCHANGE, DONE/DONEPROC/DONEINPROC, COLMETADATA of
+    // one bigint column (with or without an empty CEK table) and the ROW itself.
+    private static byte[] UpToTheFirstRow(byte[] reply)
+    {
+        int length = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(2, 2));
+        int i = HeaderLength;
+        while (i < length)
+        {
+            switch (reply[i])
+            {
+                case 0xE3:
+                    i += 3 + BinaryPrimitives.ReadUInt16LittleEndian(reply.AsSpan(i + 1, 2));
+                    break;
+                case 0xFD or 0xFE or 0xFF:
+                    i += 13;
+                    break;
+                case 0x81:
+                    // Count 1, optionally an empty CEK table (2 bytes), then user type (4), flags (2), INT8 (0x7F), name.
+                    int column = reply[i + 3 + 6] == 0x7F ? i + 3 : i + 5;
+                    if (BinaryPrimitives.ReadUInt16LittleEndian(reply.AsSpan(i + 1, 2)) != 1 || reply[column + 6] != 0x7F)
+                    {
+                        throw new InvalidOperationException("The reply's metadata is not one bigint column.");
+                    }
+
+                    i = column + 8 + (reply[column + 7] * 2);
+                    break;
+                case 0xD1:
+                    int end = i + 1 + 8;
+                    byte[] cut = reply[..end];
+                    cut[1] = 0;
+                    BinaryPrimitives.WriteUInt16BigEndian(cut.AsSpan(2, 2), (ushort)end);
+                    return cut;
+                default:
+                    throw new InvalidOperationException($"Unexpected token 0x{reply[i]:x2} before the first row.");
+            }
+        }
+
+        throw new InvalidOperationException("The reply's first packet holds no row.");
     }
 
     // Appends reply bytes to the withheld ones and reports whether a whole packet with the end-of-message status bit has

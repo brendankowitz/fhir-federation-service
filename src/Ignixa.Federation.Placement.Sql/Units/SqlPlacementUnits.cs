@@ -90,8 +90,10 @@ internal sealed class SqlPlacementUnits
     /// <param name="lockTimeout">How long one lock request (F or a K lock) may wait; sub-millisecond parts round up.</param>
     /// <param name="writer">The evidence writer; required.</param>
     /// <param name="evidenceTimeout">
-    /// The bound on each evidence store call made while SQL locks are held; 30 seconds when omitted. A call that has not
-    /// finished by then is abandoned and the unit rolls back (503), so a hung store never holds F or K.
+    /// The bound on each evidence store call made while SQL locks are held; 30 seconds when omitted. A call whose task has
+    /// not finished by then is abandoned and the unit rolls back (503), so a hung store never holds F or K. It bounds only
+    /// the task the store returns; a store that blocks before returning it breaks the <see cref="IEvidenceWriter"/>
+    /// contract and is not bounded.
     /// </param>
     /// <exception cref="ArgumentException">An argument is empty, or the activation is <see cref="Guid.Empty"/>.</exception>
     /// <exception cref="InvalidOperationException">No evidence writer is configured (<see cref="NoEvidenceWriter"/>).</exception>
@@ -111,11 +113,8 @@ internal sealed class SqlPlacementUnits
         }
 
         Writer = writer ?? throw new InvalidOperationException(NoEvidenceWriter);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lockTimeout, TimeSpan.Zero);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(lockTimeout, TimeSpan.FromMinutes(10));
-        EvidenceTimeout = evidenceTimeout ?? TimeSpan.FromSeconds(30);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(EvidenceTimeout, TimeSpan.Zero, nameof(evidenceTimeout));
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(EvidenceTimeout, TimeSpan.FromMinutes(10), nameof(evidenceTimeout));
+        PlacementTimeouts.Require(lockTimeout);
+        EvidenceTimeout = PlacementTimeouts.Require(evidenceTimeout ?? TimeSpan.FromSeconds(30), nameof(evidenceTimeout));
 
         // Its own pool: a unit's session settings never reach another component's pooled connection.
         _connectionString = new SqlConnectionStringBuilder(connectionString) { Enlist = false, ApplicationName = "Ignixa placement unit" }.ConnectionString;
@@ -146,7 +145,8 @@ internal sealed class SqlPlacementUnits
 
     /// <summary>
     /// Runs one evidence store call bounded by <see cref="EvidenceTimeout"/>. A call still running then is abandoned,
-    /// whether or not the store honours cancellation, and reported as <see cref="PlacementUnavailableException"/>; the
+    /// whether or not the store honours cancellation, and reported as <see cref="PlacementUnavailableException"/>. Only a
+    /// returned task is bounded (see <see cref="IEvidenceWriter"/>); the
     /// caller's own cancellation propagates as <see cref="OperationCanceledException"/>.
     /// </summary>
     internal async Task<T> BoundedAsync<T>(Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken)

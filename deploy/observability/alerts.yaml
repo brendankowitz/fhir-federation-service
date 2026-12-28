@@ -250,9 +250,14 @@ groups:
 
       # A refill refused because the key version reached 2^28 (limit), has no provisioned counter row (missing), or the
       # database forces delayed durability (durability, #141): every ledger write sealed under that version fails with 503
-      # until a new, provisioned version is current, or, for durability, until DELAYED_DURABILITY is DISABLED or ALLOWED
-      # again. While it was FORCED, acknowledged commits may not have been durable: treat it as a possible loss of counter
-      # commits and apply the retirement rule below to every version in use meanwhile. After a restore
+      # until a new, provisioned version is current. For durability, in this order: stop ledger writes on every replica and
+      # let running units finish (leave FORCED on until then: meanwhile the fence refuses writes); set DELAYED_DURABILITY
+      # back to DISABLED or ALLOWED; provision a fresh version, make it current everywhere and retire every version that
+      # could have sealed while it was FORCED (acknowledged commits may not have been durable: a possible loss of counter
+      # commits, the retirement rule below); only then start writes again. If a crash or failover occurred while FORCED
+      # was on and that loss cannot be ruled out, acknowledged ledger and unit commits may be missing from SQL and key
+      # rotation restores none of them: keep the gate closed, run suspected-placement-loss recovery (fencing and
+      # reconciliation, A3.4c), retire the keys, then reopen the gate; until A3.4c exists, writes stay off. After a restore
       # or any actual or suspected loss of counter commits, a lossy failover included, missing can mean a row provisioned
       # after the last point the counter is known to be durable (the backup, or the new primary's last commit): retire
       # every version that could have sealed anything between that point and the recovery, whether or not its row

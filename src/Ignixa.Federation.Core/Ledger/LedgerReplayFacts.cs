@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Frozen;
+using System.Security.Cryptography;
 using System.Text;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
@@ -24,7 +25,7 @@ namespace Ignixa.Federation.Core.Ledger;
 /// <para>
 /// The encoding is the placement framing (each field a big-endian <c>uint32</c> byte count, then its bytes): the magic
 /// <c>ILRF</c>, the format version byte, stable caller and interaction kind (strict UTF-8), the token, fingerprint,
-/// caller scope hash and grant digest (64 ASCII lowercase hex each), the admission ID (16 bytes, network order), the
+/// caller scope hash, grant digest and claim-facts hash (64 ASCII lowercase hex each), the admission ID (16 bytes, network order), the
 /// identity count (<c>uint32</c>), then each identity's shard alias, type and id, in ordinal order. Decoding is strict:
 /// any other shape is refused.
 /// </para>
@@ -39,7 +40,10 @@ public sealed class LedgerReplayFacts
     public const int MaxTextBytes = 1024;
 
     private const byte FormatVersion = 1;
-    private const int FieldsBeforeIdentities = 10;
+    private const int FieldsBeforeIdentities = 11;
+
+    // Every failure of the protector itself: its exception may quote what it was given, so none of it leaves.
+    private const string ProtectorFailed = "The replay fact protector failed.";
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly byte[] Magic = "ILRF"u8.ToArray();
@@ -53,6 +57,11 @@ public sealed class LedgerReplayFacts
     /// <param name="grantDigest">The keyed digest of the effective grant.</param>
     /// <param name="admissionId">The fresh admission ID.</param>
     /// <param name="identities">The exact identities the admission froze, 1 to <see cref="MaxIdentities"/>, all distinct.</param>
+    /// <param name="claimFactsHash">
+    /// The SHA-256 of the sealed claim facts' ciphertext (#118), 64 lowercase hex characters; absent (null) in the facts an
+    /// admission builds, and set by the store with <see cref="WithClaimFactsHash"/> once it has sealed the claim facts.
+    /// Required to seal; always present in sealed facts.
+    /// </param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">A fact is empty, too long, not valid UTF-8 or not 64 lowercase hex characters, or the identities are empty, too many or repeated.</exception>
     public LedgerReplayFacts(
@@ -63,7 +72,8 @@ public sealed class LedgerReplayFacts
         string callerScopeHash,
         string grantDigest,
         Guid admissionId,
-        IReadOnlyCollection<QualifiedIdentity> identities)
+        IReadOnlyCollection<QualifiedIdentity> identities,
+        string? claimFactsHash = null)
     {
         ArgumentNullException.ThrowIfNull(identities);
         StableCaller = Text(stableCaller, nameof(stableCaller));
@@ -73,6 +83,7 @@ public sealed class LedgerReplayFacts
         CallerScopeHash = EvidenceGuard.Sha256Hex(callerScopeHash, nameof(callerScopeHash));
         GrantDigest = EvidenceGuard.Sha256Hex(grantDigest, nameof(grantDigest));
         AdmissionId = EvidenceGuard.Nonempty(admissionId, nameof(admissionId));
+        ClaimFactsHash = claimFactsHash is null ? null : EvidenceGuard.Sha256Hex(claimFactsHash, nameof(claimFactsHash));
         if (identities.Any(identity => identity is null))
         {
             throw new ArgumentException("An identity is null.", nameof(identities));
@@ -109,6 +120,25 @@ public sealed class LedgerReplayFacts
     /// <summary>Gets the exact identities the admission froze.</summary>
     public FrozenSet<QualifiedIdentity> Identities { get; }
 
+    /// <summary>
+    /// Gets the SHA-256 of the sealed claim facts' ciphertext as 64 lowercase hex characters, or null before the store has
+    /// sealed them. Replay requires the <c>Claimed</c> record's <c>claimFactsHash</c> to equal it.
+    /// </summary>
+    public string? ClaimFactsHash { get; }
+
+    /// <summary>Returns these facts with the hash of the claim facts the store has just sealed.</summary>
+    /// <param name="claimFactsHash">The ciphertext hash, 64 lowercase hex characters.</param>
+    /// <returns>The facts, ready to seal.</returns>
+    /// <exception cref="ArgumentException"><paramref name="claimFactsHash"/> is not 64 lowercase hex characters.</exception>
+    /// <exception cref="InvalidOperationException">The facts already carry a claim-facts hash.</exception>
+    public LedgerReplayFacts WithClaimFactsHash(string claimFactsHash)
+    {
+        EvidenceGuard.Sha256Hex(claimFactsHash, nameof(claimFactsHash));
+        return ClaimFactsHash is null
+            ? new LedgerReplayFacts(StableCaller, InteractionKind, IdempotencyToken, Fingerprint, CallerScopeHash, GrantDigest, AdmissionId, Identities, claimFactsHash)
+            : throw new InvalidOperationException("The replay facts already carry a claim-facts hash.");
+    }
+
     /// <summary>Opens sealed facts for the ledger key L.</summary>
     /// <param name="protector">The replay fact protector.</param>
     /// <param name="ledgerKey">The ledger key L the facts were sealed for.</param>
@@ -117,15 +147,37 @@ public sealed class LedgerReplayFacts
     /// <returns>The facts.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="ledgerKey"/> is not 64 lowercase hex characters.</exception>
-    /// <exception cref="System.Security.Cryptography.CryptographicException">The facts do not authenticate for this L and key version.</exception>
+    /// <exception cref="CryptographicException">
+    /// The facts do not authenticate for this L and key version, or the protector failed; the message is fixed and carries no
+    /// inner exception.
+    /// </exception>
     /// <exception cref="InvalidDataException">The facts authenticate but are not a valid encoding.</exception>
     public static LedgerReplayFacts Open(IReplayFactProtector protector, string ledgerKey, Target target, ReplayFactsEnvelope envelope)
     {
         ArgumentNullException.ThrowIfNull(protector);
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(envelope);
-        byte[] plaintext = protector.Open(envelope.KeyVersion, envelope.Ciphertext.Span, AssociatedData(ledgerKey, target, envelope.KeyVersion));
-        return Decode(plaintext);
+        byte[] associatedData = AssociatedData(ledgerKey, target, envelope.KeyVersion);
+        byte[] plaintext;
+        try
+        {
+            plaintext = protector.Open(envelope.KeyVersion, envelope.Ciphertext.Span, associatedData);
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException)
+        {
+            throw new CryptographicException(ProtectorFailed);
+        }
+
+        try
+        {
+            return Decode(plaintext);
+        }
+        finally
+        {
+            // Clears the opened buffer only. The decoded values (strings, identities) are managed copies the caller holds,
+            // and are not cleared.
+            CryptographicOperations.ZeroMemory(plaintext);
+        }
     }
 
     /// <summary>Seals these facts for the ledger key L under the protector's current key version.</summary>
@@ -136,13 +188,36 @@ public sealed class LedgerReplayFacts
     /// <exception cref="ArgumentNullException"><paramref name="protector"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="ledgerKey"/> is not 64 lowercase hex characters.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The protector's current key version is not positive.</exception>
+    /// <exception cref="InvalidOperationException">The facts carry no claim-facts hash yet (<see cref="WithClaimFactsHash"/>).</exception>
+    /// <exception cref="CryptographicException">The protector failed; the message is fixed and carries no inner exception.</exception>
     public ReplayFactsEnvelope Seal(IReplayFactProtector protector, string ledgerKey, Target target)
     {
         ArgumentNullException.ThrowIfNull(protector);
         ArgumentNullException.ThrowIfNull(target);
         int version = protector.CurrentKeyVersion;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(version, nameof(protector));
-        return new ReplayFactsEnvelope(version, protector.Seal(version, Encode(), AssociatedData(ledgerKey, target, version)));
+        byte[] encoded = Encode();
+        try
+        {
+            byte[] associatedData = AssociatedData(ledgerKey, target, version);
+            byte[] sealedFacts;
+            try
+            {
+                sealedFacts = protector.Seal(version, encoded, associatedData);
+            }
+            catch (Exception failure) when (failure is not OperationCanceledException)
+            {
+                throw new CryptographicException(ProtectorFailed);
+            }
+
+            return new ReplayFactsEnvelope(version, sealedFacts);
+        }
+        finally
+        {
+            // Clears the final encoded buffer only. The per-field arrays Encode built it from, and the facts' own values,
+            // are not cleared.
+            CryptographicOperations.ZeroMemory(encoded);
+        }
     }
 
     /// <summary>Returns a redacted description that reveals no fact.</summary>
@@ -150,8 +225,11 @@ public sealed class LedgerReplayFacts
     public override string ToString() => $"LedgerReplayFacts {{ Identities = {Identities.Count}, <redacted> }}";
 
     /// <summary>Encodes the facts in format v1.</summary>
+    /// <exception cref="InvalidOperationException">The facts carry no claim-facts hash yet.</exception>
     internal byte[] Encode()
     {
+        string claimFactsHash = ClaimFactsHash
+            ?? throw new InvalidOperationException("Replay facts are sealed only with the hash of their claim facts.");
         var fields = new List<byte[]>(FieldsBeforeIdentities + (3 * Identities.Count))
         {
             Magic,
@@ -162,6 +240,7 @@ public sealed class LedgerReplayFacts
             Encoding.ASCII.GetBytes(Fingerprint),
             Encoding.ASCII.GetBytes(CallerScopeHash),
             Encoding.ASCII.GetBytes(GrantDigest),
+            Encoding.ASCII.GetBytes(claimFactsHash),
             AdmissionId.ToByteArray(bigEndian: true),
             BigEndian((uint)Identities.Count),
         };
@@ -183,7 +262,7 @@ public sealed class LedgerReplayFacts
     /// <exception cref="InvalidDataException">The bytes are not exactly one valid v1 encoding.</exception>
     internal static LedgerReplayFacts Decode(ReadOnlySpan<byte> bytes)
     {
-        var reader = new FieldReader(bytes);
+        var reader = new PlacementFraming.FieldReader(bytes, "Malformed ledger replay facts.");
         if (!reader.Next().SequenceEqual(Magic) || !reader.Next().SequenceEqual([FormatVersion]))
         {
             throw new InvalidDataException("Not ledger replay facts in format v1.");
@@ -197,6 +276,7 @@ public sealed class LedgerReplayFacts
             string fingerprint = Ascii(reader.Next());
             string callerScopeHash = Ascii(reader.Next());
             string grantDigest = Ascii(reader.Next());
+            string claimFactsHash = Ascii(reader.Next());
             ReadOnlySpan<byte> admission = reader.Next();
             ReadOnlySpan<byte> countField = reader.Next();
             if (admission.Length != 16 || countField.Length != sizeof(uint))
@@ -221,13 +301,21 @@ public sealed class LedgerReplayFacts
 
             reader.End();
             var facts = new LedgerReplayFacts(
-                stableCaller, interactionKind, token, fingerprint, callerScopeHash, grantDigest, new Guid(admission, bigEndian: true), identities);
+                stableCaller, interactionKind, token, fingerprint, callerScopeHash, grantDigest, new Guid(admission, bigEndian: true), identities, claimFactsHash);
 
             // The canonical form is unique: anything that decodes but is not re-encoded byte for byte (identities out of
-            // order, say) is not this format.
-            return facts.Encode().AsSpan().SequenceEqual(bytes)
-                ? facts
-                : throw new InvalidDataException("Malformed ledger replay facts.");
+            // order, say) is not this format. The re-encoding is a second full plaintext: cleared whether or not it matches.
+            byte[] canonical = facts.Encode();
+            try
+            {
+                return canonical.AsSpan().SequenceEqual(bytes)
+                    ? facts
+                    : throw new InvalidDataException("Malformed ledger replay facts.");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(canonical);
+            }
         }
         catch (Exception e) when (e is ArgumentException or DecoderFallbackException)
         {
@@ -279,38 +367,6 @@ public sealed class LedgerReplayFacts
         catch (EncoderFallbackException e)
         {
             throw new ArgumentException("Must be valid UTF-8 text.", name, e);
-        }
-    }
-
-    /// <summary>Reads length-prefixed fields; any read past the end is malformed.</summary>
-    private ref struct FieldReader(ReadOnlySpan<byte> bytes)
-    {
-        private ReadOnlySpan<byte> _rest = bytes;
-
-        public ReadOnlySpan<byte> Next()
-        {
-            if (_rest.Length < sizeof(uint))
-            {
-                throw new InvalidDataException("Malformed ledger replay facts.");
-            }
-
-            uint length = BinaryPrimitives.ReadUInt32BigEndian(_rest);
-            if (length > (uint)(_rest.Length - sizeof(uint)))
-            {
-                throw new InvalidDataException("Malformed ledger replay facts.");
-            }
-
-            ReadOnlySpan<byte> field = _rest.Slice(sizeof(uint), (int)length);
-            _rest = _rest[(sizeof(uint) + (int)length)..];
-            return field;
-        }
-
-        public readonly void End()
-        {
-            if (!_rest.IsEmpty)
-            {
-                throw new InvalidDataException("Malformed ledger replay facts.");
-            }
         }
     }
 }

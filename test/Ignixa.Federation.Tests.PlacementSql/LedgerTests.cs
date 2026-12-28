@@ -34,6 +34,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    // The outer bound on a wait a test expects to end: a replay blocked or stalled past it has hung.
+    private static readonly TimeSpan Long = TimeSpan.FromSeconds(60);
+
     [Fact]
     public async Task FreshDatabase_AppliesTheDefaultCatalog_CreatesTheUnitAndLedgerTables_AndVerifies()
     {
@@ -188,12 +191,12 @@ public sealed class LedgerTests(SqlServerContainer sql)
         SqlPlacementUnits units = await UnitsAsync(db);
         PlacementLockSet locks = ClaimLocks(intent);
         PlacementUnitOutcome outcome = PlacementUnitOutcome.NotFinished;
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await units.RunAsync(locks, async (unit, token) =>
         {
             (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
-            await unit.CommitAsync([ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)], token);
+            await unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), token);
             outcome = unit.Outcome;
             return 0;
         }, Ct);
@@ -201,8 +204,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(1);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(1);
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(1);
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[ChainHead] WHERE [Stream] = 1 AND [Sequence] = 1;")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(2, "ClaimFacts, then Claimed");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[ChainHead] WHERE [Stream] = 1 AND [Sequence] = 1;")).ShouldBe(2, "two chains, each at genesis");
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[PendingMembership];")).ShouldBe(locks.Keys.Count);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1);
     }
@@ -220,7 +223,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         LedgerIntent intent = fixture.Intent();
         SqlPlacementUnits units = await UnitsAsync(db);
         bool claimed = false;
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await Should.ThrowAsync<ArgumentException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
         {
@@ -252,7 +255,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         LedgerIntent retry = IntentWithNewAdmission(fixture, [AnotherIdentity]);
         bool? second = null;
         PlacementUnitOutcome outcome = PlacementUnitOutcome.NotFinished;
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await units.RunAsync(ClaimLocks(retry), async (unit, token) =>
         {
@@ -317,7 +320,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         SqlPlacementUnits units = await UnitsAsync(db);
         Exception? claimFailure = null;
         (int Rows, int OfTheAdmission, int OfTheIdentity) seenByTheClaim = (-1, -1, -1);
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         // Created by the test's own setup, after the migration, as LockTests does: no migration script may create a
         // trigger. The database is the test's own, so the trigger goes with it.
@@ -348,12 +351,14 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
     }
 
-    public static TheoryData<string> MissingClaimLocks => ["the ledger lock", "one identity lock", "the evidence head lock"];
+    public static TheoryData<string> MissingClaimLocks =>
+        ["the ledger lock", "one identity lock", "the ledger chain head lock", "the claim-facts chain head lock"];
 
     /// <summary>
     /// An enlisted claim writes only under its own locks: without the ledger-frame lock, the lock of its exact identity,
-    /// or its ledger chain's evidence head lock, it asks to widen before any SQL, dooms the unit and writes nothing. Opened with BeginAsync, so
-    /// no runner retries it under the wider set.
+    /// or either evidence head lock (its ledger chain's or its claim-facts chain's), it asks to widen before any SQL, dooms
+    /// the unit and writes nothing. Opened with BeginAsync, so no runner retries it under the wider set. Each lock dropped
+    /// is the exact derived value: a claim holds two evidence head locks, so the class alone does not name one.
     /// </summary>
     [Theory]
     [MemberData(nameof(MissingClaimLocks))]
@@ -364,15 +369,19 @@ public sealed class LedgerTests(SqlServerContainer sql)
         // A standalone update, which binds exactly one identity, so its claim takes exactly one identity lock.
         LedgerIntent intent = new LedgerFixture().Intent();
         PlacementLockKey[] all = [.. ClaimLocks(intent).Keys];
+        PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, intent.Facts.StableCaller, intent.Facts.InteractionKind, intent.Facts.IdempotencyToken);
         PlacementLockKey dropped = missing switch
         {
-            "the ledger lock" => all.Single(key => key.Class == PlacementLockClass.Ledger),
-            "one identity lock" => all.Single(key => key.Class == PlacementLockClass.Identity),
-            _ => all.Single(key => key.Class == PlacementLockClass.EvidenceHead),
+            "the ledger lock" => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame),
+            "one identity lock" => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(intent.Facts.Identities.Single())),
+            "the ledger chain head lock" => LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Ledger, frame)),
+            "the claim-facts chain head lock" => LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, frame)),
+            _ => throw new ArgumentOutOfRangeException(nameof(missing), missing, null),
         };
+        all.Count(key => key == dropped).ShouldBe(1, "the claim's lock set holds exactly this lock once");
         SqlPlacementUnits units = await UnitsAsync(db);
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(PlacementLockSet.Create(all.Where(key => key != dropped)), Ct))
         {
@@ -397,8 +406,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         LedgerIntent intent = new LedgerFixture().Intent();
         SqlPlacementUnits units = await UnitsAsync(db);
-        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, new FailingRecordKeys(), Sealing(db.ConnectionString));
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, new FailingRecordKeys(), Sealing(db.ConnectionString), StoreFor(db.ConnectionString));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
         {
@@ -429,7 +438,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         LedgerIntent intent = new LedgerFixture().Intent();
         SqlPlacementUnits units = await UnitsAsync(db);
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
         while (allotment.Remaining > 0)
         {
             allotment.Protector.Seal(allotment.KeyVersion, [1], [2]);
@@ -484,7 +493,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             ClaimLocks(intent).Keys.Select(key => PlacementLockKey.Parse(PlacementLockKey.FormatVersion, key.Class, key.Keyed, OtherLineage)));
 
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(foreignLocks, Ct))
         {
@@ -542,6 +551,471 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
+    }
+
+    // #118 (test 10): both of a claim's encryptions, the claim facts and the replay facts, go through the counted protector:
+    // one body run spends exactly EncryptionsPerClaim counts of its allotment.
+    [Fact]
+    public async Task AClaim_SpendsExactlyTwoCountedEncryptions()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        LedgerIntent intent = new LedgerFixture().Intent();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        long before = allotment.Remaining;
+
+        await units.RunAsync(ClaimLocks(intent), async (unit, token) =>
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
+            await unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), token);
+            return 0;
+        }, Ct);
+
+        (before - allotment.Remaining).ShouldBe(SqlMutationLedger.EncryptionsPerClaim);
+    }
+
+    // #118 (test 10): an allotment one count short of a claim seals the claim facts, then cannot seal the replay facts: the
+    // claim fails with 503 before any SQL, and the unit is doomed with nothing written.
+    [Fact]
+    public async Task AnAllotmentOneCountShortOfAClaim_Fails503_WithNothingWritten()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        LedgerIntent intent = new LedgerFixture().Intent();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        while (allotment.Remaining > 1)
+        {
+            allotment.Protector.Seal(allotment.KeyVersion, [1], [2]);
+        }
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync(ClaimLocks(intent), async (unit, token) =>
+        {
+            await ledger.TryClaimAsync(intent, unit, allotment, token);
+            return 0;
+        }, Ct));
+
+        allotment.Remaining.ShouldBe(0, "the claim facts took the last count");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
+        StoreFor(db.ConnectionString).Count(DurableEvidenceStore.Boundary.Record).ShouldBe(0);
+    }
+
+    // #118 (Juniper): every read feeding a replay is a locking read, so under READ_COMMITTED_SNAPSHOT a replay that meets a
+    // first claim still in flight waits for it instead of seeing L as absent: once the claim commits it gets the record (or
+    // 503 while the attempt is unsettled), never null; once it rolls back, L is absent.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AReplayMeetingAFirstClaimInFlight_WaitsForIt_AndNeverSeesItAbsent(bool commits)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = fixture.Intent();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        Task<LedgerRecord?>? replay = null;
+
+        Task<int> claim = units.RunAsync(ClaimLocks(intent), async (unit, token) =>
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
+            replay = Ledger(db.ConnectionString).ReadAsync(fixture.LedgerKey, Ct);
+            await Task.Delay(TimeSpan.FromSeconds(1), token);
+            replay.IsCompleted.ShouldBeFalse("the replay waits on the claim in flight");
+            if (!commits)
+            {
+                throw new ClaimAbandonedException();
+            }
+
+            await unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), token);
+            return 0;
+        }, Ct);
+
+        if (commits)
+        {
+            await claim;
+            try
+            {
+                (await replay!.WaitAsync(Long, Ct)).ShouldNotBeNull("a committed claim is never absent");
+            }
+            catch (PlacementUnavailableException)
+            {
+                // The attempt was not settled yet when the replay read it: 503, which is allowed; absence is not.
+            }
+        }
+        else
+        {
+            await Should.ThrowAsync<ClaimAbandonedException>(() => claim);
+            (await replay!.WaitAsync(Long, Ct)).ShouldBeNull("the claim rolled back");
+        }
+    }
+
+    // #118 (Juniper): the wait on a claim in flight is bounded by the command timeout and ends in 503.
+    [Fact]
+    public async Task AReplayBlockedPastTheCommandTimeout_Is503()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = fixture.Intent();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        SqlMutationLedger impatient = Ledger(new SqlConnectionStringBuilder(db.ConnectionString) { CommandTimeout = 2 }.ConnectionString);
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await Should.ThrowAsync<ClaimAbandonedException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
+            await Should.ThrowAsync<PlacementUnavailableException>(() => impatient.ReadAsync(fixture.LedgerKey, Ct).WaitAsync(Long, Ct));
+            throw new ClaimAbandonedException();
+        }, Ct));
+    }
+
+    // #118 (Juniper): a replay's evidence reads are bounded, whatever the store does: one that never answers and one that
+    // cancels itself are both a prompt, payload-free 503, never a hang or a TaskCanceledException.
+    [Theory]
+    [InlineData("never answers")]
+    [InlineData("cancels itself")]
+    public async Task AnEvidenceReadThatHangsOrCancelsItself_Is503(string behaviour)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        IEvidenceWriter evidence = new StallingEvidence(StoreFor(db.ConnectionString), behaviour == "never answers");
+        var ledger = new SqlMutationLedger(
+            db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence, evidenceTimeout: TimeSpan.FromMilliseconds(500));
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct).WaitAsync(Long, Ct));
+    }
+
+    private sealed class ClaimAbandonedException : Exception
+    {
+        public ClaimAbandonedException()
+        {
+        }
+
+        public ClaimAbandonedException(string message)
+            : base(message)
+        {
+        }
+
+        public ClaimAbandonedException(string message, Exception innerException)
+            : base(message, innerException)
+        {
+        }
+    }
+
+    // #151: the ledger's read never enlists in an ambient transaction, whatever the connection string says (Enlist=true
+    // here). Enlisted, it would join the caller's transaction, see its uncommitted work and keep that transaction, with any
+    // lock taken in it, open across the evidence reads; here, beside the caller's own enlisted connection, it would need a
+    // distributed transaction, which .NET refuses, and the read would fail with a non-503 error.
+    [Fact]
+    public async Task AReadInsideAnAmbientTransactionScope_NeverEnlists()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        string enlisting = new SqlConnectionStringBuilder(db.ConnectionString) { Enlist = true }.ConnectionString;
+        SqlMutationLedger ledger = Ledger(enlisting);
+
+        using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Required, System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await using var callers = new SqlConnection(enlisting);
+            await callers.OpenAsync(Ct);
+
+            (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+            System.Transactions.Transaction.Current!.TransactionInformation.DistributedIdentifier.ShouldBe(Guid.Empty, "the read never joined the scope");
+        }
+    }
+
+    // #151 (Copilot JaJMc): only the caller's own cancellation is cancellation. A protector that cancels itself while opening
+    // the replay facts or the claim facts, with the caller's token still live, is the payload-free 503.
+    [Theory]
+    [InlineData("the replay facts")]
+    [InlineData("the claim facts")]
+    public async Task AnOpenThatCancelsItself_Is503(string envelope)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString, new SelfCancellingOpener(Facts, claimFacts: envelope == "the claim facts"));
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+    }
+
+    // #151 (Copilot JaJMm): a read closes its SQL connection before either evidence read, so an evidence store that stalls
+    // holds no connection and no lock. The ledger's connections here are unpooled under their own application name, so a
+    // closed connection leaves no session; at each evidence read the server shows neither a session nor a lock of it.
+    [Fact]
+    public async Task AReadHoldsNoConnectionOrLock_DuringItsEvidenceReads()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        string application = "ledger-read-" + Guid.NewGuid().ToString("N");
+        string unpooled = new SqlConnectionStringBuilder(db.ConnectionString) { Pooling = false, ApplicationName = application }.ConnectionString;
+        var evidence = new SessionProbingEvidence(StoreFor(db.ConnectionString), db.ConnectionString, application);
+        var ledger = new SqlMutationLedger(unpooled, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+
+        (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+
+        evidence.Observed.ShouldBe([(0, 0), (0, 0)], "both evidence reads ran with the ledger's connection closed and no lock of it held");
+    }
+
+    // #151 (Copilot JagkR): a seal whose protector cancels itself, with the caller's token still live, is the payload-free
+    // 503, never the caller's cancellation; the claim writes nothing and its unit cannot commit.
+    [Fact]
+    public async Task AClaimWhoseSealCancelsItself_Is503_AndWritesNothing()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        LedgerIntent intent = new LedgerFixture().Intent();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString, new SelfCancellingSealer(Facts));
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(intent, unit, allotment, Ct));
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+    }
+
+    // #151 (Copilot Jagkf): SqlClient's InvalidOperationException (here an exhausted pool: the ledger's only pooled
+    // connection is held, so its open times out waiting) is the payload-free 503 on a read, never SqlClient's message.
+    [Fact]
+    public async Task AReadThatCannotGetAPooledConnection_Is503()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        string onePooled = new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 2, Enlist = false }.ConnectionString;
+        SqlMutationLedger ledger = Ledger(onePooled);
+        await using var holding = new SqlConnection(onePooled);
+        await holding.OpenAsync(Ct);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(new LedgerFixture().LedgerKey, Ct).WaitAsync(Long, Ct));
+    }
+
+    // A protector that cancels itself (its own token, never the caller's) whenever it seals.
+    private sealed class SelfCancellingSealer(IReplayFactProtector inner) : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) =>
+            throw new OperationCanceledException(new CancellationToken(canceled: true));
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => inner.Open(keyVersion, sealedFacts, associatedData);
+    }
+
+    // A protector that cancels itself (its own token, never the caller's) when it opens one kind of envelope: the claim
+    // facts, whose associated data frames the claimFacts label, or the replay facts.
+    private sealed class SelfCancellingOpener(IReplayFactProtector inner, bool claimFacts) : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => inner.Seal(keyVersion, plaintext, associatedData);
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) =>
+            associatedData.IndexOf("Ignixa.Federation/claimFacts/v1"u8) >= 0 == claimFacts
+                ? throw new OperationCanceledException(new CancellationToken(canceled: true))
+                : inner.Open(keyVersion, sealedFacts, associatedData);
+    }
+
+    // An evidence store that, at each record read, asks the server how many sessions and locks the ledger's application
+    // name holds, polling briefly so a close in flight can finish, and records the answer.
+    private sealed class SessionProbingEvidence(DurableEvidenceStore inner, string probeConnectionString, string application) : IEvidenceWriter
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(int Sessions, int Locks)> _observed = new();
+
+        public (int Sessions, int Locks)[] Observed => [.. _observed];
+
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) => inner.AppendAsync(record, cancellationToken);
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) => inner.AppendManifestAsync(manifest, cancellationToken);
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.GetManifestAsync(attemptId, cancellationToken);
+
+        public async Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default)
+        {
+            (int Sessions, int Locks) seen = await HeldAsync(cancellationToken);
+            for (int poll = 0; seen != (0, 0) && poll < 50; poll++)
+            {
+                await Task.Delay(100, cancellationToken);
+                seen = await HeldAsync(cancellationToken);
+            }
+
+            _observed.Enqueue(seen);
+            return await inner.ReadRecordAsync(receipt, cancellationToken);
+        }
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) => inner.AppendSealAsync(seal, cancellationToken);
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.VerifySealAsync(attemptId, cancellationToken);
+
+        private async Task<(int Sessions, int Locks)> HeldAsync(CancellationToken cancellationToken)
+        {
+            await using var connection = new SqlConnection(probeConnectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var held = new SqlCommand(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE [program_name] = @application),
+                    (SELECT COUNT(*) FROM sys.dm_tran_locks l JOIN sys.dm_exec_sessions s ON s.[session_id] = l.[request_session_id]
+                     WHERE s.[program_name] = @application AND l.[resource_type] <> 'DATABASE');
+                """,
+                connection);
+            held.Parameters.Add(new SqlParameter("@application", System.Data.SqlDbType.NVarChar, 128) { Value = application });
+            await using SqlDataReader row = await held.ExecuteReaderAsync(cancellationToken);
+            await row.ReadAsync(cancellationToken);
+            return (row.GetInt32(0), row.GetInt32(1));
+        }
+    }
+
+    // An evidence store whose record reads never answer (ignoring cancellation) or cancel themselves.
+    private sealed class StallingEvidence(DurableEvidenceStore inner, bool neverAnswers) : IEvidenceWriter
+    {
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) => inner.AppendAsync(record, cancellationToken);
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) => inner.AppendManifestAsync(manifest, cancellationToken);
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.GetManifestAsync(attemptId, cancellationToken);
+
+        public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) =>
+            neverAnswers ? new TaskCompletionSource<EvidenceRecord>().Task : Task.FromCanceled<EvidenceRecord>(new CancellationToken(canceled: true));
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) => inner.AppendSealAsync(seal, cancellationToken);
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.VerifySealAsync(attemptId, cancellationToken);
+    }
+
+    // #118: an update or a delete writes its ClaimFacts record before its Claimed record, in one attempt, and a read opens
+    // the claim facts and checks them against the admission.
+    [Theory]
+    [InlineData("update")]
+    [InlineData("delete")]
+    public async Task AClaim_WritesItsClaimFactsBeforeClaimed_AndAReadOpensThem(string interactionKind)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture(interactionKind: interactionKind);
+        LedgerIntent intent = fixture.Intent();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+
+        (await ClaimSealedAsync(await UnitsAsync(db), ledger, intent)).ShouldBeTrue();
+
+        PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, interactionKind, fixture.Token);
+        string claimFacts = LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, frame));
+        string claimed = LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Ledger, frame));
+        (await ReceiptKeysInOrderAsync(db)).ShouldBe([claimFacts, claimed]);
+
+        LedgerRecord record = (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+        record.ClaimFacts.AdmissionId.ShouldBe(fixture.AdmissionId);
+        record.ClaimFacts.InteractionKind.ShouldBe(interactionKind);
+        record.ClaimFacts.EntryIdentities.ShouldBe(fixture.Identities, ignoreOrder: true);
+        record.ClaimFacts.Targets.ShouldAllBe(target => target.Target == fixture.Target);
+        record.Facts.ClaimFactsHash.ShouldNotBeNull();
+    }
+
+    // #118: a ClaimFacts record whose response was lost and that is adopted on retry (412) keeps its original bytes and
+    // time; it still opens at replay, because its associated data is rebuilt from the record path and the sealed facts,
+    // never from its time or fact strings.
+    [Fact]
+    public async Task AClaimFactsRecordAdoptedOn412_OpensAtReplay()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        await UnitsAsync(db);
+        DurableEvidenceStore store = StoreFor(db.ConnectionString);
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, UnitActivation, LedgerFixture.KeyId, TimeSpan.FromSeconds(60), new EarlierClaimFactsWrite(store));
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+
+        (await ClaimSealedAsync(units, ledger, fixture.Intent())).ShouldBeTrue();
+
+        LedgerRecord record = (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+        record.ClaimFacts.AdmissionId.ShouldBe(fixture.AdmissionId);
+        EarlierClaimFactsWrite.Adopted.ShouldBeGreaterThan(0, "the unit's ClaimFacts append adopted the earlier write");
+    }
+
+    public static TheoryData<string> ClaimFactsDisagreements => ["a ClaimFacts receipt naming other bytes", "an unreadable ClaimFacts record", "another ciphertext than Claimed names", "a pair the replay facts do not name"];
+
+    // #118: replay requires two agreements, each 503: SHA-256(stored ciphertext) == Claimed.claimFactsHash, and that equals
+    // the sealed replay facts' hash. The replacement ciphertexts here authenticate, so only the agreements refuse them.
+    [Theory]
+    [MemberData(nameof(ClaimFactsDisagreements))]
+    public async Task AReadWhoseClaimFactsDisagree_Is503(string disagreement)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = fixture.Intent();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), intent)).ShouldBeTrue();
+        PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, fixture.Interaction, fixture.Token);
+        string claimFactsKey = LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, frame));
+        ProtectedPayload other = intent.ClaimFacts.Seal(Facts, claimFactsKey, fixture.LedgerKey);
+        DurableEvidenceStore store = StoreFor(db.ConnectionString);
+        IEvidenceWriter evidence = disagreement switch
+        {
+            "an unreadable ClaimFacts record" => new ReplacingEvidence(store, record => record.Transition == EvidenceTransitions.ClaimFacts ? throw new PlacementUnavailableException() : record),
+            "another ciphertext than Claimed names" => new ReplacingEvidence(store, record => record.Transition == EvidenceTransitions.ClaimFacts ? WithPayload(record, other) : record),
+            "a pair the replay facts do not name" => new ReplacingEvidence(store, record => record.Transition switch
+            {
+                EvidenceTransitions.ClaimFacts => WithPayload(record, other),
+                EvidenceTransitions.Claimed => WithFact(record, "claimFactsHash", other.ComputeCiphertextHash()),
+                _ => record,
+            }),
+            _ => store,
+        };
+        if (disagreement == "a ClaimFacts receipt naming other bytes")
+        {
+            await db.ExecuteAsync(
+                "UPDATE [unit].[Receipt] SET [ContentHash] = @hash WHERE [RecordKey] = @key;",
+                new SqlParameter("@hash", System.Data.SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0x5a, 32).ToArray() },
+                new SqlParameter("@key", System.Data.SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimFactsKey) });
+        }
+
+        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+        if (evidence != store)
+        {
+            (await Ledger(db.ConnectionString).ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull("the stored evidence itself is intact");
+        }
+    }
+
+    public static TheoryData<string> ClaimRecordDisagreements =>
+        ["admission", "fingerprint", "caller scope", "grant digest", "interaction kind", "Claimed target", "ClaimFacts target"];
+
+    // #151 (Copilot JaJL1): through the real read, a Claimed record whose admission, fingerprint, caller scope, grant digest,
+    // interaction kind or target differs from the opened replay facts and the row, or a ClaimFacts record on another target,
+    // is 503, while the stored evidence itself still reads.
+    [Theory]
+    [MemberData(nameof(ClaimRecordDisagreements))]
+    public async Task AReadWhoseClaimRecordDisagrees_Is503(string field)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        var other = new Target(fixture.Target.ShardAlias, fixture.Target.Generation + 1, fixture.Target.PlacementEpoch);
+        Func<EvidenceRecord, EvidenceRecord> claimed = field switch
+        {
+            "admission" => record => WithFact(record, "admissionId", Guid.NewGuid().ToString("D")),
+            "fingerprint" => record => WithFact(record, "fingerprint", new string('f', 64)),
+            "caller scope" => record => WithFact(record, "callerScopeHash", new string('f', 64)),
+            "grant digest" => record => WithFact(record, "grantDigest", new string('f', 64)),
+            "interaction kind" => record => WithFact(record, "interactionKind", fixture.Interaction == "update" ? "delete" : "update"),
+            "Claimed target" => record => WithTarget(record, other),
+            _ => record => record,
+        };
+        Func<EvidenceRecord, EvidenceRecord> claimFacts = field == "ClaimFacts target" ? record => WithTarget(record, other) : record => record;
+        var evidence = new ReplacingEvidence(StoreFor(db.ConnectionString), record => record.Transition switch
+        {
+            EvidenceTransitions.Claimed => claimed(record),
+            EvidenceTransitions.ClaimFacts => claimFacts(record),
+            _ => record,
+        });
+        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+        (await Ledger(db.ConnectionString).ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull("the stored evidence itself is intact");
     }
 
     // The pinned target sits in plain columns; it is authenticated with the sealed facts, so changing it is refused.
@@ -687,7 +1161,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static readonly Guid UnitActivation = Guid.Parse("7c1d9e2a-4b3f-4e8a-9c6d-1f2e3a4b5c6d");
 
     // The locks an enlisted claim needs, derived as the store derives them: the ledger-frame lock, each identity lock and
-    // the evidence head lock of the claim's ledger chain.
+    // the evidence head locks of the claim's ledger chain and claim-facts chain.
     private static PlacementLockSet ClaimLocks(LedgerIntent intent)
     {
         PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, intent.Facts.StableCaller, intent.Facts.InteractionKind, intent.Facts.IdempotencyToken);
@@ -696,6 +1170,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame),
             .. intent.Facts.Identities.Select(identity => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Ledger, frame)),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, frame)),
         ]);
     }
 
@@ -707,7 +1182,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
             new SqlParameter("@activation", UnitActivation),
             new SqlParameter("@keyId", keyId));
-        return new SqlPlacementUnits(connectionString ?? db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60), new DurableEvidenceStore());
+        return new SqlPlacementUnits(connectionString ?? db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString));
     }
 
     // Claims as production does: one unit under the claim's locks, committed with the Claimed draft when the claim wins
@@ -715,11 +1190,11 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static async Task<bool> ClaimSealedAsync(SqlPlacementUnits units, SqlMutationLedger ledger, LedgerIntent intent)
     {
         // The request's encryptions are taken before its unit runs, with nothing held.
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
         return await units.RunAsync(ClaimLocks(intent), async (unit, token) =>
         {
             bool won = await ledger.TryClaimAsync(intent, unit, allotment, token);
-            await unit.CommitAsync(won ? [ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)] : [], token);
+            await unit.CommitAsync(won ? ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow) : [], token);
             return won;
         }, Ct);
     }
@@ -774,11 +1249,102 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static bool Contains(byte[] value, byte[] needle) => value.AsSpan().IndexOf(needle) >= 0;
 
     private static SqlMutationLedger Ledger(string connectionString, IReplayFactProtector? protector = null) =>
-        new SqlMutationLedger(connectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(connectionString, protector));
+        new SqlMutationLedger(connectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(connectionString, protector), StoreFor(connectionString));
+
+    // One evidence store per test database, shared by its units (which write the claim's evidence) and its ledger (whose
+    // read opens the claim facts from it).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DurableEvidenceStore> Stores = new(StringComparer.Ordinal);
+
+    private static DurableEvidenceStore StoreFor(string connectionString) =>
+        Stores.GetOrAdd(new SqlConnectionStringBuilder(connectionString).InitialCatalog, _ => new DurableEvidenceStore());
 
     // Counted sealing over the database's own encryption counter (rows provisioned by MigratedAsync).
     private static ReplayFactSealing Sealing(string connectionString, IReplayFactProtector? protector = null) =>
         new(protector ?? Facts, new SqlEncryptionCounter(connectionString));
+
+    private static async Task<string[]> ReceiptKeysInOrderAsync(TestDatabase db)
+    {
+        var keys = new List<string>();
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using var read = new SqlCommand("SELECT [RecordKey] FROM [unit].[Receipt] ORDER BY [Ordinal];", connection);
+        await using SqlDataReader rows = await read.ExecuteReaderAsync(Ct);
+        while (await rows.ReadAsync(Ct))
+        {
+            keys.Add(Convert.ToHexStringLower((byte[])rows.GetValue(0)));
+        }
+
+        return [.. keys];
+    }
+
+    private static EvidenceRecord WithPayload(EvidenceRecord record, ProtectedPayload payload) =>
+        new(new EvidenceDraft(record.Stream, record.RecordKey, record.Transition, record.Target, record.ActivationId, record.Sequence, record.Utc, record.Facts, payload),
+            record.AttemptId, record.PrevHash);
+
+    private static EvidenceRecord WithFact(EvidenceRecord record, string name, string value) =>
+        new(new EvidenceDraft(record.Stream, record.RecordKey, record.Transition, record.Target, record.ActivationId, record.Sequence, record.Utc,
+                new Dictionary<string, string>(record.Facts, StringComparer.Ordinal) { [name] = value }, record.Payload),
+            record.AttemptId, record.PrevHash);
+
+    private static EvidenceRecord WithTarget(EvidenceRecord record, Target target) =>
+        new(new EvidenceDraft(record.Stream, record.RecordKey, record.Transition, target, record.ActivationId, record.Sequence, record.Utc, record.Facts, record.Payload),
+            record.AttemptId, record.PrevHash);
+
+    // An evidence store whose reads return what a transform makes of each stored record: other bytes behind the same receipt.
+    private sealed class ReplacingEvidence(DurableEvidenceStore inner, Func<EvidenceRecord, EvidenceRecord> transform) : IEvidenceWriter
+    {
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) => inner.AppendAsync(record, cancellationToken);
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) => inner.AppendManifestAsync(manifest, cancellationToken);
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.GetManifestAsync(attemptId, cancellationToken);
+
+        public async Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) =>
+            transform(await inner.ReadRecordAsync(receipt, cancellationToken));
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) => inner.AppendSealAsync(seal, cancellationToken);
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.VerifySealAsync(attemptId, cancellationToken);
+    }
+
+    // An evidence store where every ClaimFacts record was already written five minutes earlier by the same attempt (its
+    // response lost), so the unit's append adopts that write (412) and gets its receipt, with the earlier time.
+    private sealed class EarlierClaimFactsWrite(DurableEvidenceStore inner) : IEvidenceWriter
+    {
+        private static int _adopted;
+
+        public static int Adopted => Volatile.Read(ref _adopted);
+
+        public async Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default)
+        {
+            if (record.Transition != EvidenceTransitions.ClaimFacts)
+            {
+                return await inner.AppendAsync(record, cancellationToken);
+            }
+
+            EvidenceRecord earlier = new(
+                new EvidenceDraft(record.Stream, record.RecordKey, record.Transition, record.Target, record.ActivationId, record.Sequence, record.Utc.AddMinutes(-5), record.Facts, record.Payload),
+                record.AttemptId, record.PrevHash);
+            EvidenceReceipt first = await inner.AppendAsync(earlier, cancellationToken);
+            EvidenceReceipt adopted = await inner.AppendAsync(record, cancellationToken);
+            if (adopted == first)
+            {
+                Interlocked.Increment(ref _adopted);
+            }
+
+            return adopted;
+        }
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) => inner.AppendManifestAsync(manifest, cancellationToken);
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.GetManifestAsync(attemptId, cancellationToken);
+
+        public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) => inner.ReadRecordAsync(receipt, cancellationToken);
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) => inner.AppendSealAsync(seal, cancellationToken);
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.VerifySealAsync(attemptId, cancellationToken);
+    }
 
     private static QualifiedIdentity AnotherIdentity { get; } =
         new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse("Patient"), ResourceId.Parse("another-identity"));
@@ -794,6 +1360,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             LedgerFixture.Federation,
             new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, frozen),
             fixture.Facts(admissionId: admission, identities: frozen),
+            fixture.ClaimFactsFor(admission, frozen),
             LedgerFixture.Keys);
     }
 
@@ -807,7 +1374,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var facts = new LedgerReplayFacts(
             fixture.StableCaller, LedgerFixture.InteractionKind, token, fingerprint, LedgerFixture.CallerScopeHash, LedgerFixture.GrantDigest, fixture.AdmissionId, fixture.Identities);
         return LedgerIntent.Create(
-            federation, new AdmissionBinding(ledgerKey, fixture.AdmissionId, fingerprint, fixture.Target, DispatchInteraction.Update, fixture.Identities), facts, keys);
+            federation, new AdmissionBinding(ledgerKey, fixture.AdmissionId, fingerprint, fixture.Target, DispatchInteraction.Update, fixture.Identities), facts, fixture.ClaimFactsFor(), keys);
     }
 
     /// <summary>The fixture's protector, except that deriving a chain's record key fails.</summary>
