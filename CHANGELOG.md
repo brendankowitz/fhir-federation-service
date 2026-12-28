@@ -262,15 +262,19 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   R3); a SQL unit aborts with 503 on a mismatch.
 - **Placement SQL: the catalog advance procedure (vNext A3.3c-1; catalog commits still refused).** Migration
   `placement/0003_advance_catalog_counter` adds `[placement].[AdvanceCatalogCounter]`, the runtime's only way to advance
-  `[placement].[CatalogCounter]` and set an attempt's one-shot catalog range, inside a unit's transaction, in one round
-  trip. It refuses a call outside a transaction, a count below 1, a missing counter row and an attempt that is missing or
-  already has a range, and reads back the counter and the range with a locking read before it trusts its `OUTPUT` (an
-  `INSTEAD OF` trigger can make `OUTPUT` report an update that never happened); any refusal or difference rolls the
-  whole transaction back. **New grant:** the runtime needs `EXECUTE` on the procedure, and still no `UPDATE` on the
+  `[placement].[CatalogCounter]` or change an attempt's catalog range, inside a unit's transaction, in one round trip
+  (the runtime's `INSERT` on `[unit].[Attempt]` can still set a range; an insert procedure that fixes 0 and `NULL`,
+  A3.3c-2, must replace it before the catalog commit refusal lifts). It refuses a call outside a transaction, a count
+  below 1, a missing counter row and an attempt that is missing, sealed or already has a range, and reads back the
+  counter and the range after both writes, with locking reads, before it trusts its `OUTPUT` (an `INSTEAD OF` trigger can
+  make `OUTPUT` report an update that never happened, and a trigger on the attempt could move the counter); any refusal
+  or difference rolls the whole transaction back. A committed but unsealed ledger-only attempt cannot be told apart from
+  a fresh one, so it is not refused. **New grant:** the runtime needs `EXECUTE` on the procedure, and still no `UPDATE` on the
   counter or the attempt's range; `[placement]` and `[unit]` must keep one owner (`dbo`). No unit calls it until A3.3c-2.
   The embedded schema manifest is regenerated for it. A unit's evidence call abandoned at its bound is now observed, so
   a late fault never surfaces as an unobserved task exception; the unit and the ledger's evidence reads share one
-  bounded evidence-call helper. A ledger claim in a unit of another key lineage is documented as what it is since #154,
+  bounded evidence-call helper. The catalog now records each create pair it reserves, so the unit's freeze-time match sees
+  it; no create claim can be won yet, so a unit with a reservation is refused at that match. A ledger claim in a unit of another key lineage is documented as what it is since #154,
   a foreign unit (`ArgumentException`, not doomed).
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
