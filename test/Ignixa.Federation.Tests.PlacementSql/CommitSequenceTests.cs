@@ -147,6 +147,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             await Should.ThrowAsync<PlacementUnavailableException>(
                 () => unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), caller.Token));
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+            unit.RefusedAt.ShouldBe(SqlUnitStage.EvidenceAppend, "the cancellation is seen at the manifest read-back, before COMMIT");
         }
 
         store.Count(Boundary.Manifest).ShouldBe(1);

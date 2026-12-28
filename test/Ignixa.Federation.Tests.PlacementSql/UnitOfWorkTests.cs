@@ -411,7 +411,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         SqlPlacementUnits units = Units(db);
         var firstHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var victims = new List<(SqlUnitCommit Commit, PlacementUnitOutcome Outcome)>();
+        var victims = new List<(SqlUnitCommit Commit, PlacementUnitOutcome Outcome, SqlUnitStage? RefusedAt)>();
         int bodies = 0;
 
         Task<int> Run(PlacementLockKey key, int mine, int theirs, TaskCompletionSource held, TaskCompletionSource other) =>
@@ -441,7 +441,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
                     {
                         lock (victims)
                         {
-                            victims.Add((unit.Commit, unit.Outcome));
+                            victims.Add((unit.Commit, unit.Outcome, unit.RefusedAt));
                         }
                     }
                 }
@@ -458,7 +458,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
 
         runs.Count(run => run.IsCompletedSuccessfully).ShouldBe(1);
         runs.Single(run => !run.IsCompletedSuccessfully).Exception!.InnerException.ShouldBeOfType<PlacementUnavailableException>();
-        victims.ShouldBe([(SqlUnitCommit.RolledBack, PlacementUnitOutcome.NotFinished)]);
+        victims.ShouldBe([(SqlUnitCommit.RolledBack, PlacementUnitOutcome.NotFinished, (SqlUnitStage?)SqlUnitStage.CommitPreflight)], "the liveness probe found the transaction gone");
         bodies.ShouldBe(2, "a swallowed deadlock is not a restart");
     }
 
@@ -704,6 +704,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         int bodies = 0;
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
         PlacementUnitOutcome outcome = PlacementUnitOutcome.CommittedAndSealed;
+        SqlUnitStage? refusedAt = null;
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
         {
@@ -724,6 +725,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             {
                 commit = unit.Commit;
                 outcome = unit.Outcome;
+                refusedAt = unit.RefusedAt;
             }
 
             return 0;
@@ -732,6 +734,30 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         bodies.ShouldBe(1);
         commit.ShouldBe(SqlUnitCommit.RolledBack);
         outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        refusedAt.ShouldBe(SqlUnitStage.CommitPreflight, "the liveness probe found the session gone before COMMIT was sent");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
+    }
+
+    /// <summary>
+    /// A unit with no effective change whose caller cancels before it commits: COMMIT is never sent, so the unit rolls back
+    /// with 503 (not a cancellation) and records the commit preflight as the step that refused it.
+    /// </summary>
+    [Fact]
+    public async Task ACancelledNoChangeUnit_IsRolledBack_AtTheCommitPreflight()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await Units(db).BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct))
+        {
+            await ProbeAsync(unit, 1, Ct);
+            await caller.CancelAsync();
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], caller.Token));
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CommitPreflight);
+        }
+
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
     }
 

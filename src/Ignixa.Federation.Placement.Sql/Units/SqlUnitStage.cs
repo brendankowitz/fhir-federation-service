@@ -37,4 +37,10 @@ internal enum SqlUnitStage
 
     /// <summary>The catalog commit refusal (Addendum 9 R2), the last step before COMMIT.</summary>
     CatalogCommitRefusal,
+
+    /// <summary>
+    /// COMMIT was about to be sent and was not: the caller cancelled (before or after the liveness probe), or the probe
+    /// found the transaction already ended. Never set once COMMIT has been sent, whose outcome is then unknown.
+    /// </summary>
+    CommitPreflight,
 }
