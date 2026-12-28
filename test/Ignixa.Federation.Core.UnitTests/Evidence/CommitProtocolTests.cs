@@ -92,6 +92,19 @@ public sealed class CommitProtocolTests
     }
 
     [Fact]
+    public void Exclusion_IsRefusedForAnAttemptASealedUnitNamesAsAReliedOnDependency()
+    {
+        // The dependent's own member continues nothing external, so the attempt is a relied-on dependency, not a predecessor.
+        Guid next = Guid.NewGuid();
+        var dependent = new EvidenceManifest(next, Activation, Hash, [new ManifestMember(Member("ledger", 1, next), null)], Locks, [Receipt]);
+        dependent.Dependencies.Single().AttemptId.ShouldBe(Attempt);
+
+        var cut = new RecoveryCut(Fence, Hash, [Attempt], [], [dependent], Prefix, Prefix.Position);
+
+        AttemptSettlement.Classify(Attempt, Unit, SqlAttempt.MissingAfterRestore, SealStatus.Absent, cut).ShouldBe(AttemptOutcome.Uncertain);
+    }
+
+    [Fact]
     public void Exclusion_AfterRepairOfAnIndependentSurvivingObligation_IsNotRollback()
     {
         Guid repaired = Guid.NewGuid();
