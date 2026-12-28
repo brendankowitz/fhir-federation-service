@@ -142,6 +142,7 @@ public sealed class DurableEvidenceStoreTests
         }
         else
         {
+            // The replacement manifest still verifies under its own bytes, so only the seal's stored manifest hash refuses it.
             store.AlterManifestHash(Attempt);
             (await store.GetManifestAsync(Attempt, Ct)).ShouldNotBeNull().Receipt.ShouldNotBe(manifestReceipt);
         }

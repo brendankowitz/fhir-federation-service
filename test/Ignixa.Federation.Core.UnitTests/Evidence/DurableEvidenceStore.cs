@@ -34,7 +34,7 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
     private readonly object _gate = new();
     private readonly Dictionary<string, Stored<EvidenceReceipt>> _records = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, Stored<ManifestReceipt>> _manifests = [];
-    private readonly Dictionary<Guid, Stored<SealReceipt>> _seals = [];
+    private readonly Dictionary<Guid, byte[]> _seals = [];
     private readonly Dictionary<Boundary, Fault> _faults = [];
     private readonly HashSet<Guid> _unreadableManifests = [];
 
@@ -218,22 +218,23 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         lock (_gate)
         {
             ThrowIfUnavailable(Boundary.Seal);
-            if (!_seals.TryGetValue(attemptId, out Stored<SealReceipt>? stored))
+            if (!_seals.TryGetValue(attemptId, out byte[]? sealBytes))
             {
                 return Task.FromResult<SealReceipt?>(null);
             }
 
-            // A seal verifies only against the manifest it names: that manifest must still be readable under the receipt
-            // the seal holds, and the seal's bytes must be the one seal that manifest and the stored range derive.
-            ManifestReceipt named = stored.Receipt.Seal.Manifest;
+            // As a Blob reader must, it holds only the two documents' bytes: the manifest verifies under the hash of its
+            // own stored bytes, and the seal decodes only when it is the one seal that manifest derives, so a seal whose
+            // stored manifest hash is not that manifest's fails its re-encoding comparison.
             if (_unreadableManifests.Contains(attemptId) || !_manifests.TryGetValue(attemptId, out Stored<ManifestReceipt>? manifest))
             {
                 throw new PlacementUnavailableException();
             }
 
+            var named = new ManifestReceipt(attemptId, Hash(manifest.Bytes));
             EvidenceManifest verified = Decoded(() => EvidenceManifest.Decode(manifest.Bytes, named));
-            CommitSeal seal = Decoded(() => CommitSeal.Decode(stored.Bytes, verified, named));
-            return Task.FromResult<SealReceipt?>(new SealReceipt(seal, Hash(stored.Bytes)));
+            CommitSeal seal = Decoded(() => CommitSeal.Decode(sealBytes, verified, named));
+            return Task.FromResult<SealReceipt?>(new SealReceipt(seal, Hash(sealBytes)));
         }
     }
 
@@ -313,10 +314,12 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         lock (_gate)
         {
             Fault? fault = TakeAppendFault(Boundary.Seal);
-            if (_seals.TryGetValue(attempt, out Stored<SealReceipt>? existing))
+            if (_seals.TryGetValue(attempt, out byte[]? existing))
             {
-                // The same attempt, manifest and mapping encode to the same bytes: adopt the original receipt.
-                return existing.Bytes.AsSpan().SequenceEqual(bytes) ? Task.FromResult(existing.Receipt) : throw new PlacementUnavailableException();
+                // The same attempt, manifest and mapping encode to the same bytes: adopt them, so the receipt is the original's.
+                return existing.AsSpan().SequenceEqual(bytes)
+                    ? Task.FromResult(new SealReceipt(seal, Hash(existing)))
+                    : throw new PlacementUnavailableException();
             }
 
             if (fault == Fault.FailBeforeWrite)
@@ -324,9 +327,8 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
                 throw new PlacementUnavailableException();
             }
 
-            var receipt = new SealReceipt(seal, Hash(bytes));
-            _seals[attempt] = new Stored<SealReceipt>(bytes, receipt);
-            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(receipt);
+            _seals[attempt] = bytes;
+            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(new SealReceipt(seal, Hash(bytes)));
         }
     }
 
