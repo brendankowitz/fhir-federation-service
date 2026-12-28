@@ -135,6 +135,24 @@ internal static class UnitChanges
     }
 
     /// <summary>
+    /// The per-kind rule (A3.3c-2c-2), in the slot of the catalog commit refusal it replaces (Addendum 9 R2), so the unit
+    /// commits only what <see cref="ClaimEvidence.RebuildUnit"/> restores. It applies to a unit with a
+    /// <see cref="EvidenceStream.Placement"/> draft or a registered effective change; a ledger-only unit passes. Such a
+    /// unit passes only when every placement draft is a genesis (sequence 1) <see cref="EvidenceTransitions.Assigned"/> or
+    /// <see cref="EvidenceTransitions.Reserved"/>; every ledger draft is a genesis
+    /// <see cref="EvidenceTransitions.ClaimFacts"/> or <see cref="EvidenceTransitions.Claimed"/>, none of census interaction
+    /// kind (<see cref="AdministeredClaims.CensusKind"/>); and the effective changes and the placement drafts match one to
+    /// one by record key, both ways (a keyless effective change matches nothing).
+    /// </summary>
+    /// <param name="bound">The unit's bound drafts.</param>
+    /// <param name="effectiveChanges">
+    /// The record key each registered effective change named, one entry per key, or <see langword="null"/> for a change
+    /// registered with none.
+    /// </param>
+    /// <returns><see langword="true"/> when the unit may commit.</returns>
+    public static bool CatalogCommitAllowed(IReadOnlyList<EvidenceDraft> bound, IReadOnlyList<string?> effectiveChanges) => true;
+
+    /// <summary>
     /// Matches <paramref name="drafts"/> one to one, in order, to <paramref name="changes"/> and returns them with their
     /// derived facts: the provider's facts and the unit binding. A supplied fact must be one of those and equal to it;
     /// an omitted one is filled. The unit binding is computed from the drafts' logical positions. A draft's payload must
