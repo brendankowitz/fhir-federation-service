@@ -24,14 +24,20 @@ internal sealed class ContinuationKeyRingSettings
     /// <summary>A certificate this close to expiry is reported, not refused (design §7.4.1).</summary>
     internal static readonly TimeSpan CertificateWarningLead = TimeSpan.FromDays(30);
 
-    private static readonly string[] Fields = ["Mode", "Path", "Certificate", "PreviousCertificates", "AllowUnencryptedKeys"];
+    private static readonly string[] Fields = ["Mode", "Path", "RevocationsPath", "Certificate", "PreviousCertificates", "AllowUnencryptedKeys"];
     private static readonly string[] CertificateFields = ["Path", "PasswordEnvironmentVariable"];
 
     private ContinuationKeyRingSettings(
-        ContinuationKeyRingMode mode, DirectoryInfo? directory, X509Certificate2? certificate, IReadOnlyList<X509Certificate2> previous, bool allowUnencrypted)
+        ContinuationKeyRingMode mode,
+        DirectoryInfo? directory,
+        DirectoryInfo? revocations,
+        X509Certificate2? certificate,
+        IReadOnlyList<X509Certificate2> previous,
+        bool allowUnencrypted)
     {
         Mode = mode;
         Directory = directory;
+        Revocations = revocations;
         Certificate = certificate;
         PreviousCertificates = previous;
         AllowUnencryptedKeys = allowUnencrypted;
@@ -41,6 +47,12 @@ internal sealed class ContinuationKeyRingSettings
 
     /// <summary>Gets the shared ring directory, only in <see cref="ContinuationKeyRingMode.Shared"/>.</summary>
     public DirectoryInfo? Directory { get; }
+
+    /// <summary>
+    /// Gets the revocation record's directory (<c>RevocationsPath</c>), only in <see cref="ContinuationKeyRingMode.Shared"/>;
+    /// <see langword="null"/> when the operator hasn't configured one.
+    /// </summary>
+    public DirectoryInfo? Revocations { get; }
 
     /// <summary>Gets the certificate that encrypts new keys at rest, or <see langword="null"/> when keys are stored unencrypted.</summary>
     public X509Certificate2? Certificate { get; }
@@ -61,7 +73,7 @@ internal sealed class ContinuationKeyRingSettings
         IConfigurationSection section = configuration.GetSection(SectionName);
         if (!section.Exists())
         {
-            return new ContinuationKeyRingSettings(ContinuationKeyRingMode.Unset, null, null, [], false);
+            return new ContinuationKeyRingSettings(ContinuationKeyRingMode.Unset, null, null, null, [], false);
         }
 
         if (!string.IsNullOrEmpty(section.Value))
@@ -71,11 +83,12 @@ internal sealed class ContinuationKeyRingSettings
 
         if (section.GetChildren().FirstOrDefault(s => !Fields.Contains(s.Key, StringComparer.OrdinalIgnoreCase)) is { } unexpected)
         {
-            throw Invalid($"unexpected setting '{unexpected.Key}'; expected only Mode, Path, Certificate, PreviousCertificates and AllowUnencryptedKeys");
+            throw Invalid($"unexpected setting '{unexpected.Key}'; expected only Mode, Path, RevocationsPath, Certificate, PreviousCertificates and AllowUnencryptedKeys");
         }
 
         string? mode = Scalar(section, "Mode");
         string? path = Scalar(section, "Path");
+        string? revocations = Scalar(section, "RevocationsPath");
         bool allowUnencrypted = Scalar(section, "AllowUnencryptedKeys") switch
         {
             null => false,
@@ -96,12 +109,12 @@ internal sealed class ContinuationKeyRingSettings
                 throw Invalid("Mode must be Ephemeral, or omitted with a Path");
             }
 
-            if (path is not null || certificate.Exists() || previous.Exists() || allowUnencrypted)
+            if (path is not null || revocations is not null || certificate.Exists() || previous.Exists() || allowUnencrypted)
             {
                 throw Invalid("Mode = Ephemeral takes no other settings");
             }
 
-            return new ContinuationKeyRingSettings(ContinuationKeyRingMode.Ephemeral, null, null, [], false);
+            return new ContinuationKeyRingSettings(ContinuationKeyRingMode.Ephemeral, null, null, null, [], false);
         }
 
         if (string.IsNullOrEmpty(path) || !System.IO.Path.IsPathFullyQualified(path))
@@ -109,10 +122,14 @@ internal sealed class ContinuationKeyRingSettings
             throw Invalid("Path must be an absolute directory, or set Mode = Ephemeral");
         }
 
-        // DirectoryInfo collapses these lexically, which can disagree with the directory symbolic links really lead to.
-        if (path.Split('/', '\\').Any(segment => segment is "." or ".."))
+        if (HasDotSegment(path))
         {
             throw Invalid("Path must not contain . or .. segments");
+        }
+
+        if (revocations is not null && (revocations.Length == 0 || !System.IO.Path.IsPathFullyQualified(revocations) || HasDotSegment(revocations)))
+        {
+            throw Invalid("RevocationsPath must be an absolute directory without . or .. segments");
         }
 
         if (certificate.Exists() == allowUnencrypted)
@@ -129,8 +146,12 @@ internal sealed class ContinuationKeyRingSettings
 
         X509Certificate2? current = certificate.Exists() ? Load(certificate, "Certificate") : null;
         X509Certificate2[] older = [.. previous.GetChildren().Select((c, i) => Load(c, $"PreviousCertificates:{i}"))];
-        return new ContinuationKeyRingSettings(ContinuationKeyRingMode.Shared, new DirectoryInfo(path), current, older, allowUnencrypted);
+        return new ContinuationKeyRingSettings(
+            ContinuationKeyRingMode.Shared, new DirectoryInfo(path), revocations is null ? null : new DirectoryInfo(revocations), current, older, allowUnencrypted);
     }
+
+    // DirectoryInfo collapses these lexically, which can disagree with the directory symbolic links really lead to.
+    private static bool HasDotSegment(string path) => path.Split('/', '\\').Any(segment => segment is "." or "..");
 
     private static string? Scalar(IConfigurationSection section, string key)
     {

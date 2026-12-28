@@ -54,6 +54,25 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   A new `continuation-keys` readiness check is Degraded, with a startup warning, when no ring is configured, and
   Unhealthy while a shared ring has no usable key. A link under a key revoked on the share is refused within one check
   on every replica, from the key id in the link, whatever ring Data Protection still has cached.
+- **Continuation key ring revocation record (#134).** `Federation:KeyRing:RevocationsPath` names a provisioned directory
+  (marker `ignixa-revocations.id`) outside the ring and its backups. Each ring check reads it first, refuses every key the
+  ring or the record revokes, records the ring's new revocations (one owner-only file per key, or per revoke-all), writes
+  back an entry that disappears, and revokes a recorded key on the share again, so restoring the ring from a backup taken
+  before a revocation no longer brings the key back. A replica is not ready until it has read the record since start;
+  later, an unreadable or hung record is Degraded (every record call is bounded) and a corrupt, misnamed or future-dated
+  entry is Unhealthy. The record's marker holds a random id: startup refuses a record whose marker is found in the ring,
+  and warns when it shares the ring's storage; a shared ring without one is Degraded with a startup warning. Recording
+  needs no ring lock; only re-revoking on the share does. While the ring has no usable key, searches and `next` GETs
+  answer 503 `transient` instead of 500 or 400, except a link under a revoked key (400). An entry is known by its name:
+  damaged content is honoured from the name (Degraded, naming the file, never repaired); only a `revoked-*` file whose
+  name can't be read closes the gate, until a clean read. Once a replica has seen a revocation, in the ring (including a
+  key revoked while its key file is absent, and a revoke-all covering no current key) or the record, no later read,
+  outage or restore makes the key acceptable there, and it is recorded for restarts. Record writes come after the ring's
+  own work under one per-check budget, entries are flushed to disk before their rename, and at most two record calls are
+  ever outstanding. One bad file never makes a replica forget a revocation: every record file is read, a name is judged
+  before its file is touched (a file that can't be inspected is honoured from its name), and a ring read that fails
+  still refuses and records every revocation it found. A directory, or a link of any kind, with an entry's name is
+  honoured from its name and never followed (the record is unavailable, naming it).
 - **vNext write admission ([V1](docs/vnext/decisions.md#v1), A1), off by default.** `Federation:Writes:Enabled`,
   independent `Federation:Host:WriteRoles` grants and a per-shard `WriteAuth` that must name a different principal from
   `Auth`; while writes are disabled both are ignored, so stale write settings cannot affect a read-only host. Enabled,
@@ -431,6 +450,19 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   final freeze before any production evidence. Until both parts have passed and the final freeze is explicitly recorded,
   v1 may change only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors
   and passing compatibility and recovery tests.
+
+- **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
+  `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
+  (`If-None-Match: *`), a conflict (including an immutability-policy or legal-hold 409) adopts only what the evidence
+  writer contract allows and refuses everything else with the stored bytes untouched, nothing is deleted or
+  overwritten, and the container is never created. A stored blob over its document's size cap is refused without its
+  content being read, and every store failure leaves the writer as the payload-free
+  `PlacementUnavailableException`, a truncated body included; only the caller's own cancellation propagates, and a
+  token already cancelled sends nothing. Every call returns its task before doing any work. The container client must
+  read from the primary only. Every type is internal and no host references it, so nothing can register it; a Core
+  unit test and the writer's test project guard that. The production erasure profile (#157) still blocks production
+  evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race, oversized-blob and
+  missing-container tests against Azurite, and its stub-transport tests.
 
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled

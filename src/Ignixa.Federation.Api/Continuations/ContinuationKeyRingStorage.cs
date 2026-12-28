@@ -27,20 +27,49 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     public bool IsProvisioned => File.Exists(System.IO.Path.Combine(Directory.FullName, MarkerFileName));
 
     /// <inheritdoc />
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
     public override IReadOnlyCollection<XElement> GetAllElements()
     {
+        t_lastRead = null;
         RequireProvisioned();
 
-        // Any file that can't be read fails the whole read, as in the framework: it may hold a revocation.
+        // Any file that can't be read fails the whole read, as in the framework: it may hold a revocation. Every other file
+        // is still read first, and what was read is kept for the key ring cycle, which refuses every revocation it finds
+        // even though the read fails.
         var elements = new List<XElement>();
-        foreach (FileInfo file in Directory.EnumerateFiles("*.xml", SearchOption.TopDirectoryOnly))
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failed = null;
+        try
         {
-            using FileStream stream = file.OpenRead();
-            elements.Add(XElement.Load(stream));
+            foreach (FileInfo file in Directory.EnumerateFiles("*.xml", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    using FileStream stream = file.OpenRead();
+                    elements.Add(XElement.Load(stream));
+                }
+                catch (Exception ex)
+                {
+                    failed ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // The listing itself: nothing more can be read.
+            failed ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
         }
 
-        return elements.AsReadOnly();
+        IReadOnlyCollection<XElement> read = elements.AsReadOnly();
+        t_lastRead = (this, read, failed is null);
+        failed?.Throw();
+        return read;
     }
+
+    // The elements the last read on this thread returned, so the key ring cycle can tell its keys' revocations apart from
+    // the very read Data Protection made its keys from (GetAllKeys reads synchronously, on the caller's thread).
+    [ThreadStatic]
+    private static (ContinuationKeyRingRepository Ring, IReadOnlyCollection<XElement> Elements, bool Whole)? t_lastRead;
 
     /// <inheritdoc />
     public override void StoreElement(XElement element, string friendlyName)
@@ -80,6 +109,30 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
         return new FileStream(path, options);
     }
 
+    /// <summary>
+    /// Judges one file by the ring's rules, on the file alone wherever it sits: a symbolic link could live anywhere with any
+    /// permissions and the gateway never writes one; otherwise, on Linux, who besides the owner may read it.
+    /// </summary>
+    /// <param name="file">A fresh <see cref="FileInfo"/>, so a mode changed since an earlier look is seen.</param>
+    /// <returns>The widest exposure found.</returns>
+    public static FileExposure ExposureOf(FileInfo file)
+    {
+        if (file.LinkTarget is not null)
+        {
+            return FileExposure.Link;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            return FileExposure.None;
+        }
+
+        UnixFileMode mode = file.UnixFileMode;
+        return (mode & UnixFileMode.OtherRead) != 0 ? FileExposure.Others
+            : (mode & UnixFileMode.GroupRead) != 0 ? FileExposure.Group
+            : FileExposure.None;
+    }
+
     private void RequireProvisioned()
     {
         if (!IsProvisioned)
@@ -87,6 +140,99 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
             throw new IOException(NotProvisioned);
         }
     }
+
+    /// <summary>
+    /// The ring's revocation elements, which <see cref="IKey"/> doesn't tell apart (the dates of its revoke-alls, Data
+    /// Protection's <c>RevokeAllKeys</c>: a <c>revocation</c> naming key <c>*</c>, which revokes every key created before
+    /// it; and the keys revoked one by one), as the last read of this ring on the calling thread returned them, without
+    /// reading the ring again: what the keys that read returned were revoked by.
+    /// </summary>
+    /// <returns><see langword="null"/> when this thread's last read of the ring failed, or there was none.</returns>
+    /// <exception cref="FormatException">A revocation is malformed.</exception>
+    public RingRevocations? RevocationsOfLastRead()
+    {
+        if (t_lastRead is not { Whole: true } last || !ReferenceEquals(last.Ring, this))
+        {
+            return null;
+        }
+
+        var all = new List<DateTimeOffset>();
+        var keys = new HashSet<Guid>();
+        foreach (XElement revocation in last.Elements.Where(e => e.Name.LocalName == "revocation"))
+        {
+            Parse(revocation, all, keys);
+        }
+
+        return new RingRevocations(all, keys);
+    }
+
+    /// <summary>
+    /// Every revocation the last read of this ring on the calling thread found, whether or not that read failed (a file
+    /// that couldn't be read, a revocation Data Protection couldn't parse): each one that can be parsed, skipping those
+    /// that can't. For refusing what the read found when the check it was for fails.
+    /// </summary>
+    /// <returns><see langword="null"/> when this thread has no read of this ring.</returns>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
+    public RingRevocations? RevocationsFoundByLastRead()
+    {
+        if (t_lastRead is not { } last || !ReferenceEquals(last.Ring, this))
+        {
+            return null;
+        }
+
+        var all = new List<DateTimeOffset>();
+        var keys = new HashSet<Guid>();
+        foreach (XElement revocation in last.Elements.Where(e => e.Name.LocalName == "revocation"))
+        {
+            try
+            {
+                Parse(revocation, all, keys);
+            }
+            catch (Exception)
+            {
+                // That one can't be parsed (malformed, or a date out of range); the others still count.
+            }
+        }
+
+        return new RingRevocations(all, keys);
+    }
+
+    private static void Parse(XElement revocation, List<DateTimeOffset> all, HashSet<Guid> keys)
+    {
+        string id = (string?)revocation.Elements().FirstOrDefault(k => k.Name.LocalName == "key")?.Attribute("id")
+            ?? throw new FormatException("A revocation names no key.");
+        if (id == "*")
+        {
+            all.Add(System.Xml.XmlConvert.ToDateTimeOffset(
+                (string?)revocation.Elements().FirstOrDefault(d => d.Name.LocalName == "revocationDate") ?? throw new FormatException("A revoke-all has no date.")));
+        }
+        else
+        {
+            keys.Add(Guid.Parse(id));
+        }
+    }
+}
+
+/// <summary>The ring's revocation elements.</summary>
+/// <param name="RevokeAll">The date of each revoke-all; each revokes every key created strictly before it.</param>
+/// <param name="Keys">The keys revoked one by one.</param>
+internal sealed record RingRevocations(IReadOnlyList<DateTimeOffset> RevokeAll, IReadOnlySet<Guid> Keys);
+
+/// <summary>Who besides its owner can reach a file in the ring or the revocation record (Linux modes; links everywhere).</summary>
+internal enum FileExposure
+{
+    /// <summary>Owner-only, or on Windows, a real file.</summary>
+    None,
+
+    /// <summary>The group may read it.</summary>
+    Group,
+
+    /// <summary>Other users may read it.</summary>
+    Others,
+
+    /// <summary>It is a symbolic link.</summary>
+    Link,
 }
 
 /// <summary>Data Protection's key manager, with a cache expiration the key ring cycle can trigger.</summary>
@@ -210,12 +356,12 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
             : null;
 
     /// <summary>
-    /// Replaces the revoked key ids with those of a ring the cycle has just read in full. Only a successful read calls this,
-    /// so an outage never shrinks the set.
+    /// Replaces the revoked key ids with those a check has just established from a full read of the ring (and of the
+    /// revocation record, when there is one). Only such a check calls this, so an outage never shrinks the set.
     /// </summary>
-    /// <param name="all">Every key the read found.</param>
-    public void ObserveRevocations(IEnumerable<IKey> all) =>
-        Volatile.Write(ref _revoked, all.Where(k => k.IsRevoked).Select(k => k.KeyId).ToFrozenSet());
+    /// <param name="revoked">Every key id the check found revoked.</param>
+    public void ObserveRevocations(IEnumerable<Guid> revoked) =>
+        Volatile.Write(ref _revoked, revoked.ToFrozenSet());
 
     private bool IsRevoked(ReadOnlySpan<byte> payload) =>
         KeyId(payload) is { } id && Volatile.Read(ref _revoked).Contains(id);
@@ -227,18 +373,20 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
     {
         public IDataProtector CreateProtector(string purpose) => new GatedProtector(inner.CreateProtector(purpose), gate);
 
+        // The serving provider issuing under a revoked key, or a closed gate, is retryable: a successor or a usable ring
+        // comes back. Neither ever issues a link.
         public byte[] Protect(byte[] plaintext)
         {
-            byte[] protectedData = gate.Usable ? inner.Protect(plaintext) : throw new InvalidOperationException("The continuation key ring has no usable key.");
-            return gate.IsRevoked(protectedData)
-                ? throw new InvalidOperationException("Data Protection protected with a revoked continuation key.")
-                : protectedData;
+            byte[] protectedData = gate.Usable ? inner.Protect(plaintext) : throw new ContinuationKeysUnavailableException();
+            return gate.IsRevoked(protectedData) ? throw new ContinuationKeysUnavailableException() : protectedData;
         }
 
-        // A payload without a readable header goes to the framework, which refuses it.
+        // A link under a revoked key is refused for good (400), whatever the gate's state; any other link while the gate is
+        // closed may still be good, so it is retryable (503). A payload without a readable header goes to the framework,
+        // which refuses it.
         public byte[] Unprotect(byte[] protectedData) =>
-            !gate.Usable ? throw new CryptographicException("The continuation key ring has no usable key.")
-            : gate.IsRevoked(protectedData) ? throw new CryptographicException("The continuation key has been revoked.")
+            gate.IsRevoked(protectedData) ? throw new CryptographicException("The continuation key has been revoked.")
+            : !gate.Usable ? throw new ContinuationKeysUnavailableException()
             : inner.Unprotect(protectedData);
     }
 

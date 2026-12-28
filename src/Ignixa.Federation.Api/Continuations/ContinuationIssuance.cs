@@ -20,6 +20,9 @@ internal sealed class ContinuationIssuance
     /// <summary>The caller refused the selected token before any store mutation.</summary>
     internal static readonly ContinuationIssuance TokenRejected = new(ContinuationIssuanceOutcome.TokenRejected, null, 0);
 
+    /// <summary>The refusal while the continuation key ring can't be used.</summary>
+    internal static readonly ContinuationIssuance KeysUnavailable = new(ContinuationIssuanceOutcome.KeysUnavailable, null, 0);
+
     private ContinuationIssuance(ContinuationIssuanceOutcome outcome, string? token, long deadlineTicks)
     {
         Outcome = outcome;
