@@ -4,6 +4,7 @@ using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Placement.Sql.Ledger;
+using Ignixa.Federation.Placement.Sql.Units;
 using Shouldly;
 
 namespace Ignixa.Federation.Placement.Sql.UnitTests;
@@ -26,16 +27,16 @@ public sealed class SqlMutationLedgerTests
     public void WithoutCountedReplayFactSealing_TheStoreRefusesToStart()
     {
         InvalidOperationException error = Should.Throw<InvalidOperationException>(
-            () => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing: null, Evidence));
+            () => new SqlMutationLedger(Units, "federation", Keys, sealing: null, Evidence));
 
         error.Message.ShouldBe(SqlMutationLedger.NoReplayFactSealing);
     }
 
     [Fact]
-    public void WithoutAConnectionStringOrFederation_TheStoreRefusesToStart()
+    public void WithoutUnitsOrAFederation_TheStoreRefusesToStart()
     {
-        Should.Throw<ArgumentException>(() => new SqlMutationLedger(" ", "federation", Keys, sealing: null, Evidence));
-        Should.Throw<ArgumentException>(() => new SqlMutationLedger("Server=unused", string.Empty, Keys, sealing: null, Evidence));
+        Should.Throw<ArgumentNullException>(() => new SqlMutationLedger(null!, "federation", Keys, sealing: null, Evidence));
+        Should.Throw<ArgumentException>(() => new SqlMutationLedger(Units, string.Empty, Keys, sealing: null, Evidence));
     }
 
     // #118: a read opens the claim facts from their evidence, so the store needs the evidence store its units write to.
@@ -44,35 +45,18 @@ public sealed class SqlMutationLedgerTests
     {
         var sealing = new ReplayFactSealing(new NoProtector(), new NoCounter());
 
-        Should.Throw<ArgumentNullException>(() => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, evidence: null!));
+        Should.Throw<ArgumentNullException>(() => new SqlMutationLedger(Units, "federation", Keys, sealing, evidence: null!));
     }
 
-    // #151 (Copilot JaJMV): Command Timeout=0 is an infinite wait, so a locking replay read could hang for good behind a claim
-    // in flight; the store refuses it at construction. A positive timeout, or none (the default), is accepted.
+    // #118 follow-up (Ja9p3): the ledger reads through its units' open-and-fence path and claims in their units, so its key
+    // protector must be of the units' key lineage, or it would derive locks and record keys no unit of them holds.
     [Fact]
-    public void WithAnInfiniteCommandTimeout_TheStoreRefusesToStart()
+    public void AKeyProtectorOfAnotherLineage_IsRefused()
     {
         var sealing = new ReplayFactSealing(new NoProtector(), new NoCounter());
+        var other = new HmacPlacementKeyProtector(new byte[32], "another-lineage.1");
 
-        ArgumentException error = Should.Throw<ArgumentException>(
-            () => new SqlMutationLedger("Server=unused;Database=unused;Command Timeout=0", "federation", Keys, sealing, Evidence));
-        error.ParamName.ShouldBe("connectionString");
-        _ = new SqlMutationLedger("Server=unused;Database=unused;Command Timeout=5", "federation", Keys, sealing, Evidence);
-        _ = new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence);
-    }
-
-    // #118 follow-up (Ja9p3): the read's lock timeout is checked against the same bound.
-    [Theory]
-    [InlineData(0L)]
-    [InlineData(6_000_000_001L)]
-    [InlineData(long.MaxValue)]
-    public void ALockTimeoutOutsideTheBound_IsRefused(long ticks)
-    {
-        var sealing = new ReplayFactSealing(new NoProtector(), new NoCounter());
-
-        Should.Throw<ArgumentOutOfRangeException>(
-            () => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence, lockTimeout: TimeSpan.FromTicks(ticks)))
-            .ParamName.ShouldBe("lockTimeout");
+        Should.Throw<ArgumentException>(() => new SqlMutationLedger(Units, "federation", other, sealing, Evidence)).ParamName.ShouldBe("keys");
     }
 
     // #151 (Copilot JagkD): an evidence timeout outside the placement timeout bound (above zero, at most ten minutes) is
@@ -88,12 +72,15 @@ public sealed class SqlMutationLedgerTests
         var sealing = new ReplayFactSealing(new NoProtector(), new NoCounter());
 
         Should.Throw<ArgumentOutOfRangeException>(
-            () => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence, TimeSpan.FromTicks(ticks)))
+            () => new SqlMutationLedger(Units, "federation", Keys, sealing, Evidence, TimeSpan.FromTicks(ticks)))
             .ParamName.ShouldBe("evidenceTimeout");
-        _ = new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence, PlacementTimeouts.Max);
+        _ = new SqlMutationLedger(Units, "federation", Keys, sealing, Evidence, PlacementTimeouts.Max);
     }
 
     private static readonly IEvidenceWriter Evidence = new NoEvidence();
+
+    // Units that never connect: construction and the static checks touch no database.
+    private static SqlPlacementUnits Units => new("Server=unused;Database=unused", "unused", Guid.NewGuid(), Keys.KeyId, TimeSpan.FromSeconds(5), Evidence);
 
     // Construction never touches these.
     private sealed class NoEvidence : IEvidenceWriter

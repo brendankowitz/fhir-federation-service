@@ -407,7 +407,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         LedgerIntent intent = new LedgerFixture().Intent();
         SqlPlacementUnits units = await UnitsAsync(db);
-        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, new FailingRecordKeys(), Sealing(db.ConnectionString), StoreFor(db.ConnectionString));
+        var ledger = new SqlMutationLedger(ReaderUnits(db.ConnectionString), LedgerFixture.Federation, new FailingRecordKeys(), Sealing(db.ConnectionString), StoreFor(db.ConnectionString));
         using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
@@ -653,7 +653,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
-    // #118 (Juniper): the wait on a claim in flight is bounded by the command timeout and ends in 503.
+    // #118 (Juniper): the wait on a claim in flight is bounded (now by the units' lock timeout, at the claim's ledger lock)
+    // and ends in 503.
     [Fact]
     public async Task AReplayBlockedPastTheCommandTimeout_Is503()
     {
@@ -661,7 +662,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var fixture = new LedgerFixture();
         LedgerIntent intent = fixture.Intent();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        SqlMutationLedger impatient = Ledger(new SqlConnectionStringBuilder(db.ConnectionString) { CommandTimeout = 2 }.ConnectionString);
+        SqlMutationLedger impatient = Ledger(db.ConnectionString, units: ReaderUnits(db.ConnectionString, TimeSpan.FromSeconds(2)));
         SqlPlacementUnits units = await UnitsAsync(db);
         using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
@@ -685,7 +686,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
         IEvidenceWriter evidence = new StallingEvidence(StoreFor(db.ConnectionString), behaviour == "never answers");
         var ledger = new SqlMutationLedger(
-            db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence, evidenceTimeout: TimeSpan.FromMilliseconds(500));
+            ReaderUnits(db.ConnectionString), LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence, evidenceTimeout: TimeSpan.FromMilliseconds(500));
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct).WaitAsync(Long, Ct));
     }
@@ -746,18 +747,18 @@ public sealed class LedgerTests(SqlServerContainer sql)
     }
 
     // #151 (Copilot JaJMm): a read closes its SQL connection before either evidence read, so an evidence store that stalls
-    // holds no connection and no lock. The ledger's connections here are unpooled under their own application name, so a
-    // closed connection leaves no session; at each evidence read the server shows neither a session nor a lock of it.
+    // holds no connection and no lock. Every unit here (the claim's and the read's) is unpooled, so a closed connection
+    // leaves no session; at each evidence read the server shows neither a session nor a lock of the units' application in
+    // this database.
     [Fact]
     public async Task AReadHoldsNoConnectionOrLock_DuringItsEvidenceReads()
     {
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
-        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
-        string application = "ledger-read-" + Guid.NewGuid().ToString("N");
-        string unpooled = new SqlConnectionStringBuilder(db.ConnectionString) { Pooling = false, ApplicationName = application }.ConnectionString;
-        var evidence = new SessionProbingEvidence(StoreFor(db.ConnectionString), db.ConnectionString, application);
-        var ledger = new SqlMutationLedger(unpooled, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+        string unpooled = new SqlConnectionStringBuilder(db.ConnectionString) { Pooling = false }.ConnectionString;
+        (await ClaimSealedAsync(await UnitsAsync(db, connectionString: unpooled), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        var evidence = new SessionProbingEvidence(StoreFor(db.ConnectionString), db.ConnectionString, "Ignixa placement unit");
+        var ledger = new SqlMutationLedger(ReaderUnits(unpooled), LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
         (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
 
@@ -784,16 +785,17 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
     }
 
-    // #151 (Copilot Jagkf): SqlClient's InvalidOperationException (here an exhausted pool: the ledger's only pooled
-    // connection is held, so its open times out waiting) is the payload-free 503 on a read, never SqlClient's message.
+    // #151 (Copilot Jagkf): SqlClient's InvalidOperationException (here an exhausted pool: the read's units have one pooled
+    // connection, held by an open unit, so the read's open times out waiting) is the payload-free 503, never its message.
     [Fact]
     public async Task AReadThatCannotGetAPooledConnection_Is503()
     {
         await using TestDatabase db = await MigratedAsync();
-        string onePooled = new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 2, Enlist = false }.ConnectionString;
-        SqlMutationLedger ledger = Ledger(onePooled);
-        await using var holding = new SqlConnection(onePooled);
-        await holding.OpenAsync(Ct);
+        await UnitsAsync(db);
+        string onePooled = new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 2 }.ConnectionString;
+        SqlPlacementUnits units = ReaderUnits(onePooled);
+        SqlMutationLedger ledger = Ledger(db.ConnectionString, units: units);
+        await using SqlPlacementUnitOfWork holding = await units.BeginAsync(ClaimLocks(new LedgerFixture("holder").Intent()), Ct);
 
         var fixture = new LedgerFixture();
         await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct).WaitAsync(Long, Ct));
@@ -807,7 +809,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         LedgerIntent intent = new LedgerFixture().Intent();
         var keys = new SelfCancellingKeys(LedgerFixture.Keys);
-        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, keys, Sealing(db.ConnectionString), StoreFor(db.ConnectionString));
+        var ledger = new SqlMutationLedger(ReaderUnits(db.ConnectionString), LedgerFixture.Federation, keys, Sealing(db.ConnectionString), StoreFor(db.ConnectionString));
         SqlPlacementUnits units = await UnitsAsync(db);
         using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
@@ -875,6 +877,50 @@ public sealed class LedgerTests(SqlServerContainer sql)
             {
                 // The claim's attempt was not settled yet when the replay read it: 503, which is allowed; absence is not.
             }
+        }
+    }
+
+    public static TheoryData<string> FenceFailures => ["another activation", "another database", "a closed gate", "no activation row"];
+
+    // #118 follow-up (parent, Ja9p3): a read opens through the units' one open-and-fence path, so every check F makes holds
+    // for it too. Under another activation, with another expected database, behind a closed gate or with no activation row
+    // at all, the read is 503 and reads nothing: no evidence record is read, so no record can be returned.
+    [Theory]
+    [MemberData(nameof(FenceFailures))]
+    public async Task AReadWhoseFenceFails_Is503_AndReadsNothing(string failure)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        int evidenceReads = 0;
+        var evidence = new ReplacingEvidence(StoreFor(db.ConnectionString), record =>
+        {
+            Interlocked.Increment(ref evidenceReads);
+            return record;
+        });
+        SqlPlacementUnits units = failure switch
+        {
+            "another activation" => new SqlPlacementUnits(db.ConnectionString, db.Name, Guid.NewGuid(), LedgerFixture.KeyId, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString)),
+            "another database" => new SqlPlacementUnits(db.ConnectionString, "another_database", UnitActivation, LedgerFixture.KeyId, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString)),
+            _ => ReaderUnits(db.ConnectionString),
+        };
+        if (failure == "a closed gate")
+        {
+            await db.ExecuteAsync("UPDATE [unit].[Activation] SET [GateState] = 'Closed';");
+        }
+
+        if (failure == "no activation row")
+        {
+            await db.ExecuteAsync("DELETE FROM [unit].[Activation];");
+        }
+
+        var ledger = new SqlMutationLedger(units, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct).WaitAsync(Long, Ct));
+        evidenceReads.ShouldBe(0, "nothing was read");
+        if (failure is "another activation" or "another database")
+        {
+            (await Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull("under the right fence the record reads");
         }
     }
 
@@ -1015,9 +1061,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
             await using var held = new SqlCommand(
                 """
                 SELECT
-                    (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE [program_name] = @application),
+                    (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE [program_name] = @application AND [database_id] = DB_ID()),
                     (SELECT COUNT(*) FROM sys.dm_tran_locks l JOIN sys.dm_exec_sessions s ON s.[session_id] = l.[request_session_id]
-                     WHERE s.[program_name] = @application AND l.[resource_type] <> 'DATABASE');
+                     WHERE s.[program_name] = @application AND s.[database_id] = DB_ID() AND l.[resource_type] <> 'DATABASE');
                 """,
                 connection);
             held.Parameters.Add(new SqlParameter("@application", System.Data.SqlDbType.NVarChar, 128) { Value = application });
@@ -1102,7 +1148,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
         var read = new System.Collections.Concurrent.ConcurrentDictionary<string, EvidenceRecord>(StringComparer.Ordinal);
         var evidence = new ReplacingEvidence(StoreFor(db.ConnectionString), record => read[record.Transition] = record);
-        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+        var ledger = new SqlMutationLedger(ReaderUnits(db.ConnectionString), LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
         (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
 
@@ -1151,7 +1197,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
                 new SqlParameter("@key", System.Data.SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimFactsKey) });
         }
 
-        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+        var ledger = new SqlMutationLedger(ReaderUnits(db.ConnectionString), LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
         if (evidence != store)
@@ -1191,7 +1237,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             EvidenceTransitions.ClaimFacts => claimFacts(record),
             _ => record,
         });
-        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+        var ledger = new SqlMutationLedger(ReaderUnits(db.ConnectionString), LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
         (await Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull("the stored evidence itself is intact");
@@ -1427,8 +1473,13 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     private static bool Contains(byte[] value, byte[] needle) => value.AsSpan().IndexOf(needle) >= 0;
 
-    private static SqlMutationLedger Ledger(string connectionString, IReplayFactProtector? protector = null) =>
-        new SqlMutationLedger(connectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(connectionString, protector), StoreFor(connectionString));
+    private static SqlMutationLedger Ledger(string connectionString, IReplayFactProtector? protector = null, SqlPlacementUnits? units = null) =>
+        new SqlMutationLedger(units ?? ReaderUnits(connectionString), LedgerFixture.Federation, LedgerFixture.Keys, Sealing(connectionString, protector), StoreFor(connectionString));
+
+    // The units a ledger reads through: UnitsAsync's activation and key lineage, whose activation row a read's fence F
+    // requires, on the given connection string, with the given lock timeout (60 seconds by default).
+    private static SqlPlacementUnits ReaderUnits(string connectionString, TimeSpan? lockTimeout = null) =>
+        new(connectionString, new SqlConnectionStringBuilder(connectionString).InitialCatalog, UnitActivation, LedgerFixture.KeyId, lockTimeout ?? TimeSpan.FromSeconds(60), StoreFor(connectionString));
 
     // One evidence store per test database, shared by its units (which write the claim's evidence) and its ledger (whose
     // read opens the claim facts from it).

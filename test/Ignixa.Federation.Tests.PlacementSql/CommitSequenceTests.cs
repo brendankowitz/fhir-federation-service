@@ -961,7 +961,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         new(connectionString ?? db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, store, evidenceTimeout);
 
     private static SqlMutationLedger Ledger(TestDatabase db, DurableEvidenceStore store, string? connectionString = null) =>
-        new(connectionString ?? db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys,
+        new(Units(db, store, connectionString), LedgerFixture.Federation, LedgerFixture.Keys,
             new ReplayFactSealing(Facts, new SqlEncryptionCounter(connectionString ?? db.ConnectionString)), store);
 
     private static SqlParameter Binary(string name, byte fill) => new(name, SqlDbType.Binary, 32) { Value = Enumerable.Repeat(fill, 32).ToArray() };
