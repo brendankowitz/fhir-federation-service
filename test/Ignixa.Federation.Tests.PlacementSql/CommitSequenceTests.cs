@@ -539,6 +539,49 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await db.ScalarAsync<Guid>("SELECT [AttemptId] FROM [unit].[ChainHead] WHERE [Sequence] = 2;")).ShouldBe(attempts[1]);
     }
 
+    // 20b (PR #160)
+    [Fact]
+    public async Task AnAdvanceOnTwoChains_DependsOnExactlyBothPriorManifests_InCanonicalOrder()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        (PlacementLockSet locksA, string keyA, PlacementLockKey headA) = SyntheticChain("synthetic-a");
+        (PlacementLockSet locksB, string keyB, PlacementLockKey headB) = SyntheticChain("synthetic-b");
+        Target target = new LedgerFixture().Target;
+        (await AppendSyntheticAsync(units, locksA, headA, target, keyA, (1, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await AppendSyntheticAsync(units, locksB, headB, target, keyB, (1, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        IReadOnlyList<Guid> priors = await AttemptsAsync(db);
+        var receipts = new List<ManifestReceipt>();
+        foreach (Guid prior in priors)
+        {
+            receipts.Add(new ManifestReceipt(prior, await db.ScalarAsync<string>(
+                "SELECT LOWER(CONVERT(varchar(64), [ManifestContentHash], 2)) FROM [unit].[Attempt] WHERE [AttemptId] = @a;", new SqlParameter("@a", prior))));
+        }
+
+        ManifestReceipt[] expected = EvidenceManifest.CanonicalDependencyOrder(receipts);
+
+        // The unit meets the chain whose prior attempt sorts last first, so its predecessors arrive out of canonical order.
+        var chains = new[] { (Key: keyA, Head: headA, Prior: priors[0]), (Key: keyB, Head: headB, Prior: priors[1]) }
+            .OrderByDescending(c => c.Prior.ToString("D"), StringComparer.Ordinal).ToArray();
+        PlacementUnitOutcome outcome = await units.RunAsync(locksA.Union(locksB), async (unit, token) =>
+        {
+            var drafts = new List<EvidenceDraft>();
+            foreach ((string key, PlacementLockKey head, Guid _) in chains)
+            {
+                unit.RecordChange(new UnitChange(EvidenceStream.Ledger, key, 2, EvidenceTransitions.Dispatched, target, NoFacts, head));
+                drafts.Add(new EvidenceDraft(EvidenceStream.Ledger, key, EvidenceTransitions.Dispatched, target, unit.ActivationId, 2, DateTimeOffset.UtcNow, NoFacts));
+            }
+
+            await unit.CommitAsync(drafts, token);
+            return unit.Outcome;
+        }, Ct);
+
+        outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        Guid advance = (await AttemptsAsync(db))[2];
+        (await store.GetManifestAsync(advance, Ct))!.Value.Manifest.Dependencies.ShouldBe(expected);
+    }
+
     // 21
     [Fact]
     public async Task EvidenceIoThatHangsUnderTheLocks_IsBounded_RolledBack_503_AndReleasesTheLocks()
@@ -956,9 +999,9 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }, Ct);
 
     // A ledger chain no provider writes: its ledger lock and evidence head lock (two keys), its record key and head lock.
-    private static (PlacementLockSet Locks, string RecordKey, PlacementLockKey HeadLock) SyntheticChain()
+    private static (PlacementLockSet Locks, string RecordKey, PlacementLockKey HeadLock) SyntheticChain(string name = "synthetic")
     {
-        var fixture = new LedgerFixture("synthetic");
+        var fixture = new LedgerFixture(name);
         PlacementFrame frame = LedgerFrame(fixture);
         PlacementFrame chain = PlacementFrame.Chain(EvidenceChainKind.Ledger, frame);
         PlacementLockKey head = LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, chain);
