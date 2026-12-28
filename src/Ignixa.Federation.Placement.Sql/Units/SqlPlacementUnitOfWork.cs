@@ -451,11 +451,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         await _connection.DisposeAsync().ConfigureAwait(false);
     }
 
-    // Sends COMMIT once the unit is known live and the caller has not cancelled; the unit is Committing.
+    // Sends COMMIT once the unit is known live and the caller has not cancelled; the unit is Committing. Each exit before
+    // COMMIT is sent records the commit preflight as the step that refused the unit; once COMMIT is sent, RefusedAt stays
+    // unset, because the outcome is unknown, not a refusal.
     private async Task CommitTransactionAsync(CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
+            RefusedAt = SqlUnitStage.CommitPreflight;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -466,6 +469,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             // swallowed, or the session's death. It is known not committed only because nothing else may end it: a
             // provider never commits, rolls back or replaces the unit's transaction (ISqlUnitContext). So a rollback,
             // never an unknown outcome and never success.
+            RefusedAt = SqlUnitStage.CommitPreflight;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -474,6 +478,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         // COMMIT has not been sent.
         if (cancellationToken.IsCancellationRequested)
         {
+            RefusedAt = SqlUnitStage.CommitPreflight;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
