@@ -437,7 +437,7 @@ internal sealed class SqlPlacementUnits
             .ConfigureAwait(false);
 
         // A negative result is never treated as acquired.
-        switch (Convert.ToInt32(result, CultureInfo.InvariantCulture))
+        switch (AppLockResult.Read(result))
         {
             case 0 or 1:
                 return;
