@@ -76,7 +76,7 @@ public sealed class SigningConfigurationLifetimeTests
         CancellationToken token = TestContext.Current.CancellationToken;
         using var backchannel = new HeldBackchannel();
         await using ServiceProvider container = new ServiceCollection().AddMetrics().AddSingleton<HttpMessageHandler>(_ => backchannel).BuildServiceProvider();
-        using SigningConfiguration signing = Start(container, NullLogger<SigningConfiguration>.Instance);
+        using SigningConfiguration signing = Start(container, NullLogger<SigningConfiguration>.Instance, new ManualTimeProvider());
         await signing.StartAsync(token);
         Task loop = signing.ExecuteTask.ShouldNotBeNull();
 
@@ -136,7 +136,7 @@ public sealed class SigningConfigurationLifetimeTests
         CancellationToken token = TestContext.Current.CancellationToken;
         using var backchannel = new HeldBackchannel();
         await using ServiceProvider container = new ServiceCollection().AddMetrics().AddSingleton<HttpMessageHandler>(_ => backchannel).BuildServiceProvider();
-        using SigningConfiguration signing = Start(container, NullLogger<SigningConfiguration>.Instance);
+        using SigningConfiguration signing = Start(container, NullLogger<SigningConfiguration>.Instance, new ManualTimeProvider());
         await signing.StartAsync(token);
         Task loop = signing.ExecuteTask.ShouldNotBeNull();
 
@@ -185,7 +185,7 @@ public sealed class SigningConfigurationLifetimeTests
         });
         listener.Start();
 
-        using SigningConfiguration signing = Start(container, NullLogger<SigningConfiguration>.Instance);
+        using SigningConfiguration signing = Start(container, NullLogger<SigningConfiguration>.Instance, new ManualTimeProvider());
         await signing.StartAsync(token);
         Task loop = signing.ExecuteTask.ShouldNotBeNull();
         try
@@ -208,9 +208,10 @@ public sealed class SigningConfigurationLifetimeTests
         }
     }
 
-    private static SigningConfiguration Start(ServiceProvider container, ILogger<SigningConfiguration> logger, TimeProvider? time = null) =>
+    // The worker runs on a clock only the test moves, so nothing but stopping (no refresh deadline) can cancel a held request.
+    private static SigningConfiguration Start(ServiceProvider container, ILogger<SigningConfiguration> logger, ManualTimeProvider time) =>
         new(
-            new Uri("https://login.example.test/tenant/"), "https://login.example.test/tenant/", time ?? TimeProvider.System,
+            new Uri("https://login.example.test/tenant/"), "https://login.example.test/tenant/", time,
             container.GetRequiredService<HttpMessageHandler>, container.GetRequiredService<IMeterFactory>(), logger);
 
     // A backchannel the container owns. Its first request is held, ignoring cancellation, until the test releases it; it
