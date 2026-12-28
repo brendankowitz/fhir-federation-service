@@ -182,7 +182,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// </exception>
     /// <exception cref="PlacementDeadlockVictimException">The claim was chosen as a deadlock victim; the unit is doomed.</exception>
     /// <exception cref="ArgumentException">
-    /// The intent was built for another federation or identity key, or <paramref name="allotment"/> was not issued by
+    /// <paramref name="unit"/> was not opened by this ledger's placement units (not doomed: it is not this ledger's), the
+    /// intent was built for another federation or identity key, or <paramref name="allotment"/> was not issued by
     /// <see cref="Sealing"/>; nothing is written, and a foreign allotment dooms the unit.
     /// </exception>
     /// <param name="intent">The admission to claim.</param>
@@ -197,6 +198,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(unit);
         ArgumentNullException.ThrowIfNull(allotment);
+
+        // Before any encryption or SQL: the unit must be one this ledger's units opened. Another opener's unit (another
+        // database, perhaps, under the same activation and key lineage) would commit the claim where this ledger never
+        // reads it, and never contend with its reads on K. Not doomed: it is not this ledger's to doom.
+        if (!unit.OpenedBy(_units))
+        {
+            throw new ArgumentException("The unit was not opened by this ledger's placement units.", nameof(unit));
+        }
 
         // Before any encryption or SQL: the allotment must be this ledger's, or it would charge another counter and seal
         // facts this ledger's opener cannot read.
