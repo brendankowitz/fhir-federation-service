@@ -1304,6 +1304,54 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             .ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
     }
 
+    // 35 (#169): the census binding through the real freeze. An Administered whose chain has no census Claimed before it
+    // binds, and passes the draft match and the claim-facts agreement, so only AgreeAtFreeze refuses it: 503 at the
+    // AdministeredAgreement stage, rolled back before the attempt insert, nothing appended.
+    [Fact]
+    public async Task AnAdministeredWithoutACensusClaim_IsRefusedAtFreeze_RollsBack_AndAppendsNothing()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        Target target = new LedgerFixture().Target;
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        (long Sequence, string Transition)[] records = [(1, EvidenceTransitions.Dispatched), (2, EvidenceTransitions.Administered)];
+        SqlUnitStage? refusedAt = null;
+        long counterBefore = await CounterAsync(db);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync(locks, async (unit, token) =>
+        {
+            var drafts = new List<EvidenceDraft>();
+            foreach ((long sequence, string transition) in records)
+            {
+                unit.RecordChange(new UnitChange(EvidenceStream.Ledger, recordKey, sequence, transition, target, NoFacts, headLock));
+                drafts.Add(new EvidenceDraft(EvidenceStream.Ledger, recordKey, transition, target, unit.ActivationId, sequence, DateTimeOffset.UtcNow, NoFacts));
+            }
+
+            try
+            {
+                await unit.CommitAsync(drafts, token);
+            }
+            finally
+            {
+                refusedAt = unit.RefusedAt;
+            }
+
+            return 0;
+        }, Ct));
+
+        refusedAt.ShouldBe(SqlUnitStage.AdministeredAgreement, "the census binding, after the draft match and claim facts");
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        (await CounterAsync(db)).ShouldBe(counterBefore);
+        store.Writes(Boundary.Record).ShouldBe(0);
+        store.Writes(Boundary.Manifest).ShouldBe(0);
+        store.Writes(Boundary.Seal).ShouldBe(0);
+
+        // Rolled back, not left open: the same locks are free and the chain still starts at genesis.
+        (await AppendSyntheticAsync(units, locks, headLock, target, recordKey, (1, EvidenceTransitions.Dispatched)))
+            .ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+    }
+
     // Commits a winning claim whose own seal write fails: the attempt is committed and pending, and returned.
     private static async Task<Guid> CommitUnsealedAsync(TestDatabase db, SqlPlacementUnits units, DurableEvidenceStore store, LedgerFixture fixture)
     {
