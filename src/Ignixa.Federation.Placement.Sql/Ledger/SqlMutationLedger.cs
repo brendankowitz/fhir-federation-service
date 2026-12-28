@@ -170,8 +170,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
     /// <summary>
     /// Claims <paramref name="intent"/> inside <paramref name="unit"/>, enlisted in its transaction: the ledger's only
-    /// enlisted claim. Before any SQL it requires the unit to be in this store's key lineage and to hold the claim's
-    /// locks: the ledger-frame lock and every exact identity's lock, derived with this store's protector. It records the
+    /// enlisted claim. Before any SQL it requires the unit to be one this store's placement units opened (so of this
+    /// store's key lineage, which those units' every lock set must carry) and to hold the claim's locks: the ledger-frame
+    /// lock and every exact identity's lock, derived with this store's protector. It records the
     /// effective change only when its insert won (a losing claim is not a change), and any failure, or an outcome it
     /// cannot read, dooms the unit, so nothing it wrote can commit unrecorded.
     /// </summary>
@@ -182,11 +183,12 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// doomed: it keeps asking for the settlement, its commit included, so the runner settles and restarts.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
-    /// The unit is in another key lineage, or the claim failed or did not write what it should; the unit is doomed.
+    /// The claim failed or did not write what it should; the unit is doomed.
     /// </exception>
     /// <exception cref="PlacementDeadlockVictimException">The claim was chosen as a deadlock victim; the unit is doomed.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="unit"/> was not opened by this ledger's placement units (not doomed: it is not this ledger's), the
+    /// <paramref name="unit"/> was not opened by this ledger's placement units, a unit of another key lineage included
+    /// (not doomed: it is not this ledger's), the
     /// intent was built for another federation or identity key, or <paramref name="allotment"/> was not issued by
     /// <see cref="Sealing"/>; nothing is written, and a foreign allotment dooms the unit.
     /// </exception>
@@ -205,7 +207,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
         // Before any encryption or SQL: the unit must be one this ledger's units opened. Another opener's unit (another
         // database, perhaps, under the same activation and key lineage) would commit the claim where this ledger never
-        // reads it, and never contend with its reads on K. Not doomed: it is not this ledger's to doom.
+        // reads it, and never contend with its reads on K. Not doomed: it is not this ledger's to doom. This also keeps
+        // the unit in this ledger's key lineage: the constructor requires the units' lineage to be the key protector's,
+        // and the units open no lock set of another lineage.
         if (!unit.OpenedBy(_units))
         {
             throw new ArgumentException("The unit was not opened by this ledger's placement units.", nameof(unit));
@@ -217,13 +221,6 @@ internal sealed class SqlMutationLedger : IMutationLedger
         {
             unit.Doom();
             throw new ArgumentException("The encryption allotment was not issued by this ledger's replay fact sealing.", nameof(allotment));
-        }
-
-        // Before any SQL: the unit's locks must come from this store's key, and cover this claim.
-        if (!string.Equals(unit.Locks.KeyId, _keys.KeyId, StringComparison.Ordinal))
-        {
-            unit.Doom();
-            throw new PlacementUnavailableException();
         }
 
         // Before the dooming scope, with nothing encrypted or written yet, the unit's own refusals: "no longer usable", and
