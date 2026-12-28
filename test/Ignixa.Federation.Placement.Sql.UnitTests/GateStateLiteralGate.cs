@@ -33,8 +33,11 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// included), since its physical positions are not expanded column ordinals. So are writes the gate cannot see into: an
 /// <c>INSERT</c> or <c>OUTPUT … INTO</c> with no column list (except <c>DEFAULT VALUES</c>, whose defaults are checked),
 /// dynamic SQL that is not a single literal (<c>EXEC (@s)</c>, a concatenation, <c>sp_executesql</c> of a variable,
-/// and the system procedures that run a string), and a procedure it cannot resolve to a schema-qualified name in this
-/// database (<c>EXEC @proc</c>, an unqualified name, or one with a database or server part).
+/// and the procedures that run a string or a prepared statement, <c>sp_execute</c> and <c>sp_cursorexecute</c>
+/// included, under any schema), a procedure it cannot resolve to a schema-qualified name in this database
+/// (<c>EXEC @proc</c>, an unqualified name, or one with a database or server part), every <c>sys</c> procedure but an
+/// unqualified or <c>sys</c>-qualified literal <c>sp_executesql</c>, any <c>SELECT … INTO</c>, <c>BULK INSERT</c> and
+/// <c>OPENROWSET(BULK …)</c>. No shipped script needs any of these.
 /// </para>
 /// <para>
 /// Known limits: a <c>GateState</c> renamed through a view, a common table expression's column list or a derived table's
@@ -82,13 +85,36 @@ internal static class GateStateLiteralGate
         private const string Unresolved =
             "the gate resolves only a schema-qualified procedure in this database, whose body a migration script defines";
 
-        // System procedures that run a string or a prepared statement the gate cannot follow, by base name under any schema.
+        private const string SystemProcedure =
+            "a system procedure's effect on GateState is not inspected; only a literal sp_executesql is followed";
+
+        private const string Unseen =
+            "it writes rows whose columns and values the gate cannot see, so it cannot tell whether one is GateState";
+
+        // System procedures that run a string or a prepared statement the gate cannot follow, by base name under any
+        // schema: the prepare and cursor families and sp_sqlexec. sp_executesql is followed instead, when its statement
+        // is a literal.
         private static readonly HashSet<string> StringRunners = new(StringComparer.OrdinalIgnoreCase)
         {
-            "sp_sqlexec", "sp_prepare", "sp_prepexec", "sp_cursoropen", "sp_cursorprepare", "sp_cursorprepexec",
+            "sp_sqlexec", "sp_prepare", "sp_prepexec", "sp_execute",
+            "sp_cursoropen", "sp_cursorprepare", "sp_cursorprepexec", "sp_cursorexecute",
         };
 
         public List<string> Violations { get; } = [];
+
+        // SELECT … INTO creates or fills a table from a projection the gate does not map to columns; no shipped script
+        // uses it, so every form is refused, procedure bodies included.
+        public override void Visit(SelectStatement node)
+        {
+            if (node.Into is not null)
+            {
+                Refuse(node, "SELECT INTO", Unseen);
+            }
+        }
+
+        public override void Visit(BulkInsertStatement node) => Refuse(node, "BULK INSERT", Unseen);
+
+        public override void Visit(BulkOpenRowset node) => Refuse(node, "OPENROWSET(BULK …)", Unseen);
 
         // UPDATE … SET and a MERGE's UPDATE SET, through any table name or alias.
         public override void Visit(AssignmentSetClause node)
@@ -156,10 +182,12 @@ internal static class GateStateLiteralGate
             }
         }
 
-        // Dynamic SQL is followed when it is a single literal and refused otherwise. A call to any other procedure is
-        // allowed only by a schema-qualified name in this database, since every migration-defined procedure's body is
-        // checked in its own script; a procedure named by a variable, an unqualified name (resolved by the caller's
-        // default schema) or another database's is refused, as is any executable form the gate does not recognise.
+        // Dynamic SQL is followed when it is a single literal and refused otherwise. sp_executesql is followed only
+        // unqualified or sys-qualified with no database or server part. Every other system or unqualified procedure is
+        // refused, and so is a procedure that runs a string or a prepared statement under any schema. A call to any other
+        // procedure is allowed only by a schema-qualified name in this database, since every migration-defined procedure's
+        // body is checked in its own script; a procedure named by a variable or another database's is refused, as is any
+        // executable form the gate does not recognise. No shipped script calls a system procedure, so none is allowed.
         public override void Visit(ExecuteSpecification node)
         {
             switch (node.ExecutableEntity)
@@ -171,20 +199,28 @@ internal static class GateStateLiteralGate
                     Refuse(node, "EXEC of a procedure named by a variable", Unresolved);
                     break;
                 case ExecutableProcedureReference { ProcedureReference.ProcedureReference.Name: { BaseIdentifier.Value: { } name } procedureName } procedure:
-                    if (string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase))
+                    string called = "EXEC of procedure " + string.Join('.', procedureName.Identifiers.Select(identifier => identifier.Value));
+                    bool local = procedureName.DatabaseIdentifier is null && procedureName.ServerIdentifier is null;
+                    bool system = procedureName.SchemaIdentifier is null
+                        || string.Equals(procedureName.SchemaIdentifier.Value, "sys", StringComparison.OrdinalIgnoreCase);
+                    if (StringRunners.Contains(name))
+                    {
+                        Refuse(node, "dynamic SQL through " + name, Unreadable);
+                    }
+                    else if (!local)
+                    {
+                        Refuse(node, called, Unresolved);
+                    }
+                    else if (system && string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase))
                     {
                         ExecuteParameter? statement = procedure.Parameters.FirstOrDefault(parameter =>
                             string.Equals(parameter.Variable?.Name, "@stmt", StringComparison.OrdinalIgnoreCase))
                             ?? procedure.Parameters.FirstOrDefault(parameter => parameter.Variable is null);
                         CheckLiteral(node, statement?.ParameterValue as StringLiteral, "sp_executesql");
                     }
-                    else if (StringRunners.Contains(name))
+                    else if (system)
                     {
-                        Refuse(node, "dynamic SQL through " + name, Unreadable);
-                    }
-                    else if (procedureName.SchemaIdentifier is null || procedureName.DatabaseIdentifier is not null || procedureName.ServerIdentifier is not null)
-                    {
-                        Refuse(node, "EXEC of procedure " + string.Join('.', procedureName.Identifiers.Select(identifier => identifier.Value)), Unresolved);
+                        Refuse(node, called, procedureName.SchemaIdentifier is null ? Unresolved : SystemProcedure);
                     }
 
                     break;
