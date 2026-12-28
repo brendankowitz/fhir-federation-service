@@ -78,9 +78,9 @@ public sealed class EvidenceManifest
         Members = Array.AsReadOnly(members.ToArray());
         AffectedKeys = PlacementLockSet.FromCanonical(affectedKeys, nameof(affectedKeys));
         Dependencies = Array.AsReadOnly(dependencies.ToArray());
+        var priorAttempts = new HashSet<Guid>();
         if (Dependencies.Count > MaxMembers
-            || Dependencies.Any(d => d is null || d.AttemptId == attemptId)
-            || Dependencies.DistinctBy(d => d.AttemptId).Count() != Dependencies.Count)
+            || !Dependencies.All(d => d is not null && d.AttemptId != attemptId && priorAttempts.Add(d.AttemptId)))
         {
             throw new ArgumentException($"Expected at most {MaxMembers} distinct prior attempts.", nameof(dependencies));
         }
@@ -101,7 +101,7 @@ public sealed class EvidenceManifest
             string chain = member.Receipt.Chain;
             if (heads.TryGetValue(chain, out EvidenceReceipt? prior)
                 ? member.Predecessor != prior
-                : member.Predecessor is { } external && !Dependencies.Any(d => d.AttemptId == external.AttemptId))
+                : member.Predecessor is { } external && !priorAttempts.Contains(external.AttemptId))
             {
                 throw new ArgumentException("Missing or inconsistent predecessor dependency.", nameof(members));
             }

@@ -190,10 +190,11 @@ public sealed class EvidenceManifestCodecTests
     }
 
     [Fact]
-    public void TheLargestLegalManifest_EncodesWithinTheByteCap_AndDecodes()
+    public void TheLargestLegalManifest_AndItsSeal_EncodeWithinTheirByteCaps_AndDecode()
     {
-        // Every member on its own chain at a 19-digit sequence, with a predecessor another attempt wrote, so the
-        // dependencies are at their cap too, and every key with a 64-character lineage.
+        // Every member a placement mutation on its own chain at a 19-digit sequence (the longest blob name), with a
+        // predecessor another attempt wrote, so the dependencies are at their cap too, and every key with a 64-character
+        // lineage. Its seal maps every member, so it is also the largest legal seal.
         const long sequence = 9_000_000_000_000_000_001;
         string lineage = new('k', 64);
         ManifestMember[] members = [.. Enumerable.Range(0, EvidenceManifest.MaxMembers).Select(i => new ManifestMember(
@@ -205,7 +206,13 @@ public sealed class EvidenceManifestCodecTests
         byte[] bytes = manifest.Encode();
 
         bytes.Length.ShouldBeLessThanOrEqualTo(EvidenceManifest.MaxManifestBytes);
-        EvidenceManifest.Decode(bytes, new ManifestReceipt(Attempt, Hash(bytes))).Encode().ShouldBe(bytes);
+        var receipt = new ManifestReceipt(Attempt, Hash(bytes));
+        EvidenceManifest decoded = EvidenceManifest.Decode(bytes, receipt);
+        decoded.Members.Count.ShouldBe(EvidenceManifest.MaxMembers);
+        var seal = new CommitSeal(decoded, receipt, new VersionRange(Activation, long.MaxValue - EvidenceManifest.MaxMembers, EvidenceManifest.MaxMembers));
+        byte[] sealBytes = seal.Encode();
+        sealBytes.Length.ShouldBeLessThanOrEqualTo(CommitSeal.MaxSealBytes);
+        CommitSeal.Decode(sealBytes, decoded, receipt).ShouldBe(seal);
     }
 
     [Fact]
