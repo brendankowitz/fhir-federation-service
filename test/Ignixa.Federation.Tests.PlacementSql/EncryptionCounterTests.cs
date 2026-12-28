@@ -171,7 +171,9 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         }
         catch (PlacementUnavailableException) when (cutter.Cut.IsCompleted)
         {
-            // The cut: a 503 with no cut is a failure, so it is not caught.
+            // The cut: a 503 with no cut is a failure, so it is not caught. Cut is awaited, so a relay that faulted it
+            // (a reply it could not parse) fails the test with that cause.
+            await cutter.Cut;
         }
 
         if (uncut is not null)
