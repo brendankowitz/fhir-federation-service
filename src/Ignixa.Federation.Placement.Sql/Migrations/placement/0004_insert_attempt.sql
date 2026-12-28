@@ -15,15 +15,17 @@
 -- version (51014), a row that does not read back (51015), a duplicate attempt id (the primary key, 2627; an id another
 -- open transaction inserted waits for it), and every refusal of the advance (51001-51006).
 -- Supported boundary: the verified schema has no DML trigger on any table in [unit] or [placement]. On that schema a
--- refused or rolled-back unit consumes no catalog version, and an allocated range follows the counter exactly. Only the
--- schema owner, db_owner or db_ddladmin can create a trigger, and they could as well alter these procedures, so the
--- read-backs are defense in depth against some triggers (one that swallows the insert or sets a range on it is refused,
--- 51013, 51015 or the advance's 51004), not a guarantee against all. A trigger that changes the counter during a
+-- refused or rolled-back unit consumes no catalog version, and an allocated range follows the counter exactly. ALTER on
+-- a table (held by its owner, db_owner, db_ddladmin, or any principal granted ALTER on the table or its schema) is enough
+-- to create a DML trigger on it, and does not imply ALTER on these procedures, so the rule is enforced outside them:
+-- VerifyAsync reports any trigger as schema drift, a write activation is to refuse an enabled DML trigger (#167), and
+-- the runtime must hold no ALTER on any [unit] or [placement] table (its grants give none; #167 is to check that too).
+-- The read-backs are defense in depth against some triggers (one that swallows the insert or sets a range on it is
+-- refused, 51013, 51015 or the advance's 51004), not a guarantee against all. A trigger that changes the counter during a
 -- ledger-only insert, or during the insert before the advance takes its baseline, is undetectable here: catching it would
 -- need every ledger-only insert to take C, which is rejected (a ledger-only insert never touches the counter). Should one
 -- run, the counter moves past versions no sealed range covers: the contiguous published watermark cannot pass that gap,
--- and recovery stays closed on it (docs/vnext/write-placement.md, "Watermarks and lossy restore"). VerifyAsync reports any
--- such trigger as schema drift, and a write activation is to refuse enabled DML triggers (#167).
+-- and recovery stays closed on it (docs/vnext/write-placement.md, "Watermarks and lossy restore").
 -- One attempt per unit is the unit's rule, not this procedure's: two calls in one transaction with different ids insert
 -- two attempts, each with its own range.
 EXEC (N'
