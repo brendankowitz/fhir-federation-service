@@ -288,72 +288,6 @@ public sealed class ClaimFacts
         }
     }
 
-    /// <summary>Transient pre-image open, removed once the SQL ledger seals with the image (#152).</summary>
-    /// <param name="protector">The replay fact protector.</param>
-    /// <param name="payload">The stored payload.</param>
-    /// <param name="recordKey">The claim-facts chain's record key.</param>
-    /// <param name="ledgerKey">The ledger key L.</param>
-    /// <param name="admissionId">The admission ID.</param>
-    /// <returns>The facts.</returns>
-    /// <remarks>
-    /// TRANSIENT (#152, C2): the API the SQL ledger calls until its seams switch to the overloads above; removed in the
-    /// commit after that switch. Its payloads use the segmented wrapper but carry no image and bind the ledger key.
-    /// </remarks>
-    public static ClaimFacts Open(IReplayFactProtector protector, ProtectedPayload payload, string recordKey, string ledgerKey, Guid admissionId)
-    {
-        ArgumentNullException.ThrowIfNull(protector);
-        ArgumentNullException.ThrowIfNull(payload);
-        byte[] plaintext = OpenPlaintext(protector, payload, TransientRecordBinding(recordKey, ledgerKey, admissionId, payload.KeyVersion));
-        try
-        {
-            var reader = new PlacementFraming.FieldReader(plaintext, Malformed);
-            ClaimFacts facts = ReadClaim(ref reader);
-            reader.End();
-            byte[] canonical = PlacementFraming.Frame([.. facts.Fields()]);
-            try
-            {
-                return canonical.AsSpan().SequenceEqual(plaintext) && facts.AdmissionId == admissionId ? facts : throw new InvalidDataException(Malformed);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(canonical);
-            }
-        }
-        catch (Exception e) when (e is ArgumentException or DecoderFallbackException)
-        {
-            throw new InvalidDataException(Malformed);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plaintext);
-        }
-    }
-
-    /// <summary>Transient pre-image seal, removed once the SQL ledger seals with the image (#152).</summary>
-    /// <param name="protector">The replay fact protector.</param>
-    /// <param name="recordKey">The claim-facts chain's record key.</param>
-    /// <param name="ledgerKey">The ledger key L.</param>
-    /// <returns>The payload.</returns>
-    /// <remarks>TRANSIENT (#152, C2): see the transient <c>Open</c>.</remarks>
-    public ProtectedPayload Seal(IReplayFactProtector protector, string recordKey, string ledgerKey)
-    {
-        ArgumentNullException.ThrowIfNull(protector);
-        int keyVersion = protector.CurrentKeyVersion;
-        byte[] plaintext = PlacementFraming.Frame([.. Fields()]);
-        try
-        {
-            return ProtectedPayload.Seal(protector, keyVersion, plaintext, TransientRecordBinding(recordKey, ledgerKey, AdmissionId, keyVersion));
-        }
-        catch (Exception failure) when (failure is not OperationCanceledException and not CryptographicException and not ArgumentException)
-        {
-            throw new CryptographicException("The replay fact protector failed.");
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plaintext);
-        }
-    }
-
     /// <summary>
     /// Returns whether these facts belong to the admission: its ID and interaction kind, exactly its identities as the
     /// entries' own identities, and its target for every entry.
@@ -430,15 +364,6 @@ public sealed class ClaimFacts
             EvidenceGuard.Nonempty(activationId, nameof(activationId)).ToByteArray(bigEndian: true),
             EvidenceGuard.Nonempty(admissionId, nameof(admissionId)).ToByteArray(bigEndian: true));
 
-    // TRANSIENT (#152, C2): the pre-image record binding, with the ledger key L and the key version.
-    private static byte[] TransientRecordBinding(string recordKey, string ledgerKey, Guid admissionId, int keyVersion) =>
-        PlacementFraming.Frame(
-            Label,
-            Encoding.ASCII.GetBytes(EvidenceTransitions.ClaimFacts),
-            Encoding.ASCII.GetBytes(EvidenceGuard.Sha256Hex(recordKey, nameof(recordKey))),
-            Encoding.ASCII.GetBytes(EvidenceGuard.Sha256Hex(ledgerKey, nameof(ledgerKey))),
-            EvidenceGuard.Nonempty(admissionId, nameof(admissionId)).ToByteArray(bigEndian: true),
-            BigEndian((uint)keyVersion));
 
     private static byte[] OpenPlaintext(IReplayFactProtector protector, ProtectedPayload payload, byte[] recordBinding)
     {
