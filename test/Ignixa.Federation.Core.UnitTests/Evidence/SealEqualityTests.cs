@@ -52,17 +52,17 @@ public sealed class SealEqualityTests
         baseline.Seal.Equals(null).ShouldBeFalse();
     }
 
-    // The receipt's content hash is the hash of the seal's stored bytes, not part of the seal, so it decides receipt
-    // equality alone.
+    // Both receipts hold the same seal, which encodes to identical bytes; only the content hash each receipt reports differs.
+    // That reported hash is not part of the seal, so it alone makes the receipts unequal.
     [Fact]
-    public void Equality_SealReceiptsOverDifferentSealBytes_AreUnequal_WhileSealsAreEqual()
+    public void Equality_SealReceiptsReportingDifferentHashesOfIdenticallyEncodedSeals_AreUnequal_WhileSealsAreEqual()
     {
         SealReceipt baseline = Build();
-        SealReceipt otherBytes = Build(contentHash: OtherHash);
+        SealReceipt misreported = Build(contentHash: OtherHash);
 
-        otherBytes.Seal.ShouldBe(baseline.Seal);
-        otherBytes.ShouldNotBe(baseline);
-        baseline.Equals(otherBytes).ShouldBeFalse();
+        misreported.Seal.ShouldBe(baseline.Seal);
+        misreported.ShouldNotBe(baseline);
+        baseline.Equals(misreported).ShouldBeFalse();
     }
 
     [Fact]
