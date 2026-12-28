@@ -964,7 +964,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await SeedAssignmentAsync(db, KeyA, East);
         await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner);
         string expectedDatabase = await UnitOfWorkTests.BreakFenceAsync(db, fault);
-        SqlPlacementCatalog catalog = Catalog(new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, KeyId, Long, new DurableEvidenceStore()));
+        SqlPlacementCatalog catalog = Catalog(new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, Keys, Long, new DurableEvidenceStore()));
 
         Func<Task> act = read == "find"
             ? () => catalog.FindIdentityAsync(Target, cancellationToken: Ct)
@@ -1517,7 +1517,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     [Fact]
     public void TheCatalog_RefusesAKeyProtectorOfAnotherLineage()
     {
-        var units = new SqlPlacementUnits("Server=localhost;Database=catalog", "catalog", Activation, KeyId, Long, new DurableEvidenceStore());
+        var units = new SqlPlacementUnits("Server=localhost;Database=catalog", "catalog", Activation, Keys, Long, new DurableEvidenceStore());
 
         Should.Throw<ArgumentException>(() => new SqlPlacementCatalog(units, new HmacPlacementKeyProtector(new byte[32], "another-lineage.1"), Registry, PolicyVersion));
     }
@@ -1525,7 +1525,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     [Fact]
     public async Task TheCatalog_RefusesAStagedUnit_WhichNeedsControlStagesNotYetImplemented()
     {
-        var units = new SqlPlacementUnits("Server=localhost;Database=catalog", "catalog", Activation, KeyId, Long, new DurableEvidenceStore());
+        var units = new SqlPlacementUnits("Server=localhost;Database=catalog", "catalog", Activation, Keys, Long, new DurableEvidenceStore());
 
         await Should.ThrowAsync<NotSupportedException>(
             () => Catalog(units).BeginAsync(PlacementControlStages.ForAuthorization(East), ClaimLocks(KeyA), Ct));
@@ -1541,7 +1541,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     };
 
     private static SqlPlacementUnits Units(TestDatabase db, string? connectionString = null) =>
-        new(connectionString ?? db.ConnectionString, db.Name, Activation, KeyId, Long, new DurableEvidenceStore());
+        new(connectionString ?? db.ConnectionString, db.Name, Activation, Keys, Long, new DurableEvidenceStore());
 
     private static SqlPlacementCatalog Catalog(SqlPlacementUnits units) => new(units, Keys, Registry, PolicyVersion);
 

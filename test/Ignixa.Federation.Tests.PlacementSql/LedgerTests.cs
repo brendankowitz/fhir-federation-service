@@ -989,8 +989,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         });
         SqlPlacementUnits units = failure switch
         {
-            "another activation" => new SqlPlacementUnits(db.ConnectionString, db.Name, Guid.NewGuid(), LedgerFixture.KeyId, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString)),
-            "another database" => new SqlPlacementUnits(db.ConnectionString, "another_database", UnitActivation, LedgerFixture.KeyId, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString)),
+            "another activation" => new SqlPlacementUnits(db.ConnectionString, db.Name, Guid.NewGuid(), LedgerFixture.Keys, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString)),
+            "another database" => new SqlPlacementUnits(db.ConnectionString, "another_database", UnitActivation, LedgerFixture.Keys, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString)),
             _ => ReaderUnits(db.ConnectionString),
         };
         if (failure == "a closed gate")
@@ -1249,7 +1249,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var fixture = new LedgerFixture();
         await UnitsAsync(db);
         DurableEvidenceStore store = StoreFor(db.ConnectionString);
-        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, UnitActivation, LedgerFixture.KeyId, TimeSpan.FromSeconds(60), new EarlierClaimFactsWrite(store));
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, UnitActivation, LedgerFixture.Keys, TimeSpan.FromSeconds(60), new EarlierClaimFactsWrite(store));
         SqlMutationLedger ledger = Ledger(db.ConnectionString, units: units);
 
         (await ClaimSealedAsync(units, ledger, fixture.Intent())).ShouldBeTrue();
@@ -1559,11 +1559,16 @@ public sealed class LedgerTests(SqlServerContainer sql)
     // refuses a unit another opener opened. UnitsAsync's activation, and the database's evidence store.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string ConnectionString, string KeyId), SqlPlacementUnits> Openers = new();
 
+    // The fixture's protector for its own lineage; any other lineage gets a protector of that id (its keyed ids are never
+    // compared: a unit of another lineage is refused at its fence).
+    private static HmacPlacementKeyProtector KeysFor(string keyId) =>
+        keyId == LedgerFixture.KeyId ? LedgerFixture.Keys : new HmacPlacementKeyProtector(new byte[32], keyId);
+
     private static SqlPlacementUnits OpenerFor(string connectionString, string keyId = LedgerFixture.KeyId) =>
         Openers.GetOrAdd(
             (connectionString, keyId),
             key => new SqlPlacementUnits(
-                key.ConnectionString, new SqlConnectionStringBuilder(key.ConnectionString).InitialCatalog, UnitActivation, key.KeyId, TimeSpan.FromSeconds(60), StoreFor(key.ConnectionString)));
+                key.ConnectionString, new SqlConnectionStringBuilder(key.ConnectionString).InitialCatalog, UnitActivation, KeysFor(key.KeyId), TimeSpan.FromSeconds(60), StoreFor(key.ConnectionString)));
 
     // Claims as production does: one unit under the claim's locks, committed with the Claimed draft when the claim wins
     // and with no evidence when it loses. There is no other way to write a claim.
@@ -1677,7 +1682,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static SqlPlacementUnits ReaderUnits(string connectionString, TimeSpan? lockTimeout = null) =>
         lockTimeout is null
             ? OpenerFor(connectionString)
-            : new(connectionString, new SqlConnectionStringBuilder(connectionString).InitialCatalog, UnitActivation, LedgerFixture.KeyId, lockTimeout.Value, StoreFor(connectionString));
+            : new(connectionString, new SqlConnectionStringBuilder(connectionString).InitialCatalog, UnitActivation, LedgerFixture.Keys, lockTimeout.Value, StoreFor(connectionString));
 
     // One evidence store per test database, shared by its units (which write the claim's evidence) and its ledger (whose
     // read opens the claim facts from it).

@@ -218,7 +218,7 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
 
     private static Task<int> CountAsync(TestDatabase db, string table) => db.ScalarAsync<int>($"SELECT COUNT(*) FROM [placement].[{table}];");
 
-    private static SqlPlacementUnits Units(TestDatabase db) => new(db.ConnectionString, db.Name, Activation, KeyId, Long, new DurableEvidenceStore());
+    private static SqlPlacementUnits Units(TestDatabase db) => new(db.ConnectionString, db.Name, Activation, Keys, Long, new DurableEvidenceStore());
 
     private async Task<TestDatabase> ActivatedAsync()
     {

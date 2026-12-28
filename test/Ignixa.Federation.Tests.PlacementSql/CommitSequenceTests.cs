@@ -1209,7 +1209,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
-        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, new MisreportingWriter(store, misreport));
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.Keys, Long, new MisreportingWriter(store, misreport));
 
         ClaimRun refused = await ClaimAsync(units, Ledger(db, store, units: units), new LedgerFixture().Intent());
 
@@ -1228,7 +1228,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
         var lying = new SqlPlacementUnits(
-            db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, new MisreportingWriter(store, "a manifest hash the store agrees on"));
+            db.ConnectionString, db.Name, Activation, LedgerFixture.Keys, Long, new MisreportingWriter(store, "a manifest hash the store agrees on"));
         var fixture = new LedgerFixture();
 
         ClaimRun refused = await ClaimAsync(lying, Ledger(db, store, units: lying), fixture.Intent());
@@ -1310,7 +1310,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
-        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, new AlteringWriter(store, alteration));
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.Keys, Long, new AlteringWriter(store, alteration));
 
         ClaimRun refused = await ClaimAsync(units, Ledger(db, store, units: units), new LedgerFixture().Intent());
 
@@ -1965,7 +1965,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
     private static SqlPlacementUnits Units(TestDatabase db, DurableEvidenceStore store, string? connectionString = null, TimeSpan? evidenceTimeout = null) =>
         Openers.GetOrAdd(
             (db.Name, store, connectionString, evidenceTimeout),
-            key => new SqlPlacementUnits(key.ConnectionString ?? db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, key.Store, key.EvidenceTimeout));
+            key => new SqlPlacementUnits(key.ConnectionString ?? db.ConnectionString, db.Name, Activation, LedgerFixture.Keys, Long, key.Store, key.EvidenceTimeout));
 
     // The ledger over the given units (the default opener when omitted); its encryption counter connects directly, or on
     // connectionString when one is given.
