@@ -804,27 +804,19 @@ internal sealed class SqlMutationLedger : IMutationLedger
     }
 
     /// <summary>
-    /// Runs one evidence read bounded by <paramref name="bound"/>. A returned read still running then is abandoned, even if
-    /// the store ignores cancellation, and its outcome, whenever it comes, is observed and dropped. The bound covers only a
-    /// returned task: a store that blocks before returning it is outside the bound, which is why
-    /// <see cref="IEvidenceWriter"/> requires its implementations to return promptly. Only the caller's own cancellation is
-    /// cancellation; anything else, the store's own timeout or cancellation included, is the payload-free
-    /// <see cref="PlacementUnavailableException"/>.
+    /// Runs one evidence read through the assembly's one bounded evidence-call helper (<see cref="BoundedEvidenceCall"/>),
+    /// which bounds the returned task and observes a read abandoned at the bound. The ledger's read maps every other store
+    /// failure too: only the caller's own cancellation is cancellation, and anything else, the bound, the store's own
+    /// timeout or cancellation, or its own error, is the payload-free <see cref="PlacementUnavailableException"/>.
     /// </summary>
     internal static async Task<T> ReadEvidenceBoundedAsync<T>(Func<CancellationToken, Task<T>> read, TimeSpan bound, CancellationToken cancellationToken)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(bound);
-        Task<T>? pending = null;
         try
         {
-            pending = read(deadline.Token);
-            return await pending.WaitAsync(deadline.Token).ConfigureAwait(false);
+            return await BoundedEvidenceCall.RunAsync(read, bound, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception failure) when (failure is not OutOfMemoryException)
+        catch (Exception failure) when (failure is not (PlacementUnavailableException or OutOfMemoryException))
         {
-            // A read abandoned at the bound may still fault: observe it, so it never surfaces as an UnobservedTaskException.
-            pending?.ContinueWith(static late => _ = late.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             cancellationToken.ThrowIfCancellationRequested();
             throw new PlacementUnavailableException();
         }
