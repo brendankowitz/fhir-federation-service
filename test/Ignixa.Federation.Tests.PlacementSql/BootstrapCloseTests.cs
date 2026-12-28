@@ -21,10 +21,13 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
 {
     private const int PermissionDenied = 229;
     private const int OutsideTransaction = 51021;
+    private const int BootstrapArguments = 51022;
     private const int AlreadyBootstrapped = 51023;
     private const int WrongDatabase = 51024;
     private const int BootstrapTransitionMismatch = 51025;
+    private const int InvalidKeyId = 51028;
     private const int CloseOutsideTransaction = 51031;
+    private const int CloseArguments = 51032;
     private const int NoActivation = 51033;
     private const int WrongActivation = 51034;
     private const int CloseTransitionMismatch = 51035;
@@ -78,17 +81,82 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await NothingWrittenAsync(db);
     }
 
+    [Theory]
+    [InlineData("a 65-character key id", 65, "")]
+    [InlineData("64 valid characters and a trailing space", 64, " ")]
+    [InlineData("a Cyrillic look-alike letter", 0, "federation-k\u0435y-1")]
+    [InlineData("a space inside", 0, "federation key")]
+    [InlineData("an empty key id", 0, "")]
+    public async Task Bootstrap_WithAKeyIdOutsideItsAlphabetOrLength_IsRefusedBeforeAnyConversion(string because, int length, string suffix)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        string keyId = new string('k', length) + suffix;
+
+        await RefusedAsync(InvalidKeyId, () => BootstrapAsync(db, Guid.NewGuid(), keyId: keyId), because);
+
+        await NothingWrittenAsync(db);
+    }
+
     [Fact]
-    public async Task Bootstrap_WithAKeyIdTooLong_IsRefusedByTheKeyIdCheck_NotTruncated()
+    public async Task Bootstrap_WithA64CharacterKeyId_StoresItExactly()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        string keyId = new string('k', 63) + "9";
+
+        (await BootstrapAsync(db, Guid.NewGuid(), keyId: keyId)).ShouldBe(1);
+
+        (await db.ScalarAsync<string>("SELECT [KeyId] FROM [unit].[Activation];")).ShouldBe(keyId);
+        (await db.ScalarAsync<long>("SELECT DATALENGTH([KeyId]) FROM [unit].[Activation];")).ShouldBe(64);
+    }
+
+    // A caller session with ANSI_WARNINGS OFF does not let an overlong argument through truncated: the procedure turns the
+    // setting on, and its parameters are longer than any valid value.
+    [Fact]
+    public async Task Bootstrap_FromASessionWithAnsiWarningsOff_StillRefusesOverlongArguments()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await TestDatabase.ExecuteAsync(connection, "SET ANSI_WARNINGS OFF;");
+
+        await using (SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        {
+            await RefusedAsync(InvalidKeyId, () => ActivationProcedures.BootstrapAsync(connection, transaction, Guid.NewGuid(), Activation, db.Name, new string('k', 100)));
+        }
+
+        await using (SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        {
+            await RefusedAsync(WrongDatabase, () => ActivationProcedures.BootstrapAsync(connection, transaction, Guid.NewGuid(), Activation, db.Name.PadRight(300, 'x'), LedgerFixture.KeyId));
+        }
+
+        await NothingWrittenAsync(db);
+    }
+
+    [Theory]
+    [InlineData("transition")]
+    [InlineData("activation")]
+    public async Task Bootstrap_WithAnAllZeroId_IsRefused(string id)
     {
         await using TestDatabase db = await MigratedAsync();
 
-        SqlException error = await Should.ThrowAsync<SqlException>(() => ActivationProcedures.InTransactionAsync(
-            db.ConnectionString,
-            (connection, transaction) => ActivationProcedures.BootstrapAsync(connection, transaction, Guid.NewGuid(), Activation, db.Name, new string('k', 65))));
-        error.Number.ShouldBe(547);
-        error.Message.ShouldContain("CK_Activation_KeyId");
+        await RefusedAsync(
+            BootstrapArguments,
+            () => BootstrapAsync(db, id == "transition" ? Guid.Empty : Guid.NewGuid(), activationId: id == "activation" ? Guid.Empty : Activation));
+
         await NothingWrittenAsync(db);
+    }
+
+    // The database name is a routing check, made before a retry is resolved: a retry sent to the wrong database fails
+    // rather than reporting the recorded success.
+    [Fact]
+    public async Task ABootstrapRetry_SentToAnotherDatabaseName_IsRefused_NotResolved()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Guid transition = Guid.NewGuid();
+        await BootstrapAsync(db, transition);
+
+        await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, transition, databaseName: db.Name.ToUpperInvariant()));
+        (await BootstrapAsync(db, transition)).ShouldBe(1);
     }
 
     [Fact]
@@ -106,26 +174,67 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         (await TransitionsAsync(db)).ShouldHaveSingleItem().ShouldStartWith(first.ToString());
     }
 
+    // Exclusive F on an empty table: with another session holding a shared key-range lock on the missing key, a bootstrap
+    // waits at its first statement, requesting an exclusive range lock, before it has inserted anything.
     [Fact]
-    public async Task ASecondBootstrap_WaitsForTheFirstAtExclusiveF_ThenIsRefused()
+    public async Task Bootstrap_WaitsAtExclusiveF_BehindASharedKeyRangeLock_BeforeAnyInsert()
     {
         await using TestDatabase db = await MigratedAsync();
-        await using var first = new SqlConnection(db.ConnectionString);
-        await first.OpenAsync(Ct);
-        await using SqlTransaction firstTransaction = (SqlTransaction)await first.BeginTransactionAsync(Ct);
-        (await ActivationProcedures.BootstrapAsync(first, firstTransaction, Guid.NewGuid(), Activation, db.Name, LedgerFixture.KeyId)).ShouldBe(1);
+        await using var holder = new SqlConnection(db.ConnectionString);
+        await holder.OpenAsync(Ct);
+        await using SqlTransaction holding = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
+        await RunAsync(holder, holding, "SELECT COUNT(*) FROM [unit].[Activation] WITH (HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;");
+        (await LocksAsync(db, await SessionAsync(holder, holding), "GRANT")).ShouldContain("RangeS-S");
 
-        Task<long?> second = ActivationProcedures.InTransactionAsync(
-            db.ConnectionString, (connection, transaction) => ActivationProcedures.BootstrapAsync(connection, transaction, Guid.NewGuid(), Activation, db.Name, LedgerFixture.KeyId));
-        await WaitForActivationLockWaitAsync(db);
-        second.IsCompleted.ShouldBeFalse();
+        await using var caller = new SqlConnection(db.ConnectionString);
+        await caller.OpenAsync(Ct);
+        await using SqlTransaction calling = (SqlTransaction)await caller.BeginTransactionAsync(Ct);
+        short session = await SessionAsync(caller, calling);
+#pragma warning disable CA2025 // Awaited below, inside this scope, before the connection and the transaction are disposed.
+        Task<long?> bootstrap = ActivationProcedures.BootstrapAsync(caller, calling, Guid.NewGuid(), Activation, db.Name, LedgerFixture.KeyId);
+#pragma warning restore CA2025
 
-        await firstTransaction.CommitAsync(Ct);
+        (await WaitForLockRequestAsync(db, session)).ShouldBe("RangeX-X");
+        (await LocksAsync(db, session, "GRANT")).ShouldBeEmpty("nothing is inserted before exclusive F is granted");
+        bootstrap.IsCompleted.ShouldBeFalse();
 
-        SqlException error = await Should.ThrowAsync<SqlException>(() => second);
-        error.Number.ShouldBe(AlreadyBootstrapped);
+        await holding.RollbackAsync(Ct);
+        (await bootstrap).ShouldBe(1);
+        await calling.CommitAsync(Ct);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(1);
-        (await TransitionsAsync(db)).Count.ShouldBe(1);
+    }
+
+    // Exclusive F on the row: with another session holding shared F (S on the row), a close waits at its first
+    // statement, requesting an exclusive lock, before it has changed anything.
+    [Fact]
+    public async Task Close_WaitsAtExclusiveF_BehindSharedF_BeforeAnyWrite()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await BootstrapAsync(db, Guid.NewGuid());
+        string before = await ActivationAsync(db);
+        await using var holder = new SqlConnection(db.ConnectionString);
+        await holder.OpenAsync(Ct);
+        await using SqlTransaction holding = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
+        await RunAsync(holder, holding, "SELECT [GateState] FROM [unit].[Activation] WITH (HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;");
+        (await LocksAsync(db, await SessionAsync(holder, holding), "GRANT")).ShouldContain("S");
+
+        await using var caller = new SqlConnection(db.ConnectionString);
+        await caller.OpenAsync(Ct);
+        await using SqlTransaction calling = (SqlTransaction)await caller.BeginTransactionAsync(Ct);
+        short session = await SessionAsync(caller, calling);
+#pragma warning disable CA2025 // Awaited below, inside this scope, before the connection and the transaction are disposed.
+        Task<long?> close = ActivationProcedures.CloseAsync(caller, calling, Guid.NewGuid(), Activation, RecoveryA, 1);
+#pragma warning restore CA2025
+
+        (await WaitForLockRequestAsync(db, session)).ShouldBe("X");
+        (await LocksAsync(db, session, "GRANT")).ShouldBeEmpty("nothing is written before exclusive F is granted");
+        close.IsCompleted.ShouldBeFalse();
+        (await ActivationAsync(db)).ShouldBe(before);
+
+        await holding.RollbackAsync(Ct);
+        (await close).ShouldBe(2);
+        await calling.CommitAsync(Ct);
+        (await TransitionsAsync(db)).Count.ShouldBe(2);
     }
 
     [Fact]
@@ -225,6 +334,29 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
             "SELECT CONCAT([GateState], '|', [GateVersion], '|', LOWER(CONVERT(varchar(36), [ActiveRecoveryId])), '|', [RecoveryPhase], '|', CASE WHEN [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL THEN 'NULL' ELSE 'set' END, '|', CASE WHEN [RegistryVersion] IS NOT NULL AND [SealKeyFloor] IS NOT NULL THEN 'pinned' ELSE 'unpinned' END) FROM [unit].[Activation];"))
             .ShouldBe([$"Closed|{version + 1}|{RecoveryA}|1|NULL|pinned"]);
         (await TransitionsAsync(db)).ShouldBe([$"{transition}|{version + 1}|Close|{Activation}|{RecoveryA}|NULL"]);
+    }
+
+    [Theory]
+    [InlineData("transition")]
+    [InlineData("activation")]
+    [InlineData("recovery")]
+    public async Task Close_WithAnAllZeroId_IsRefused(string id)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await BootstrapAsync(db, Guid.NewGuid());
+        string before = await ActivationAsync(db);
+
+        await RefusedAsync(
+            CloseArguments,
+            () => CloseAsync(
+                db,
+                id == "transition" ? Guid.Empty : Guid.NewGuid(),
+                id == "recovery" ? Guid.Empty : RecoveryA,
+                expected: 1,
+                activationId: id == "activation" ? Guid.Empty : Activation));
+
+        (await ActivationAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).Count.ShouldBe(1);
     }
 
     [Theory]
@@ -397,17 +529,17 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         }
     }
 
-    private static async Task RefusedAsync(int number, Func<Task> call)
+    private static async Task RefusedAsync(int number, Func<Task> call, string? because = null)
     {
-        SqlException error = await Should.ThrowAsync<SqlException>(call);
-        error.Number.ShouldBe(number);
+        SqlException error = await Should.ThrowAsync<SqlException>(call, because);
+        error.Number.ShouldBe(number, because);
     }
 
-    private static Task<long?> BootstrapAsync(TestDatabase db, Guid transitionId, Guid? activationId = null, string? databaseName = null) =>
+    private static Task<long?> BootstrapAsync(TestDatabase db, Guid transitionId, Guid? activationId = null, string? databaseName = null, string keyId = LedgerFixture.KeyId) =>
         ActivationProcedures.InTransactionAsync(
             db.ConnectionString,
             (connection, transaction) => ActivationProcedures.BootstrapAsync(
-                connection, transaction, transitionId, activationId ?? Activation, databaseName ?? db.Name, LedgerFixture.KeyId));
+                connection, transaction, transitionId, activationId ?? Activation, databaseName ?? db.Name, keyId));
 
     private static Task<long?> CloseAsync(TestDatabase db, Guid transitionId, Guid recoveryId, long expected, Guid? activationId = null) =>
         ActivationProcedures.InTransactionAsync(
@@ -449,21 +581,48 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
             ORDER BY [GateVersion];
             """);
 
-    // Waits until some session is blocked on a lock on the activation table: the observed state, not elapsed time.
-    private static async Task WaitForActivationLockWaitAsync(TestDatabase db)
+    // The KEY lock modes the session holds or waits for on the activation table, by request status.
+    private static Task<IReadOnlyList<string>> LocksAsync(TestDatabase db, short session, string status) =>
+        db.ColumnAsync(
+            """
+            SELECT l.[request_mode] FROM sys.dm_tran_locks l
+            JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+            WHERE l.[resource_type] = 'KEY' AND l.[resource_database_id] = DB_ID() AND p.[object_id] = OBJECT_ID(N'[unit].[Activation]')
+              AND l.[request_session_id] = @session AND l.[request_status] = @status;
+            """,
+            new SqlParameter("@session", session),
+            new SqlParameter("@status", status));
+
+    // Waits until the session is blocked on a KEY lock on the activation table and returns the mode it requests: the
+    // observed state, not elapsed time.
+    private static async Task<string> WaitForLockRequestAsync(TestDatabase db, short session)
     {
         var deadline = System.Diagnostics.Stopwatch.StartNew();
-        while (await db.ScalarAsync<int>(
-            """
-            SELECT COUNT(*) FROM sys.dm_tran_locks l
-            JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
-            WHERE l.[request_status] IN ('WAIT', 'CONVERT') AND l.[resource_database_id] = DB_ID()
-              AND p.[object_id] = OBJECT_ID(N'[unit].[Activation]');
-            """) == 0)
+        while (true)
         {
-            deadline.Elapsed.ShouldBeLessThan(Long, "the second bootstrap should wait at exclusive F");
+            IReadOnlyList<string> waiting = await LocksAsync(db, session, "WAIT");
+            if (waiting.Count > 0)
+            {
+                return waiting.ShouldHaveSingleItem();
+            }
+
+            deadline.Elapsed.ShouldBeLessThan(Long, "the call should wait at exclusive F");
             await Task.Delay(50, Ct);
         }
+    }
+
+    private static async Task<short> SessionAsync(SqlConnection connection, SqlTransaction transaction)
+    {
+        await using var command = new SqlCommand("SELECT CONVERT(smallint, @@SPID);", connection, transaction);
+        return (short)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    private static async Task RunAsync(SqlConnection connection, SqlTransaction transaction, string statement)
+    {
+#pragma warning disable CA2100 // The statement is one of this class's literals.
+        await using var command = new SqlCommand(statement, connection, transaction);
+#pragma warning restore CA2100
+        await command.ExecuteNonQueryAsync(Ct);
     }
 
     private async Task<TestDatabase> MigratedAsync()
