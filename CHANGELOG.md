@@ -11,13 +11,15 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 - **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
   `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
-  (`If-None-Match: *`), a conflict adopts only what the evidence writer contract allows and refuses everything else
-  with the stored bytes untouched, nothing is deleted or overwritten, and the container is never created. A stored
-  blob over its document's size cap is refused without its content being read, and every store failure leaves the
-  writer as the payload-free `PlacementUnavailableException`; only the caller's own cancellation propagates. Every
-  type is internal and no host references it, so nothing can register it; a Core unit test guards that. The
-  production erasure profile (#157) still blocks production evidence. `.github/workflows/evidence-blob.yml` runs the
-  contract suite and the writer's race, oversized-blob and missing-container tests against Azurite.
+  (`If-None-Match: *`), a conflict (including an immutability-policy or legal-hold 409) adopts only what the evidence
+  writer contract allows and refuses everything else with the stored bytes untouched, nothing is deleted or
+  overwritten, and the container is never created. A stored blob over its document's size cap is refused without its
+  content being read, and every store failure leaves the writer as the payload-free
+  `PlacementUnavailableException`; only the caller's own cancellation propagates. Every call returns its task before
+  doing any work. The container client must read from the primary only. Every type is internal and no host references
+  it, so nothing can register it; a Core unit test and the writer's test project guard that. The production erasure
+  profile (#157) still blocks production evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and
+  the writer's race, oversized-blob and missing-container tests against Azurite, and its stub-transport tests.
 - **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
   `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
   same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
