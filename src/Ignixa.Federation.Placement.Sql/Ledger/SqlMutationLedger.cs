@@ -170,8 +170,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
     /// <summary>
     /// Claims <paramref name="intent"/> inside <paramref name="unit"/>, enlisted in its transaction: the ledger's only
-    /// enlisted claim. Before any SQL it requires the unit to be in this store's key lineage and to hold the claim's
-    /// locks: the ledger-frame lock and every exact identity's lock, derived with this store's protector. It records the
+    /// enlisted claim. Before any SQL it requires the unit to be one this store's placement units opened (so of this
+    /// store's key lineage, which those units' every lock set must carry) and to hold the claim's locks: the ledger-frame
+    /// lock and every exact identity's lock, derived with this store's protector. It records the
     /// effective change only when its insert won (a losing claim is not a change), and any failure, or an outcome it
     /// cannot read, dooms the unit, so nothing it wrote can commit unrecorded.
     /// </summary>
@@ -182,11 +183,12 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// doomed: it keeps asking for the settlement, its commit included, so the runner settles and restarts.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
-    /// The unit is in another key lineage, or the claim failed or did not write what it should; the unit is doomed.
+    /// The claim failed or did not write what it should; the unit is doomed.
     /// </exception>
     /// <exception cref="PlacementDeadlockVictimException">The claim was chosen as a deadlock victim; the unit is doomed.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="unit"/> was not opened by this ledger's placement units (not doomed: it is not this ledger's), the
+    /// <paramref name="unit"/> was not opened by this ledger's placement units, a unit of another key lineage included
+    /// (not doomed: it is not this ledger's), the
     /// intent was built for another federation or identity key, or <paramref name="allotment"/> was not issued by
     /// <see cref="Sealing"/>; nothing is written, and a foreign allotment dooms the unit.
     /// </exception>
@@ -205,7 +207,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
         // Before any encryption or SQL: the unit must be one this ledger's units opened. Another opener's unit (another
         // database, perhaps, under the same activation and key lineage) would commit the claim where this ledger never
-        // reads it, and never contend with its reads on K. Not doomed: it is not this ledger's to doom.
+        // reads it, and never contend with its reads on K. Not doomed: it is not this ledger's to doom. This also keeps
+        // the unit in this ledger's key lineage: the constructor requires the units' lineage to be the key protector's,
+        // and the units open no lock set of another lineage.
         if (!unit.OpenedBy(_units))
         {
             throw new ArgumentException("The unit was not opened by this ledger's placement units.", nameof(unit));
@@ -217,13 +221,6 @@ internal sealed class SqlMutationLedger : IMutationLedger
         {
             unit.Doom();
             throw new ArgumentException("The encryption allotment was not issued by this ledger's replay fact sealing.", nameof(allotment));
-        }
-
-        // Before any SQL: the unit's locks must come from this store's key, and cover this claim.
-        if (!string.Equals(unit.Locks.KeyId, _keys.KeyId, StringComparison.Ordinal))
-        {
-            unit.Doom();
-            throw new PlacementUnavailableException();
         }
 
         // Before the dooming scope, with nothing encrypted or written yet, the unit's own refusals: "no longer usable", and
@@ -250,6 +247,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             {
                 unit.RecordChange(ClaimFactsChange(intent, sealedClaimFacts));
                 unit.RecordChange(ClaimChange(intent, sealedClaimFacts.ComputePayloadHash()));
+                unit.RecordWinningClaim(intent.Binding);
             }
         }
         catch (SqlException sql) when (!cancellationToken.IsCancellationRequested
@@ -806,28 +804,27 @@ internal sealed class SqlMutationLedger : IMutationLedger
     }
 
     /// <summary>
-    /// Runs one evidence read bounded by <paramref name="bound"/>. A returned read still running then is abandoned, even if
-    /// the store ignores cancellation, and its outcome, whenever it comes, is observed and dropped. The bound covers only a
-    /// returned task: a store that blocks before returning it is outside the bound, which is why
-    /// <see cref="IEvidenceWriter"/> requires its implementations to return promptly. Only the caller's own cancellation is
-    /// cancellation; anything else, the store's own timeout or cancellation included, is the payload-free
-    /// <see cref="PlacementUnavailableException"/>.
+    /// Runs one evidence read through the assembly's one bounded evidence-call helper (<see cref="BoundedEvidenceCall"/>),
+    /// which bounds the returned task and observes a read abandoned at the bound. The ledger's read maps every other store
+    /// failure too: only the caller's own cancellation is cancellation, and anything else, the bound, the store's own
+    /// timeout or cancellation, or its own error, is the payload-free <see cref="PlacementUnavailableException"/>.
     /// </summary>
     internal static async Task<T> ReadEvidenceBoundedAsync<T>(Func<CancellationToken, Task<T>> read, TimeSpan bound, CancellationToken cancellationToken)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(bound);
-        Task<T>? pending = null;
         try
         {
-            pending = read(deadline.Token);
-            return await pending.WaitAsync(deadline.Token).ConfigureAwait(false);
+            return await BoundedEvidenceCall.RunAsync(read, bound, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
         {
-            // A read abandoned at the bound may still fault: observe it, so it never surfaces as an UnobservedTaskException.
-            pending?.ContinueWith(static late => _ = late.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            // The caller's own cancellation first, whatever failed, the store's own 503 included; then an existing 503
+            // passes through unchanged and anything else becomes one.
             cancellationToken.ThrowIfCancellationRequested();
+            if (failure is PlacementUnavailableException)
+            {
+                throw;
+            }
+
             throw new PlacementUnavailableException();
         }
     }

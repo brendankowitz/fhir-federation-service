@@ -37,10 +37,15 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// </remarks>
 internal sealed class SqlAttemptSettler : IEvidenceRecovery
 {
+    // The attempt row is read with an update lock held to the end of the settlement transaction, through the seal insert:
+    // [placement].[AdvanceCatalogCounter] cannot give the attempt a range between this read of its range and the seal
+    // built from it. An advance waits on the row, and once the seal commits it refuses the sealed attempt. UPDLOCK reads
+    // the latest committed row, as READCOMMITTEDLOCK did; it is the row settlement already reads, after F and K, so no
+    // new lock order.
     private const string ReadAttempt =
         """
         SELECT [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]
-        FROM [unit].[Attempt] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt;
+        FROM [unit].[Attempt] WITH (UPDLOCK, ROWLOCK) WHERE [AttemptId] = @attempt;
         SELECT [KeyClass], [Keyed]
         FROM [unit].[PendingMembership] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt ORDER BY [KeyClass], [Keyed];
         SELECT [Stream], [RecordKey], [Sequence], [ContentHash]
@@ -121,14 +126,20 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
         SqlPlacementUnitOfWork unit, EvidenceManifest manifest, ManifestReceipt manifestReceipt, CancellationToken cancellationToken)
     {
         Guid attemptId = manifest.AttemptId;
-        (SqlAttempt sql, string? sealRow) = await ReadAsync(unit, manifest, manifestReceipt, cancellationToken).ConfigureAwait(false);
+        (SqlAttempt sql, string? sealRow, int catalogCount, long? catalogFirst) = await ReadAsync(unit, manifest, manifestReceipt, cancellationToken).ConfigureAwait(false);
         if (sql != SqlAttempt.Committed)
         {
             return AttemptSettlement.Classify(attemptId, manifest, sql, SealStatus.Unavailable);
         }
 
-        // Committed SQL that matches the manifest: finish the original seal, adopting one already durable.
-        var expected = new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(manifest.ActivationId));
+        // Committed SQL that matches the manifest: finish the original seal, adopting one already durable. Its range is the
+        // attempt row's, which must cover exactly the manifest's n catalog members (n derived from the verified manifest,
+        // never from a caller); any other range writes no seal and leaves the attempt pending.
+        if (CommitSeal.FromCommitted(manifest, manifestReceipt, catalogCount, catalogFirst) is not { } expected)
+        {
+            return AttemptOutcome.Uncertain;
+        }
+
         // Blob I/O under F and K, bounded so a hung store never holds them (no C is taken here).
         SealReceipt? seal = await _units.BoundedAsync(token => _writer.VerifySealAsync(attemptId, token), cancellationToken).ConfigureAwait(false);
         if (seal is null)
@@ -235,11 +246,14 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
 
     // The attempt's SQL as settlement sees it: Committed only when the attempt row, its pending membership, its receipts,
     // every external predecessor and every dependency match the manifest; also the seal row's hash, if any.
-    private async Task<(SqlAttempt Sql, string? SealRow)> ReadAsync(
+    private async Task<(SqlAttempt Sql, string? SealRow, int CatalogCount, long? CatalogFirst)> ReadAsync(
         SqlPlacementUnitOfWork unit, EvidenceManifest manifest, ManifestReceipt manifestReceipt, CancellationToken cancellationToken)
     {
         Guid attemptId = manifest.AttemptId;
         string? sealRow = null;
+        int catalogCount;
+        long? catalogFirst;
+        (SqlAttempt, string?, int, long?) Uncertain = (SqlAttempt.Uncertain, null, 0, null);
         var positions = new (EvidenceStream Stream, byte[] Key)[manifest.Members.Count];
         await using (SqlCommand read = Command(unit, ReadAttempt))
         {
@@ -249,16 +263,21 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
             // In v1 nothing proves an intact primary, so a missing attempt row proves nothing: Uncertain.
             if (!await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                return (SqlAttempt.Uncertain, null);
+                return Uncertain;
             }
 
+            // The catalog range (CatalogCount, CatalogFirst) is read here and checked against the manifest by the caller.
             if (rows[0] is not Guid activation || activation != manifest.ActivationId
                 || rows[1] is not byte[] binding || Convert.ToHexStringLower(binding) != manifest.UnitBinding
                 || rows[2] is not byte[] manifestHash || Convert.ToHexStringLower(manifestHash) != manifestReceipt.ContentHash
-                || rows[3] is not 0 || rows[4] is not DBNull)
+                || rows[3] is not int count
+                || rows[4] is not (DBNull or long))
             {
-                return (SqlAttempt.Uncertain, null);
+                return Uncertain;
             }
+
+            catalogCount = count;
+            catalogFirst = rows[4] as long?;
 
             await rows.NextResultAsync(cancellationToken).ConfigureAwait(false);
             foreach (PlacementLockKey key in manifest.AffectedKeys.Keys)
@@ -267,13 +286,13 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
                     || rows[0] is not byte keyClass || keyClass != (byte)key.Class
                     || rows[1] is not byte[] keyed || Convert.ToHexStringLower(keyed) != key.Keyed)
                 {
-                    return (SqlAttempt.Uncertain, null);
+                    return Uncertain;
                 }
             }
 
             if (await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                return (SqlAttempt.Uncertain, null);
+                return Uncertain;
             }
 
             await rows.NextResultAsync(cancellationToken).ConfigureAwait(false);
@@ -285,7 +304,7 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
                     || rows[3] is not byte[] hash
                     || EvidenceReceipt.ForRecord(attemptId, (EvidenceStream)stream, recordKey, sequence, Convert.ToHexStringLower(hash)) != manifest.Members[i].Receipt)
                 {
-                    return (SqlAttempt.Uncertain, null);
+                    return Uncertain;
                 }
 
                 positions[i] = ((EvidenceStream)stream, recordKey);
@@ -293,7 +312,7 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
 
             if (await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                return (SqlAttempt.Uncertain, null);
+                return Uncertain;
             }
 
             await rows.NextResultAsync(cancellationToken).ConfigureAwait(false);
@@ -309,7 +328,7 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
             if (manifest.Members[i].Predecessor is { } predecessor && predecessor.AttemptId != attemptId
                 && !await IsCanonicalAsync(unit, positions[i].Stream, positions[i].Key, predecessor, cancellationToken).ConfigureAwait(false))
             {
-                return (SqlAttempt.Uncertain, null);
+                return Uncertain;
             }
         }
 
@@ -320,11 +339,11 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
             if (await read.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not byte[] hash
                 || Convert.ToHexStringLower(hash) != dependency.ContentHash)
             {
-                return (SqlAttempt.Uncertain, null);
+                return Uncertain;
             }
         }
 
-        return (SqlAttempt.Committed, sealRow);
+        return (SqlAttempt.Committed, sealRow, catalogCount, catalogFirst);
     }
 
     // Whether an external predecessor is the canonical receipt at its chain position, read by the stream and key of the

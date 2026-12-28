@@ -141,9 +141,10 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         "found 'PRIMARY KEY CLUSTERED ([LedgerKey] ASC) NO_PAGE_LOCKS'")]
     [InlineData(
         // The test database's collation is case-insensitive, so SCHEMA_ID(N'placement') finds [Placement]. The catalog's
-        // tables are dropped first so the schema can be, which the shape check also reports; the schema is re-created
+        // procedure and tables are dropped first so the schema can be, which the shape check also reports; the schema is re-created
         // through EXEC because CREATE SCHEMA must begin its batch.
         """
+        DROP PROCEDURE [placement].[AdvanceCatalogCounter];
         DROP TABLE [placement].[CreatePair];
         DROP TABLE [placement].[Identity];
         DROP TABLE [placement].[Assignment];
@@ -156,6 +157,7 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         // The message shows the first differences only, after the name's: AExtra sorts before every catalog object, so the
         // dropped tables' lines cannot push it out.
         """
+        DROP PROCEDURE [placement].[AdvanceCatalogCounter];
         DROP TABLE [placement].[CreatePair];
         DROP TABLE [placement].[Identity];
         DROP TABLE [placement].[Assignment];

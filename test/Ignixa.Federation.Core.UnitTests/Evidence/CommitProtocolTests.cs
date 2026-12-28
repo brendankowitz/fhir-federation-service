@@ -171,6 +171,80 @@ public sealed class CommitProtocolTests
         Should.Throw<ArgumentException>(() => new CommitSeal(manifest, receipt, new VersionRange(Activation, 11, 1)));
     }
 
+    // A3.3c-1: the catalog members a committed range maps are the manifest's Placement-stream members, in manifest order.
+    [Fact]
+    public void CatalogMutations_AreThePlacementMembersInManifestOrder()
+    {
+        EvidenceReceipt first = Member("placement", 1);
+        EvidenceReceipt second = Member("placement", 2);
+        EvidenceManifest manifest = Manifest(new ManifestMember(first, null), new ManifestMember(Member("ledger", 1), null), new ManifestMember(second, first));
+
+        manifest.CatalogMutations.ShouldBe([first, second]);
+        Manifest(new ManifestMember(Member("ledger", 1), null)).CatalogMutations.ShouldBeEmpty();
+    }
+
+    // A3.3c-1: the seal settlement expects from the committed SQL range. n is derived from the verified manifest, never
+    // from the caller: a range covers exactly n Placement members (Count = n, First >= 1), and a ledger-only unit has
+    // Count 0 and no First. Anything else is no seal.
+    public static TheoryData<int, int, long?, long?> CommittedRanges => new()
+    {
+        // n, CatalogCount, CatalogFirst, the seal's First (null: an empty range)
+        { 2, 2, 11, 11 },
+        { 2, 2, 1, 1 },
+        { 0, 0, null, null },
+    };
+
+    [Theory]
+    [MemberData(nameof(CommittedRanges))]
+    public void FromCommitted_BuildsTheSeal_WhenTheRangeCoversExactlyTheCatalogMembers(int n, int count, long? first, long? sealFirst)
+    {
+        EvidenceManifest manifest = ManifestWithCatalogMembers(n);
+
+        CommitSeal seal = CommitSeal.FromCommitted(manifest, ReceiptOf(manifest), count, first).ShouldNotBeNull();
+
+        seal.Range.Count.ShouldBe(n);
+        seal.Range.First.ShouldBe(sealFirst);
+        seal.Range.ActivationId.ShouldBe(Activation);
+        seal.Mutations.ShouldBe(manifest.CatalogMutations);
+    }
+
+    public static TheoryData<int, int, long?> UncoveredRanges => new()
+    {
+        { 2, 0, null },
+        { 2, 1, 11 },
+        { 2, 3, 11 },
+        { 2, 2, null },
+        { 2, 2, 0 },
+        { 2, 2, -5 },
+        { 2, 2, long.MaxValue },
+        { 0, 1, 1 },
+        { 0, 0, 1 },
+        { 1, -1, 1 },
+    };
+
+    [Theory]
+    [MemberData(nameof(UncoveredRanges))]
+    public void FromCommitted_IsNull_WhenTheRangeDoesNotCoverExactlyTheCatalogMembers(int n, int count, long? first)
+    {
+        EvidenceManifest manifest = ManifestWithCatalogMembers(n);
+        CommitSeal.FromCommitted(manifest, ReceiptOf(manifest), count, first).ShouldBeNull();
+    }
+
+    // #160: the receipt must be the manifest's (its attempt, and the hash of its canonical bytes), checked before the range,
+    // so a receipt of other bytes is an argument error even where the range alone would give no seal.
+    [Theory]
+    [InlineData(2, 2, 11L)]
+    [InlineData(2, 0, null)]
+    public void FromCommitted_RefusesAReceiptOfOtherBytes_BeforeTheRange(int n, int count, long? first) =>
+        Should.Throw<ArgumentException>(() => CommitSeal.FromCommitted(ManifestWithCatalogMembers(n), Receipt, count, first)).ParamName.ShouldBe("receipt");
+
+    // One ledger member, then n Placement members on one chain, each after the one before.
+    private static EvidenceManifest ManifestWithCatalogMembers(int n) =>
+        Manifest([
+            new ManifestMember(Member("ledger", 1), null),
+            .. Enumerable.Range(1, n).Select(i => new ManifestMember(Member("placement", i), i == 1 ? null : Member("placement", i - 1))),
+        ]);
+
     [Fact]
     public void LedgerOnly_RequiresAnExplicitEmptyRange()
     {

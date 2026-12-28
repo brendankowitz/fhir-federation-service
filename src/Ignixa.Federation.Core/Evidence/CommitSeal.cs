@@ -50,16 +50,53 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
     private CommitSeal(ManifestReceipt receipt, EvidenceManifest manifest, VersionRange range)
     {
         ArgumentNullException.ThrowIfNull(range);
-        EvidenceReceipt[] mutations = manifest.Members.Select(m => m.Receipt)
-            .Where(r => r.Chain.StartsWith("placement/", StringComparison.Ordinal)).ToArray();
-        if (range.ActivationId != manifest.ActivationId || range.Count != mutations.Length)
+        if (range.ActivationId != manifest.ActivationId || range.Count != manifest.CatalogMutations.Count)
         {
             throw new ArgumentException("Range must cover exactly this activation's catalog members.", nameof(range));
         }
 
         Manifest = receipt;
         Range = range;
-        Mutations = Array.AsReadOnly(mutations);
+        Mutations = manifest.CatalogMutations;
+    }
+
+    /// <summary>
+    /// Builds the seal a committed attempt's SQL range allows: the range must cover exactly the manifest's catalog
+    /// members (<see cref="EvidenceManifest.CatalogMutations"/>, n), so <paramref name="catalogCount"/> is n and
+    /// <paramref name="catalogFirst"/> at least 1 for n &gt;= 1, and 0 with no first for a ledger-only unit.
+    /// </summary>
+    /// <param name="manifest">The verified manifest.</param>
+    /// <param name="receipt">Its receipt.</param>
+    /// <param name="catalogCount">The attempt row's committed catalog count.</param>
+    /// <param name="catalogFirst">The attempt row's committed first catalog version, if any.</param>
+    /// <returns>The seal, or <see langword="null"/> when the committed range does not cover exactly the catalog members.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="manifest"/> or <paramref name="receipt"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="receipt"/> is not the manifest's: another attempt, or not the hash of its canonical bytes. Checked
+    /// first, whatever the range.
+    /// </exception>
+    public static CommitSeal? FromCommitted(EvidenceManifest manifest, ManifestReceipt receipt, int catalogCount, long? catalogFirst)
+    {
+        // Checked once; both seals below are built on the verified receipt, so the manifest is hashed once.
+        ManifestReceipt verified = ReceiptOf(manifest, receipt);
+        int n = manifest.CatalogMutations.Count;
+        if (catalogCount != n)
+        {
+            return null;
+        }
+
+        if (n == 0)
+        {
+            return catalogFirst is null ? new CommitSeal(verified, manifest, VersionRange.Empty(manifest.ActivationId)) : null;
+        }
+
+        // The range's last version must not overflow: Last = First + n - 1.
+        if (catalogFirst is not { } first || first < 1 || first > long.MaxValue - (n - 1))
+        {
+            return null;
+        }
+
+        return new CommitSeal(verified, manifest, new VersionRange(manifest.ActivationId, first, n));
     }
 
     /// <summary>Gets the exact manifest name and hash, including the physical attempt.</summary>

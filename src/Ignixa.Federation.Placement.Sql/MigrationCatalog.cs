@@ -17,7 +17,11 @@ namespace Ignixa.Federation.Placement.Sql;
 /// </para>
 /// <para>
 /// No foreign key crosses sets. A set's objects reference only its own schema, so each owner numbers and evolves their
-/// set without coordinating with any other.
+/// set without coordinating with any other, with one exception: <c>[placement].[AdvanceCatalogCounter]</c> reads
+/// <c>[unit].[Seal]</c> and updates <c>[unit].[Attempt]</c> by ownership chaining. A change to the unit columns it uses
+/// (<c>[unit].[Attempt]</c>'s <c>AttemptId</c>, <c>CatalogCount</c> and <c>CatalogFirst</c>, <c>[unit].[Seal]</c>'s
+/// <c>AttemptId</c>) or to either schema's owner is coordinated with the procedure, under the one owner both schemas
+/// share (<c>dbo</c>, checked by a container test, not by this runner).
 /// </para>
 /// <para>
 /// Batch rule: each script is one T-SQL batch with no <c>GO</c> line. A script that creates a schema, procedure,
