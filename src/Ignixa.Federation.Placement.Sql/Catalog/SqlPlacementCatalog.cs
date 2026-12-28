@@ -82,11 +82,11 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         + "LEFT JOIN [placement].[CreatePair] p{hint} ON p.[TargetKeyId] = i.[IdentityKeyId]";
 
     // The committed catalog version base. Never hinted: A3.3c's committer holds it, and a read needs only its committed value.
-    internal const string CounterBranch =
+    private const string CounterBranch =
         "SELECT CAST(0 AS tinyint), c.[Value], " + NoAssignment + ", " + NoIdentity + ", " + NoAssignment + ", " + NoPair
         + " FROM [placement].[CatalogCounter] c WHERE c.[Singleton] = 1";
 
-    internal const string AssignmentBranch =
+    private const string AssignmentBranch =
         "SELECT CAST(1 AS tinyint), CAST(NULL AS bigint), k.[PlacementKeyId], k.[PlacementKey], k.[ShardAlias], k.[PlacementEpoch], k.[Version], "
         + NoIdentity + ", " + NoAssignment + ", " + NoPair
         + " FROM [placement].[Assignment] k{hint} WHERE k.[PlacementKeyId] = @key";
@@ -95,7 +95,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     // at (owner, type, id) come from one read of k. The owner is not known before the read, so {owners} is a VALUES list
     // of (alias, keyed id) parameters, one per registered shard: k's alias picks its entry, and the destination is a
     // PK_Identity seek on that keyed id. An alias the registry does not hold picks none; the caller refuses it.
-    internal const string OwnerProbeBranch =
+    private const string OwnerProbeBranch =
         "SELECT CAST(1 AS tinyint), CAST(NULL AS bigint), k.[PlacementKeyId], k.[PlacementKey], k.[ShardAlias], k.[PlacementEpoch], k.[Version], "
         + IdentityColumns
         + " FROM [placement].[Assignment] k{hint}"
@@ -106,19 +106,19 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     // {names} is a VALUES list of keyed-id parameters: each name is a PK_Identity seek on the keyed id derived from it.
     // A row is trusted only if its stored name re-derives that id, so the row found is the exact name asked for.
-    internal const string IdentityBranch =
+    private const string IdentityBranch =
         "SELECT CAST(2 AS tinyint), CAST(NULL AS bigint), " + NoAssignment + ", " + IdentityColumns
         + " FROM (VALUES {names}) n([k])"
         + " JOIN [placement].[Identity] i{hint} ON i.[IdentityKeyId] = n.[k] "
         + IdentityJoins;
 
-    internal const string HeadBranch =
+    private const string HeadBranch =
         "SELECT CAST(3 AS tinyint), h.[Sequence], " + NoAssignment + ", " + NoIdentity + ", " + NoAssignment + ", " + NoPair
         + " FROM [unit].[ChainHead] h{hint} WHERE h.[Stream] = 0 AND h.[RecordKey] = @head";
 
     // The latest attempt on any consumed key that has no seal. {keys} is a VALUES list of (class, keyed) parameters;
     // {hint} is the read's table hint, as for the data read.
-    internal const string Barrier =
+    private const string Barrier =
         """
         SELECT TOP (1) p.[AttemptId]
         FROM (VALUES {keys}) d([KeyClass], [Keyed])

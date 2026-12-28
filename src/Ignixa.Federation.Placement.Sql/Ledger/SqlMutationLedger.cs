@@ -58,13 +58,15 @@ internal sealed class SqlMutationLedger : IMutationLedger
         """;
 
     // What the claim actually wrote under L, as one aggregate row whatever the session's ROWCOUNT: the row count, the rows
-    // of this admission, and SHA-256 over the keys' uppercase hex in key order.
+    // of this admission, and SHA-256 over the keys' uppercase hex in key order. L is only the first column of
+    // PK_OperationIdentity (LedgerKey, IdentityKey), so the read is sought on that prefix (FORCESEEK, #178): a scan would
+    // wait on other units' uncommitted identity rows.
     private const string VerifyIdentities =
         """
         SELECT COUNT_BIG(*),
                COALESCE(SUM(CASE WHEN [AdmissionId] = @admissionId THEN 1 ELSE 0 END), 0),
                HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), [IdentityKey], 2)), '') WITHIN GROUP (ORDER BY [IdentityKey]))
-        FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
+        FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [LedgerKey] = @ledgerKey;
         """;
 
     // The latest attempt on the ledger key's lock and whether it is settled (has a seal row). Sought by the primary keys'
@@ -101,12 +103,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // Every read that feeds a replay decision is a locking read (READCOMMITTEDLOCK), never a row version: under
     // READ_COMMITTED_SNAPSHOT a row-versioned read would see a first claim still in flight as absent, and the replay would
     // report an operation in flight as absent. (It could not claim again: the claim takes UPDLOCK, HOLDLOCK.) A locking
-    // read waits for that claim to commit or roll back, bounded by the command timeout (503).
+    // read waits for that claim to commit or roll back, bounded by the command timeout (503). The intent is one row by its
+    // primary key; its identities are several rows on the prefix of PK_OperationIdentity, sought (FORCESEEK, #178) so the
+    // read waits only on its own L, never on another unit's uncommitted identity rows.
     private const string ReadIntent =
         """
         SELECT [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]
         FROM [ledger].[Intent] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
-        SELECT [IdentityKey], [AdmissionId] FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
+        SELECT [IdentityKey], [AdmissionId] FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [LedgerKey] = @ledgerKey;
         """;
 
     private readonly string _federation;
