@@ -1,0 +1,117 @@
+-- The close procedure (vNext A3.4a-2, design section 4 step 1): the recovery identity's way to close the activation gate
+-- under a recovery. It sets [unit].[Activation] Closed, makes @recoveryId the active recovery at phase 1, clears the
+-- approval (both columns; every closure invalidates it, Addendum 10 S4.1), adds 1 to GateVersion and records one
+-- GateTransition(Close) carrying @recoveryId, keyed by the caller's @transitionId, chosen before the call is sent. Its
+-- EvidenceDigest is NULL: the closure record is written after COMMIT (A8), so its digest cannot be part of the row.
+-- It runs inside the caller's transaction and refuses one outside any (51031), with XACT_ABORT, so any refusal or error
+-- rolls the whole transaction back. Its first statement after that check takes exclusive F, a locking read of the
+-- singleton row WITH (XLOCK, HOLDLOCK, ROWLOCK): it waits for every open unit's shared F, every later unit waits behind
+-- it, and it holds the row until COMMIT. It takes no K and no C. Then, in order:
+--   * a NULL argument is refused (51032);
+--   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
+--     nothing, only if the recorded row is exactly this call's: Kind 'Close', RecoveryId @recoveryId, ActivationId
+--     @activationId and EvidenceDigest NULL. Any other recorded row under that id is refused (51035). It is never
+--     resolved by GateVersion: the retry succeeds even after later transitions moved the version, and a version another
+--     transition took is never mistaken for this one (Addendum 10 S4.3);
+--   * a missing row is refused (51033), and a row for another activation (51034);
+--   * the gate's GateVersion must equal @expectedGateVersion (51036), the compare-and-set every transition makes;
+--   * @recoveryId must never have been recorded in any transition (51037). A recovery closes the gate once. Closing an
+--     already Closed gate under a new RecoveryId replaces the active recovery under exclusive F (Addendum 10 S4.2), and
+--     the replaced recovery's every later batch fails its ActiveRecoveryId check; refusing a recorded id keeps a
+--     superseded recovery from closing again to make itself active. S4.2's fencing and draining of the replaced
+--     recovery's external authority (evidence-writer credentials, accepted Blob requests, the register) is A3.4c's,
+--     before the replacement fixes its cut; until then nothing can reopen the gate;
+--   * the row is updated, decided by its OUTPUT row, never a row count (51038 when it is not exactly one), the
+--     transition is inserted, and both are read back with locking reads (51038 when either differs).
+-- Closing an Open gate needs nothing more: an Open row has no active recovery, and the CHECKs hold on the Closed result
+-- (CK_Activation_Recovery: recovery and phase together; CK_Activation_Approval: both approval columns NULL). The pins,
+-- the seal key floor and the incarnation are left as they are.
+-- Every predicate on a nullable column uses IS NULL, or pairs IS NOT NULL with its equality, so a NULL never matches.
+-- The outcome is the OUTPUT parameter @gateVersion, the new GateVersion on success or the recorded one on a matching
+-- retry, NULL until every check has passed; never a result set (a trigger can return one). A caller uses ExecuteNonQuery
+-- and ignores any result set.
+-- Supported boundary, as for placement/0004: the verified schema has no DML trigger on any [unit] table (VerifyAsync
+-- reports one as drift; #167 is to refuse an enabled one at write activation). The OUTPUT check and read-backs are
+-- defense in depth, not a guarantee against a trigger.
+-- The recovery identity holds EXECUTE on this procedure only, never UPDATE on [unit].[Activation] or INSERT on
+-- [unit].[GateTransition]: it reaches both by ownership chaining, which holds while [unit] keeps its one owner (dbo).
+-- The lookup of @recoveryId scans [unit].[GateTransition], which holds one row per gate transition; no index is needed.
+EXEC (N'
+CREATE PROCEDURE [unit].[CloseActivation]
+    @transitionId uniqueidentifier,
+    @activationId uniqueidentifier,
+    @recoveryId uniqueidentifier,
+    @expectedGateVersion bigint,
+    @gateVersion bigint OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    SET ROWCOUNT 0;
+    SET @gateVersion = NULL;
+
+    IF @@TRANCOUNT = 0
+        THROW 51031, N''The activation is closed only inside a transaction.'', 1;
+
+    DECLARE @storedActivation uniqueidentifier = NULL;
+    DECLARE @storedVersion bigint = NULL;
+    SELECT @storedActivation = [ActivationId], @storedVersion = [GateVersion]
+    FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK)
+    WHERE [Singleton] = 1;
+
+    IF @transitionId IS NULL OR @activationId IS NULL OR @recoveryId IS NULL OR @expectedGateVersion IS NULL
+        THROW 51032, N''A close needs a transition id, an activation id, a recovery id and the expected gate version.'', 1;
+
+    IF EXISTS (SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK) WHERE [TransitionId] = @transitionId)
+    BEGIN
+        DECLARE @recorded bigint = (
+            SELECT [GateVersion] FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK)
+            WHERE [TransitionId] = @transitionId AND [Kind] = ''Close'' AND [RecoveryId] IS NOT NULL AND [RecoveryId] = @recoveryId
+              AND [ActivationId] = @activationId AND [EvidenceDigest] IS NULL);
+        IF @recorded IS NULL
+            THROW 51035, N''The transition id is recorded for a different transition.'', 1;
+
+        SET @gateVersion = @recorded;
+        RETURN;
+    END;
+
+    IF @storedActivation IS NULL
+        THROW 51033, N''There is no activation to close.'', 1;
+
+    IF @storedActivation <> @activationId
+        THROW 51034, N''The activation is not the one to close.'', 1;
+
+    IF @storedVersion <> @expectedGateVersion
+        THROW 51036, N''The gate version is not the expected one.'', 1;
+
+    IF EXISTS (SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK) WHERE [RecoveryId] IS NOT NULL AND [RecoveryId] = @recoveryId)
+        THROW 51037, N''The recovery id is already recorded; a recovery closes the gate once.'', 1;
+
+    DECLARE @closed TABLE ([GateVersion] bigint NOT NULL);
+    UPDATE [unit].[Activation]
+    SET [GateState] = ''Closed'', [GateVersion] = [GateVersion] + 1, [ActiveRecoveryId] = @recoveryId, [RecoveryPhase] = 1,
+        [ApprovalId] = NULL, [ApprovalDigest] = NULL
+    OUTPUT [inserted].[GateVersion] INTO @closed ([GateVersion])
+    WHERE [Singleton] = 1 AND [ActivationId] = @activationId AND [GateVersion] = @expectedGateVersion;
+
+    IF (SELECT COUNT(*) FROM @closed) <> 1
+        THROW 51038, N''The close does not read back.'', 1;
+
+    DECLARE @next bigint = @expectedGateVersion + 1;
+    INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest])
+    VALUES (@transitionId, @next, ''Close'', @recoveryId, @activationId, NULL);
+
+    IF NOT EXISTS (
+        SELECT 1 FROM [unit].[Activation] WITH (READCOMMITTEDLOCK)
+        WHERE [Singleton] = 1 AND [ActivationId] = @activationId AND [GateState] = ''Closed'' AND [GateVersion] = @next
+          AND [ActiveRecoveryId] IS NOT NULL AND [ActiveRecoveryId] = @recoveryId
+          AND [RecoveryPhase] IS NOT NULL AND [RecoveryPhase] = 1 AND [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL)
+       OR NOT EXISTS (
+        SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK)
+        WHERE [TransitionId] = @transitionId AND [GateVersion] = @next AND [Kind] = ''Close''
+          AND [RecoveryId] IS NOT NULL AND [RecoveryId] = @recoveryId AND [ActivationId] = @activationId AND [EvidenceDigest] IS NULL)
+        THROW 51038, N''The close does not read back.'', 1;
+
+    SET @gateVersion = @next;
+END;
+');
