@@ -408,6 +408,18 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
+        // At freeze, before any evidence append (A3.3c-2c-1): the unit's placement geneses are exactly what the pairs its
+        // winning claims owe derive, by the rule a rebuild applies (PlacementCoverage), so the unit can commit only what a
+        // rebuild restores. The match above alone checks owners and sentinels; this one refuses a standalone Assigned, an
+        // Assigned no owed pair accounts for, and creates under one key that disagree on its shard or epoch. It derives
+        // record keys under F and K (UnitChanges.PlacementCovered counts them); none for a unit that owes no pair.
+        if (!UnitChanges.PlacementCovered(_units.Keys, [.. _winningClaims.SelectMany(CreateEvidence.PairsOf)], _changes))
+        {
+            RefusedAt = SqlUnitStage.PlacementCoverage;
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
         if (_hasEffectiveChange && _changes.Count == 0)
         {
             // A permanent guard, not the catalog commit refusal: an effective change registered without its evidence
