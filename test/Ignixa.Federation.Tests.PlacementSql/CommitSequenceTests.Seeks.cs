@@ -162,12 +162,14 @@ public sealed partial class CommitSequenceTests
         opened.ShouldNotBeNull();
     }
 
-    public static TheoryData<string> LedgerReadNeighbours => ["memberships and seals", "receipts"];
+    public static TheoryData<string> LedgerReadNeighbours => ["memberships and seals", "receipts", "intents and identities"];
 
     // #178, to check: a ledger read reads the latest attempt on its ledger key (SqlMutationLedger.LatestLedgerAttempt:
     // PendingMembership, and Seal through EXISTS), then its claim's two receipts by position
     // (SqlMutationLedger.ReadClaimReceipts: Receipt, IN two record keys, through UQ_Receipt_Position). One case per
-    // statement: the other transaction holds unrelated rows only in the tables that statement reads. In CI without a hint
+    // statement: the other transaction holds unrelated rows only in the tables that statement reads. A third case (Juniper,
+    // #186) holds another intent and its identities for the replay read (SqlMutationLedger.ReadIntent: the intent by
+    // primary key, then its identities on the prefix of PK_OperationIdentity, hinted). In CI without a hint
     // (run 52293629350) the latest-attempt case passed and the receipts case failed after about 7 s, waiting on the other
     // transaction's receipt: the unhinted claim-receipt read scans. Both are hinted now; the latest-attempt read because it
     // reads PendingMembership, where other units' uncommitted rows are, and one passing run is weak evidence.
@@ -184,7 +186,13 @@ public sealed partial class CommitSequenceTests
         (await RowsAsync(db)).ShouldBe(SealedClaim);
 
         await using UncommittedNeighbours held = await UncommittedNeighbours.HoldAsync(
-            db, neighbours == "receipts" ? Neighbours.Receipts : Neighbours.Memberships | Neighbours.Seals);
+            db,
+            neighbours switch
+            {
+                "receipts" => Neighbours.Receipts,
+                "intents and identities" => Neighbours.Ledger,
+                _ => Neighbours.Memberships | Neighbours.Seals,
+            });
 
         (LedgerRecord? record, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync(
             () => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
@@ -192,6 +200,28 @@ public sealed partial class CommitSequenceTests
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
         elapsed.ShouldBeLessThan(ShortLockWait);
         record.ShouldNotBeNull().Binding.AdmissionId.ShouldBe(fixture.AdmissionId);
+    }
+
+    // #178, Juniper on #186: a claim reads back what it wrote under L (SqlMutationLedger.VerifyIdentities: its identities,
+    // on the prefix of PK_OperationIdentity, hinted) while another transaction holds another intent and its identities,
+    // uncommitted. A scan would wait on them and end as a 503; the claim must win and commit.
+    [Fact]
+    public async Task ALedgerClaim_SeeksPastAnotherTransactionsUncommittedIdentities()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        ClaimRun run;
+        await using (UncommittedNeighbours held = await UncommittedNeighbours.HoldAsync(db, Neighbours.Ledger))
+        {
+            run = await ClaimAsync(units, ledger, new LedgerFixture().Intent());
+        }
+
+        run.Failure.ShouldBeNull();
+        run.Won.ShouldBe(true);
+        run.Commit.ShouldBe(SqlUnitCommit.Committed);
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
     }
 
     // #178, to check: staging a commit reads each chain's head (SqlPlacementUnitOfWork.ReadHead: ChainHead by key, its
@@ -568,6 +598,13 @@ public sealed partial class CommitSequenceTests
 
         /// <summary>A seal.</summary>
         Seals = 16,
+
+        /// <summary>
+        /// An intent and two operation identities under it, at the all-zero ledger key, below every key a test uses: a
+        /// claim's existence check (UPDLOCK, HOLDLOCK) locks the range up to the next key, so a held row above the claim's
+        /// key would make it wait by that serialization, not by a scan.
+        /// </summary>
+        Ledger = 32,
     }
 
     /// <summary>
@@ -584,6 +621,13 @@ public sealed partial class CommitSequenceTests
                 INSERT INTO [placement].[Identity] ([IdentityKeyId], [ShardAlias], [ResourceType], [ResourceId], [PlacementKeyId], [PlacementEpoch], [State], [ReservationOwner])
                 VALUES (@t, 'k7q2', 'Patient', 'neighbour-target', @a, 1, 0, @o), (@s, 'k7q2', 'Patient', 'neighbour-other', @a, 1, 0, @o);
                 INSERT INTO [placement].[CreatePair] ([TargetKeyId], [SentinelKeyId], [ExpectedOwner]) VALUES (@t, @s, @o);
+            END;
+            IF @ledger = 1
+            BEGIN
+                DECLARE @admission uniqueidentifier = NEWID();
+                INSERT INTO [ledger].[Intent] ([LedgerKey], [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts])
+                VALUES (@l, 'Claimed', @admission, 'k7q2', 1, 1, 1, 0x01);
+                INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey]) VALUES (@l, @admission, @t), (@l, @admission, @s);
             END;
             IF (@receipts | @heads | @memberships | @seals) = 1
             BEGIN
@@ -624,11 +668,13 @@ public sealed partial class CommitSequenceTests
                 hold.Parameters.Add(Flag("@heads", tables.HasFlag(Neighbours.ChainHeads)));
                 hold.Parameters.Add(Flag("@memberships", tables.HasFlag(Neighbours.Memberships)));
                 hold.Parameters.Add(Flag("@seals", tables.HasFlag(Neighbours.Seals)));
+                hold.Parameters.Add(Flag("@ledger", tables.HasFlag(Neighbours.Ledger)));
                 hold.Parameters.Add(Binary("@a", 0xf1));
                 hold.Parameters.Add(Binary("@t", 0xf2));
                 hold.Parameters.Add(Binary("@s", 0xf3));
                 hold.Parameters.Add(Binary("@k", 0xf4));
                 hold.Parameters.Add(Binary("@o", 0xbb));
+                hold.Parameters.Add(Binary("@l", 0x00));
                 hold.Parameters.Add(new SqlParameter("@attempt", Guid.NewGuid()));
                 await hold.ExecuteNonQueryAsync(Ct);
             }

@@ -1,78 +1,210 @@
+using System.Reflection;
+using System.Reflection.Emit;
 using System.Text.RegularExpressions;
 using Ignixa.Federation.Placement.Sql.Catalog;
-using Ignixa.Federation.Placement.Sql.Ledger;
-using Ignixa.Federation.Placement.Sql.Units;
 using Shouldly;
 
 namespace Ignixa.Federation.Placement.Sql.UnitTests;
 
 /// <summary>
-/// #178: every read that joins or lists more than one row of a unit or placement table seeks by key (FORCESEEK), with its
-/// locking hint kept. The container tests show each read finishes while another transaction holds unrelated rows, but a
-/// read that happens to seek without the hint passes them with the hint removed; these pin every table's hint in each
-/// statement's text, so removing one fails here. A read of one row by primary key is listed with the hint it keeps.
+/// #178: every read that joins or lists more than one row of a <c>[unit]</c>, <c>[placement]</c> or <c>[ledger]</c> table
+/// seeks by key (FORCESEEK), with its locking hint kept.
 /// </summary>
+/// <remarks>
+/// The container tests show each read finishes while another transaction holds unrelated rows, but a read that happens to
+/// seek without its hint passes them with the hint removed. These pin every table's hint in each statement's text, and
+/// require every text in the assembly that names one of those tables to be classified: sought, with each table's hint, or
+/// exempt, with the reason it needs no seek. A new or changed statement that nobody classified fails here.
+/// <para>
+/// What is found: every string constant, read from its metadata (no type initializer runs), and every other string
+/// literal in a method body, read from the IL (<c>ldstr</c>): a static field's initializer, a literal built into a
+/// <c>StringBuilder</c> or an interpolated string. Not found: text the assembly does not hold as a literal (a string
+/// computed from data, which it has none of), and the migration scripts, which are resources run by the migrator, not
+/// by a unit.
+/// </para>
+/// </remarks>
 public sealed partial class SeekHintTests
 {
     private const string Sought = "READCOMMITTEDLOCK, FORCESEEK";
 
-    // Each statement, as the product runs it, and every table it names in order, with that table's hint.
-    private static readonly Dictionary<string, (string Text, string[] Tables)> Statements = new(StringComparer.Ordinal)
+    private static readonly Assembly Product = typeof(SqlPlacementCatalog).Assembly;
+
+    private static readonly Dictionary<short, OpCode> OpCodesByValue = typeof(OpCodes)
+        .GetFields(BindingFlags.Public | BindingFlags.Static)
+        .Select(field => field.GetValue(null))
+        .OfType<OpCode>()
+        .ToDictionary(code => code.Value);
+
+    // Every text that names a [unit], [placement] or [ledger] table: sought, with every table it names in order and that
+    // table's hint (a catalog statement as the product composes it, enlisted), or exempt, with why it needs no seek.
+    private static readonly Dictionary<string, Classification> Classified = new(StringComparer.Ordinal)
     {
-        ["catalog counter"] = (Enlisted(SqlPlacementCatalog.CounterBranch), ["CatalogCounter"]),
-        ["catalog assignment"] = (Enlisted(SqlPlacementCatalog.AssignmentBranch), [$"Assignment {Sought}"]),
-        ["catalog owner probe"] = (
-            Enlisted(SqlPlacementCatalog.OwnerProbeBranch),
-            [$"Assignment {Sought}", $"Identity {Sought}", $"Assignment {Sought}", $"CreatePair {Sought}"]),
-        ["catalog identity read"] = (
-            Enlisted(SqlPlacementCatalog.IdentityBranch), [$"Identity {Sought}", $"Assignment {Sought}", $"CreatePair {Sought}"]),
-        ["catalog head"] = (Enlisted(SqlPlacementCatalog.HeadBranch), [$"ChainHead {Sought}"]),
-        ["settlement barrier"] = (Enlisted(SqlPlacementCatalog.Barrier), [$"PendingMembership {Sought}", $"Seal {Sought}"]),
-        ["chain head read"] = (
-            SqlPlacementUnitOfWork.ReadHead, ["ChainHead READCOMMITTEDLOCK", "Attempt READCOMMITTEDLOCK", $"Receipt {Sought}"]),
-        ["unit latest attempt"] = (SqlPlacementUnits.LatestAttempt, [$"Seal {Sought}", $"PendingMembership {Sought}"]),
-        ["ledger latest attempt"] = (SqlMutationLedger.LatestLedgerAttempt, [$"Seal {Sought}", $"PendingMembership {Sought}"]),
-        ["ledger claim receipts"] = (SqlMutationLedger.ReadClaimReceipts, [$"Receipt {Sought}"]),
-        ["settlement attempt"] = (
-            SqlAttemptSettler.ReadAttempt,
-            ["Attempt UPDLOCK, ROWLOCK", $"PendingMembership {Sought}", $"Receipt {Sought}", "Seal READCOMMITTEDLOCK"]),
-        ["settlement position"] = (SqlAttemptSettler.ReadPosition, [$"Receipt {Sought}"]),
-        ["settlement manifest hash"] = (SqlAttemptSettler.ReadManifestHash, ["Attempt READCOMMITTEDLOCK"]),
+        // The catalog (enlisted; a standalone read takes no hint, see below).
+        ["SqlPlacementCatalog.CounterBranch"] = Exempt("one row by primary key (Singleton = 1), never hinted: it reads the committed counter as a row version and waits on no lock"),
+        ["SqlPlacementCatalog.AssignmentBranch"] = Seek($"Assignment {Sought}"),
+        ["SqlPlacementCatalog.OwnerProbeBranch"] = Seek($"Assignment {Sought}", $"Identity {Sought}", $"Assignment {Sought}", $"CreatePair {Sought}"),
+        ["SqlPlacementCatalog.IdentityBranch"] = Seek($"Identity {Sought}", $"Assignment {Sought}", $"CreatePair {Sought}"),
+        ["SqlPlacementCatalog.IdentityJoins"] = Exempt("a fragment of OwnerProbeBranch and IdentityBranch, checked in both"),
+        ["SqlPlacementCatalog.HeadBranch"] = Seek($"ChainHead {Sought}"),
+        ["SqlPlacementCatalog.Barrier"] = Seek($"PendingMembership {Sought}", $"Seal {Sought}"),
+        ["SqlPlacementCatalog.InsertAssignment"] = Exempt("a write of the unit's own new row"),
+        ["SqlPlacementCatalog.InsertPair"] = Exempt("a write of the unit's own new rows"),
+        ["SqlPlacementCatalog.UpdateState"] = Exempt("a write of one row by primary key"),
+
+        // The freeze-time read-back (#175).
+        ["CatalogReadBack.AssignmentSelect"] = Seek($"Assignment {Sought}"),
+        ["CatalogReadBack.IdentitySelect"] = Seek($"Identity {Sought}"),
+        ["CatalogReadBack.PairSelect"] = Seek($"CreatePair {Sought}"),
+
+        // Units.
+        ["SqlPlacementUnits.Fence"] = Exempt("one row by primary key (Singleton = 1), held to the end of the unit (HOLDLOCK, ROWLOCK)"),
+        ["SqlPlacementUnits.LatestAttempt"] = Seek($"Seal {Sought}", $"PendingMembership {Sought}"),
+        ["SqlPlacementUnitOfWork.ReadHead"] = Seek("ChainHead READCOMMITTEDLOCK", "Attempt READCOMMITTEDLOCK", $"Receipt {Sought}"),
+        ["SqlPlacementUnitOfWork.InsertAttempt"] = Exempt("the attempt insert procedure's name, not a table"),
+        ["SqlPlacementUnitOfWork.InsertReceipt"] = Exempt("a write of the unit's own new rows"),
+        ["SqlPlacementUnitOfWork.InsertHead"] = Exempt("a write of the unit's own new row"),
+        ["SqlPlacementUnitOfWork.AdvanceHead"] = Exempt("a compare-and-set write of one row by primary key"),
+        ["SqlPlacementUnitOfWork.InsertMembership"] = Exempt("a write of the unit's own new rows"),
+        ["SqlPlacementUnitOfWork.CountWritten"] = Exempt("unhinted, so a row-version read under READ_COMMITTED_SNAPSHOT that waits on no lock; it counts the unit's own rows"),
+        ["SqlAttemptSettler.ReadAttempt"] = Seek("Attempt UPDLOCK, ROWLOCK", $"PendingMembership {Sought}", $"Receipt {Sought}", "Seal READCOMMITTEDLOCK"),
+        ["SqlAttemptSettler.ReadPosition"] = Seek($"Receipt {Sought}"),
+        ["SqlAttemptSettler.ReadManifestHash"] = Exempt("one row by primary key (AttemptId)"),
+        ["SqlAttemptSettler.InsertSeal"] = Exempt("a write of one new row"),
+
+        // The ledger.
+        ["SqlMutationLedger.InsertIntent"] = Exempt("a write of one new row; its existence check is one row by primary key (UPDLOCK, HOLDLOCK)"),
+        ["SqlMutationLedger.VerifyIdentities"] = Seek($"OperationIdentity {Sought}"),
+        ["SqlMutationLedger.LatestLedgerAttempt"] = Seek($"Seal {Sought}", $"PendingMembership {Sought}"),
+        ["SqlMutationLedger.ReadClaimReceipts"] = Seek($"Receipt {Sought}"),
+        ["SqlMutationLedger.ReadIntent"] = Seek("Intent READCOMMITTEDLOCK", $"OperationIdentity {Sought}"),
+        ["SqlMutationLedger: INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey]) VALUES"] =
+            Exempt("a write of the claim's own new rows, built with one VALUES row per identity"),
+        ["SqlEncryptionCounter.Reserve"] = Exempt("one row by primary key (KeyVersion), read and updated"),
     };
 
-    public static TheoryData<string> StatementNames => [.. Statements.Keys];
+    public static TheoryData<string> SoughtStatements => [.. Classified.Where(entry => entry.Value.Tables is not null).Select(entry => entry.Key)];
+
+    [Fact]
+    public void EveryTextNamingAUnitPlacementOrLedgerTable_IsClassified()
+    {
+        IReadOnlyDictionary<string, string> found = Found();
+
+        found.Keys.Except(Classified.Keys).ShouldBeEmpty("unclassified: each needs its tables' hints, or a reason it needs no seek");
+        Classified.Keys.Except(found.Keys).ShouldBeEmpty("classified, but no longer in the assembly");
+        Classified.Values.Where(entry => entry.Tables is null).ShouldAllBe(entry => !string.IsNullOrWhiteSpace(entry.Reason));
+    }
 
     [Theory]
-    [MemberData(nameof(StatementNames))]
-    public void EveryTableAStatementNames_HasItsHint(string statement)
+    [MemberData(nameof(SoughtStatements))]
+    public void EveryTableASoughtStatementNames_HasItsHint(string statement)
     {
-        (string text, string[] tables) = Statements[statement];
+        string text = Found()[statement].Replace("{hint}", SqlPlacementCatalog.TableHint(enlisted: true), StringComparison.Ordinal);
 
-        Tables(text).ShouldBe(tables, statement);
+        Tables(text).ShouldBe(Classified[statement].Tables!, statement);
     }
 
     [Fact]
     public void TheCatalogsHint_SeeksEnlisted_AndIsEmptyStandalone()
     {
         SqlPlacementCatalog.TableHint(enlisted: true).ShouldBe($" WITH ({Sought})");
-        SqlPlacementCatalog.TableHint(enlisted: false).ShouldBeEmpty("a standalone read reads a snapshot and waits on no lock");
+        SqlPlacementCatalog.TableHint(enlisted: false).ShouldBeEmpty("a standalone read reads a snapshot and waits on no other unit's row locks");
     }
 
-    // The reader itself: a table with no alias, with an alias, with and without a hint.
+    // The reader itself: every schema, a table with no alias, with an alias, with and without a hint.
     [Fact]
     public void TheTableReader_ReadsEachTablesHint()
     {
-        Tables("SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK, FORCESEEK) JOIN [placement].[Identity] i ON 1 = 1 WHERE EXISTS (SELECT 1 FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK) WHERE 1 = 1)")
-            .ShouldBe([$"Seal {Sought}", "Identity", "Receipt READCOMMITTEDLOCK"]);
+        Tables("SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK, FORCESEEK) JOIN [placement].[Identity] i ON 1 = 1 WHERE EXISTS (SELECT 1 FROM [ledger].[Intent] WITH (READCOMMITTEDLOCK) WHERE 1 = 1)")
+            .ShouldBe([$"Seal {Sought}", "Identity", "Intent READCOMMITTEDLOCK"]);
     }
 
-    private static string Enlisted(string branch) => branch.Replace("{hint}", SqlPlacementCatalog.TableHint(enlisted: true), StringComparison.Ordinal);
+    // The IL reader itself: a literal in a method body is found, keyed by its type and first line.
+    [Fact]
+    public void TheLiteralReader_FindsALiteralBuiltInAMethodBody()
+    {
+        Found().ShouldContainKey("SqlMutationLedger: INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey]) VALUES");
+    }
 
-    // Every [unit] or [placement] table the text names, in order, with its hint's contents if it has one.
+    private static Classification Seek(params string[] tables) => new(tables, null);
+
+    private static Classification Exempt(string reason) => new(null, reason);
+
+    // Every text in the assembly that names a [unit], [placement] or [ledger] table: each string constant as "Type.Field",
+    // and every other literal in a method body as "OutermostType: its first line".
+    private static Dictionary<string, string> Found()
+    {
+        const BindingFlags Declared = BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        Type[] types = Product.GetTypes();
+        var found = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (Type type in types)
+        {
+            foreach (FieldInfo field in type.GetFields(Declared).Where(field => field.IsLiteral && field.FieldType == typeof(string)))
+            {
+                if (field.GetRawConstantValue() is string text && NamesATable(text))
+                {
+                    found[$"{type.Name}.{field.Name}"] = text;
+                }
+            }
+        }
+
+        HashSet<string> constants = [.. found.Values];
+        foreach (Type type in types)
+        {
+            foreach (MethodBase method in type.GetMethods(Declared).Cast<MethodBase>().Concat(type.GetConstructors(Declared)))
+            {
+                foreach (string literal in Literals(method).Where(literal => NamesATable(literal) && !constants.Contains(literal)))
+                {
+                    found[$"{Outermost(type).Name}: {literal.Split('\n')[0].Trim()}"] = literal;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private static bool NamesATable(string text) => TableReference().IsMatch(text);
+
+    private static Type Outermost(Type type) => type.DeclaringType is { } outer ? Outermost(outer) : type;
+
+    // Every ldstr operand in the method's IL, walking it one instruction at a time.
+    private static IEnumerable<string> Literals(MethodBase method)
+    {
+        byte[]? il = method.GetMethodBody()?.GetILAsByteArray();
+        if (il is null)
+        {
+            yield break;
+        }
+
+        int at = 0;
+        while (at < il.Length)
+        {
+            short value = il[at] == 0xFE ? unchecked((short)(0xFE00 | il[at + 1])) : il[at];
+            at += il[at] == 0xFE ? 2 : 1;
+            OpCode code = OpCodesByValue[value];
+            if (code == OpCodes.Ldstr)
+            {
+                yield return method.Module.ResolveString(BitConverter.ToInt32(il, at));
+            }
+
+            at += code.OperandType switch
+            {
+                OperandType.InlineNone => 0,
+                OperandType.ShortInlineBrTarget or OperandType.ShortInlineI or OperandType.ShortInlineVar => 1,
+                OperandType.InlineVar => 2,
+                OperandType.InlineI8 or OperandType.InlineR => 8,
+                OperandType.InlineSwitch => 4 + (4 * BitConverter.ToInt32(il, at)),
+                _ => 4,
+            };
+        }
+    }
+
+    // Every [unit], [placement] or [ledger] table the text names, in order, with its hint's contents if it has one.
     private static string[] Tables(string text) =>
         [.. TableReference().Matches(text).Select(table =>
             table.Groups["hint"].Success ? $"{table.Groups["table"].Value} {table.Groups["hint"].Value.Trim()}" : table.Groups["table"].Value)];
 
-    [GeneratedRegex(@"\[(?:unit|placement)\]\.\[(?<table>\w+)\](?:\s+(?!(?:WITH|WHERE|ON|JOIN|LEFT|ORDER|CROSS)\b)\w+)?(?:\s+WITH\s*\((?<hint>[^)]*)\))?", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\[(?:unit|placement|ledger)\]\.\[(?<table>\w+)\](?:\s+(?!(?:WITH|WHERE|ON|JOIN|LEFT|ORDER|CROSS|OUTPUT|SET|VALUES)\b)\w+)?(?:\s+WITH\s*\((?<hint>[^)]*)\))?", RegexOptions.CultureInvariant)]
     private static partial Regex TableReference();
+
+    private sealed record Classification(string[]? Tables, string? Reason);
 }
