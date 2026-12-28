@@ -24,6 +24,16 @@ internal static class KeyRingRig
     /// <summary>A cycle fast enough for a test to watch several passes.</summary>
     public static readonly ContinuationKeyRingTiming Fast = new(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100)) { RecordTimeout = TimeSpan.FromSeconds(2) };
 
+    /// <summary>
+    /// Waits until a check has probed the provider and found it serving the current key, so no lag it published stands.
+    /// <see cref="IssuedUnderAsync"/> can return as soon as Data Protection's own refresh loads a new key, before any check
+    /// has probed again: a check that published the lag meanwhile (its wait for the load ran out) leaves it standing, and
+    /// only a probe clears it. A ring outage started then stops the probes, and the lag is reported ahead of the outage
+    /// for as long as it lasts. Call this before starting an outage after a new key.
+    /// </summary>
+    public static Task<HealthCheckResult> CaughtUpAsync(SearchHost replica) =>
+        WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+
     /// <summary>Takes away this process's right to read a file's content (its name stays listed); returns how to give it back.</summary>
     public static Action DenyReading(string file)
     {

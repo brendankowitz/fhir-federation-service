@@ -582,6 +582,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string underLater = await IssuedUnderAsync(replica, later);
         Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         string underCurrent = await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
         ring.Revoke(earlier);
         await UntilExistsAsync(ring.Record.EntryFor(earlier));
 
@@ -622,6 +623,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string underRevoked = await FirstNextAsync(replica);
         Guid replacement = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         string underReplacement = await IssuedUnderAsync(replica, replacement);
+        await CaughtUpAsync(replica);
         CopyKeys(ring.Path, backup.Path);
         ring.Revoke(revoked);
         await UntilExistsAsync(ring.Record.EntryFor(revoked));
@@ -777,6 +779,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string underRevoked = await FirstNextAsync(replica);
         Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         string underCurrent = await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
         ring.Revoke(revoked);
         await UntilExistsAsync(ring.Record.EntryFor(revoked));
 
@@ -810,6 +813,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string underLater = await IssuedUnderAsync(replica, later);
         Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         string underCurrent = await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
         ring.Revoke(earlier);
         await UntilExistsAsync(ring.Record.EntryFor(earlier));
 
@@ -977,6 +981,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string underOlder = await FirstNextAsync(replica);
         Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         string underCurrent = await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
         (await replica.FollowAsync(underOlder)).StatusCode.ShouldBe(HttpStatusCode.OK, "before the outage");
 
         string hidden = ring.MarkerPath + ".hidden";
@@ -1175,6 +1180,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
             underOld = await FirstNextAsync(replica);
             Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
             await IssuedUnderAsync(replica, current);
+            await CaughtUpAsync(replica);
             backup = ring.KeyFiles.ToDictionary(f => Path.GetFileName(f), File.ReadAllBytes);
 
             // The record is down; the revocation is seen and refused, but can't be recorded.
@@ -1229,6 +1235,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string underOld = await FirstNextAsync(replica);
         Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
 
         ring.Record.MakeUnreadable();
         string currentFile = Path.Combine(ring.Path, $"key-{current:D}.xml");
@@ -1299,6 +1306,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string underOld = await FirstNextAsync(replica);
         Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
 
         string hidden = ring.MarkerPath + ".hidden";
         SharedFiles.Move(ring.MarkerPath, hidden);
@@ -1351,6 +1359,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string underOld = await FirstNextAsync(replica);
         Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
 
         gate.WriteFault = () => new InvalidOperationException("The record store is in a bad state.");
         ring.Revoke(old);

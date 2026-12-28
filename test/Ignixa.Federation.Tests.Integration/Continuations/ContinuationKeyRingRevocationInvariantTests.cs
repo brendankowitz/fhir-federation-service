@@ -259,6 +259,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         string underOld = await FirstNextAsync(replica);
         Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
         string underCurrent = await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
         (await replica.FollowAsync(underOld)).StatusCode.ShouldBe(HttpStatusCode.OK);
         DateTimeOffset created;
         using (ServiceProvider reader = ring.Writer())
