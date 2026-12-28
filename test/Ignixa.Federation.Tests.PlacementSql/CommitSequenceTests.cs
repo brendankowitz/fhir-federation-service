@@ -416,6 +416,42 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await RowsAsync(db)).ShouldBe(UnsealedClaim);
     }
 
+    public static TheoryData<string> SpentUnitStates => ["doomed", "disposed"];
+
+    // 16b (#154): a claim first asks the unit whether it can run, usability before settlement, outside the scope in which
+    // the claim's own failures doom it. A doomed or disposed unit is "no longer usable" even with an unsettled predecessor
+    // on its keys; a live one asks for the settlement, undoomed (16).
+    [Theory]
+    [MemberData(nameof(SpentUnitStates))]
+    public async Task AClaimInASpentUnitOverAKeyWithAnUnsettledAttempt_IsNoLongerUsable_NotSettlementRequired(string state)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        var fixture = new LedgerFixture();
+        await CommitUnsealedAsync(db, units, store, fixture);
+        LedgerIntent retry = IntentFor(fixture, fixture.Identities);
+        SqlMutationLedger ledger = Ledger(db, store);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(retry), Ct))
+        {
+            if (state == "doomed")
+            {
+                unit.Doom();
+            }
+            else
+            {
+                await unit.DisposeAsync();
+            }
+
+            (await Should.ThrowAsync<InvalidOperationException>(() => ledger.TryClaimAsync(retry, unit, allotment, Ct)))
+                .Message.ShouldBe("The placement unit is no longer usable.");
+        }
+
+        (await RowsAsync(db)).ShouldBe(UnsealedClaim);
+    }
+
     // 17
     [Fact]
     public async Task AcrossAMixedRunOfFaults_NoKeyEverHasMoreThanOneUnsettledAttempt()
