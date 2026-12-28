@@ -248,6 +248,52 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
+    // Round r2, 2 (Copilot): a revoke-all dated a little ahead, within the clock skew window, counts as now and is remembered.
+    // Every key created before its date would be revoked at once, so no key is created until it passes, even once it is
+    // gone from the ring and couldn't be recorded (the record down).
+    [Fact]
+    public async Task RememberedRevokeAllWithinTheSkewWindow_BlocksKeyCreationUntilItPasses_AfterItIsGoneFromTheRing()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        await FirstNextAsync(replica);
+        ring.Record.MakeUnreadable();
+        try
+        {
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
+            string[] before = Directory.GetFiles(ring.Path, "*.xml");
+            DateTimeOffset cutoff = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(15);
+            using (ServiceProvider writer = ring.Writer())
+            {
+                writer.GetRequiredService<IKeyManager>().RevokeAllKeys(cutoff, "test");
+            }
+
+            string revokeAll = Directory.GetFiles(ring.Path, "*.xml").Except(before).Single();
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("no key is created until it passes", StringComparison.Ordinal) == true);
+            SharedFiles.Delete(revokeAll);
+
+            // Gone from the ring, never recorded: the replica keeps retrying (every 100 ms here) and creates nothing.
+            while (DateTimeOffset.UtcNow < cutoff - TimeSpan.FromSeconds(1))
+            {
+                ring.KeyFiles.Length.ShouldBe(1, "no key is created while a remembered revoke-all is dated after the clock");
+                await Task.Delay(200, TestContext.Current.CancellationToken);
+            }
+
+            HealthCheckResult blocked = await KeyRingHealthAsync(replica);
+            blocked.Status.ShouldBe(HealthStatus.Unhealthy);
+            blocked.Description.ShouldNotBeNull().ShouldContain("no key is created until it passes");
+
+            // Once it passes, a key is created, and it isn't revoked.
+            await replica.WaitForReadinessAsync();
+            ring.KeyFiles.Length.ShouldBe(2);
+            (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        finally
+        {
+            ring.Record.Restore();
+        }
+    }
+
     // C3: a revoke-all a peer records is applied at once, from the creation dates the last ring read showed, even while
     // the ring can't be read.
     [Fact]

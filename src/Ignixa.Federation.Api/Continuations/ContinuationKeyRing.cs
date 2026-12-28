@@ -1107,13 +1107,14 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     }
 
     /// <summary>
-    /// A revoke-all, in the ring or the record, dated after this replica's clock: it revokes every key created before
-    /// then, so a key created now would be revoked at once, and the next check would create another.
+    /// A revoke-all, in the ring or the record, or one this replica has seen in the ring before (within the skew window it
+    /// counts as now and is remembered, even once gone from the ring), dated after this replica's clock: it revokes every key
+    /// created before then, so a key created now would be revoked at once, and the next check would create another.
     /// </summary>
     /// <exception cref="IOException">The ring's revocation elements couldn't be told apart in the latest read of its keys.</exception>
     private DateTimeOffset? FutureRevokeAll(DateTimeOffset now) =>
         (_ringRevocations ?? throw new IOException("The continuation key ring's revocation elements can't be read."))
-            .RevokeAll.Concat(_known.Values.Select(e => e.Before).OfType<DateTimeOffset>()).Concat(_doubtfulBefore)
+            .RevokeAll.Concat(_ringCutoffs).Concat(_known.Values.Select(e => e.Before).OfType<DateTimeOffset>()).Concat(_doubtfulBefore)
             .Where(d => d > now).Max(d => (DateTimeOffset?)d);
 
     /// <summary>Judges where the record sits at startup; one that can't be judged in time is left to the cycle.</summary>
