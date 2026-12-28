@@ -80,19 +80,20 @@ public sealed class CommitSealCodecTests
 
     [Theory]
     [MemberData(nameof(NonCanonicalSeals))]
-    public void Decode_RefusesANonCanonicalSeal_OrOneItsManifestDoesNotDerive(string reason, string text)
+    public void Decode_RefusesANonCanonicalSeal_OrOneItsManifestDoesNotDerive(string reason, byte[] bytes)
     {
         (EvidenceManifest manifest, ManifestReceipt receipt) = KatManifest();
 
-        ShouldBeMalformed(() => CommitSeal.Decode(Encoding.UTF8.GetBytes(text), manifest, receipt), reason);
+        ShouldBeMalformed(() => CommitSeal.Decode(bytes, manifest, receipt), reason);
     }
 
-    public static TheoryData<string, string> NonCanonicalSeals()
+    public static StoredDocumentTheoryData NonCanonicalSeals()
     {
         string third = "\"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/" + new string('e', 64) + "/0000000003.json\"";
         string fourth = third.Replace("0000000003", "0000000004", StringComparison.Ordinal);
         return new()
         {
+            { "a raw 0xFF byte in a mutation", StoredDocumentTheoryData.WithRawByte(Kat, "/placement/", 0xFF) },
             { "whitespace between tokens", Kat.Replace("\"range\":{", "\"range\": {", StringComparison.Ordinal) },
             { "a trailing newline", Kat + "\n" },
             { "a byte order mark", "\uFEFF" + Kat },

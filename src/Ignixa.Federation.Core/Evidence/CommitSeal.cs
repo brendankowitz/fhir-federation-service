@@ -68,7 +68,8 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
     /// the canonical bytes of the one seal that manifest and the stored range derive.
     /// </summary>
     /// <remarks>
-    /// The checks, in order: the length is at most <see cref="MaxSealBytes"/>; each member is read by its expected name
+    /// The checks, in order: the length is at most <see cref="MaxSealBytes"/>; every byte is printable ASCII
+    /// (<see cref="CanonicalJson.ExpectPrintableAscii"/>); each member is read by its expected name
     /// at its expected position, unescaped, with at most <see cref="EvidenceManifest.MaxMembers"/> mutations; the format
     /// version is one this build reads; the seal is rebuilt through the constructor from the manifest, the receipt and
     /// the stored range, so the range must belong to the manifest's activation and count its catalog members; and the
@@ -98,6 +99,7 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
         try
         {
             CanonicalJson.Expect(utf8.Length <= MaxSealBytes);
+            CanonicalJson.ExpectPrintableAscii(utf8);
 
             Utf8JsonReader reader = CanonicalJson.Reader(utf8);
             CanonicalJson.StartObject(ref reader);

@@ -172,11 +172,12 @@ public sealed record EvidenceRecord
     /// record at that path.
     /// </summary>
     /// <remarks>
-    /// The checks, in order: the length is at most <see cref="MaxRecordBytes"/>; the SHA-256 is the receipt's content
+    /// The checks, in order: the length is at most <see cref="MaxRecordBytes"/>; every byte is printable ASCII
+    /// (<see cref="CanonicalJson.ExpectPrintableAscii"/>); the SHA-256 is the receipt's content
     /// hash; each member is read by its expected name at its expected position, unescaped; the format version is one
     /// this build reads (<see cref="EvidenceFormat.EnsureReadable"/>); the record is built through the public
-    /// constructors, so every invariant re-runs; its re-encoding equals the stored bytes, which refuses whitespace, a
-    /// byte order mark, another spelling of a number, GUID or time, and facts out of ordinal order; and the receipt
+    /// constructors, so every invariant re-runs; its re-encoding equals the stored bytes, which refuses whitespace,
+    /// another spelling of a number, GUID or time, and facts out of ordinal order; and the receipt
     /// named from the decoded attempt, stream, key and sequence is <paramref name="receipt"/>. It does not authenticate
     /// the payload; <see cref="ProtectedPayload.Open"/> does.
     /// </remarks>
@@ -194,6 +195,7 @@ public sealed record EvidenceRecord
         try
         {
             CanonicalJson.Expect(utf8.Length <= MaxRecordBytes);
+            CanonicalJson.ExpectPrintableAscii(utf8);
             CanonicalJson.Expect(string.Equals(
                 Convert.ToHexStringLower(SHA256.HashData(utf8)), receipt.ContentHash, StringComparison.Ordinal));
 

@@ -53,6 +53,14 @@ internal static class CanonicalJson
         return true;
     }
 
+    /// <summary>
+    /// Refuses a stored document holding any byte outside printable ASCII (0x20 to 0x7E): a byte order mark, a control
+    /// byte or any non-ASCII byte, including invalid UTF-8, which the reader would otherwise report as another exception.
+    /// Every canonical document is printable ASCII throughout, so this refuses nothing canonical.
+    /// </summary>
+    internal static void ExpectPrintableAscii(ReadOnlySpan<byte> utf8) =>
+        Expect(utf8.IndexOfAnyExceptInRange((byte)' ', (byte)'~') < 0);
+
     /// <summary>Creates the strict reader over one stored document.</summary>
     internal static Utf8JsonReader Reader(ReadOnlySpan<byte> utf8) =>
         new(utf8, new JsonReaderOptions

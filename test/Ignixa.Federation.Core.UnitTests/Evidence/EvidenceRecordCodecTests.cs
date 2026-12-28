@@ -77,16 +77,17 @@ public sealed class EvidenceRecordCodecTests
 
     [Theory]
     [MemberData(nameof(NonCanonicalPlacementRecords))]
-    public void Decode_RefusesANonCanonicalOrInvalidRecord_EvenUnderItsOwnHash(string reason, string text)
+    public void Decode_RefusesANonCanonicalOrInvalidRecord_EvenUnderItsOwnHash(string reason, byte[] bytes)
     {
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-
         // The receipt carries the document's own hash at the canonical path, so only the content check can refuse it.
         ShouldBeMalformed(() => EvidenceRecord.Decode(bytes, PlacementReceipt(Hash(bytes))), reason);
     }
 
-    public static TheoryData<string, string> NonCanonicalPlacementRecords() => new()
+    public static StoredDocumentTheoryData NonCanonicalPlacementRecords() => new()
     {
+        { "a raw 0xFF byte in a fact value", StoredDocumentTheoryData.WithRawByte(PlacementKat, "a+b", 0xFF) },
+        { "a raw 0xFF byte in a fact key", StoredDocumentTheoryData.WithRawByte(PlacementKat, "\"no", 0xFF) },
+        { "a raw DEL byte in a fact value", StoredDocumentTheoryData.WithRawByte(PlacementKat, "a+b", 0x7F) },
         { "whitespace between tokens", PlacementKat.Replace("{\"formatVersion\"", "{ \"formatVersion\"", StringComparison.Ordinal) },
         { "a trailing newline", PlacementKat + "\n" },
         { "a comment", PlacementKat.Replace("{\"formatVersion\"", "{/*c*/\"formatVersion\"", StringComparison.Ordinal) },

@@ -65,14 +65,12 @@ public sealed class EvidenceManifestCodecTests
 
     [Theory]
     [MemberData(nameof(NonCanonicalManifests))]
-    public void Decode_RefusesANonCanonicalOrInvalidManifest_EvenUnderItsOwnHash(string reason, string text)
+    public void Decode_RefusesANonCanonicalOrInvalidManifest_EvenUnderItsOwnHash(string reason, byte[] bytes)
     {
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-
         ShouldBeMalformed(() => EvidenceManifest.Decode(bytes, new ManifestReceipt(Attempt, Hash(bytes))), reason);
     }
 
-    public static TheoryData<string, string> NonCanonicalManifests()
+    public static StoredDocumentTheoryData NonCanonicalManifests()
     {
         string key1 = "{\"class\":1,\"keyed\":\"" + new string('1', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
         string key2 = "{\"class\":2,\"keyed\":\"" + new string('2', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
@@ -81,6 +79,7 @@ public sealed class EvidenceManifestCodecTests
             + new string('e', 64) + "/0000000002.json\",\"contentHash\":\"" + new string('2', 64) + "\"}";
         return new()
         {
+            { "a raw 0xFF byte in a blob name", StoredDocumentTheoryData.WithRawByte(Kat, "/ledger/", 0xFF) },
             { "whitespace between tokens", Kat.Replace("\"members\":[", "\"members\": [", StringComparison.Ordinal) },
             { "a trailing newline", Kat + "\n" },
             { "a byte order mark", "\uFEFF" + Kat },
