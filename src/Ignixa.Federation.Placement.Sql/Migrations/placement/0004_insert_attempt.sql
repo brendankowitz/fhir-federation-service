@@ -1,0 +1,71 @@
+-- The attempt insert procedure (vNext A3.3c-2a): the runtime's only way to insert a [unit].[Attempt] row. A unit calls it
+-- once per commit, inside its transaction, as the first statement after its manifest reads back, with its catalog count
+-- n derived from that manifest. It inserts the attempt with an empty range (CatalogCount 0, CatalogFirst NULL) and, for
+-- n >= 1, allocates the range in the same call through [placement].[AdvanceCatalogCounter] (0003), which takes C (the
+-- counter row's update lock, held until COMMIT or rollback). A committed attempt's range is therefore never set later:
+-- the runtime holds EXECUTE on this procedure only, with no INSERT on [unit].[Attempt] and no EXECUTE on the advance,
+-- and this procedure reaches both by ownership chaining ([placement] and [unit] keep one owner, dbo).
+-- It returns the attempt's sequence and its first version in OUTPUT parameters, never as a result set (a trigger on
+-- either table can return one), both NULL until every check has passed: @attemptSeq is never NULL on success, and
+-- @catalogFirst is NULL exactly when n is 0. A caller uses ExecuteNonQuery, ignores any result set, and treats a NULL
+-- @attemptSeq as a failure. The insert is decided by its OUTPUT row, never a row count, and then read back with a locking
+-- read in the same batch: the row must be exactly the one asked for, with exactly the allocated range, so a trigger that
+-- swallows the insert or sets a range on it is refused (51013, 51015, or the advance's 51004). Anything else THROWs a
+-- fixed message, and XACT_ABORT rolls the whole transaction back, the counter included, so a refused or rolled-back unit
+-- consumes no catalog version. It refuses a call outside a transaction (51011), a NULL or negative count (51012), a
+-- duplicate attempt id (the primary key, 2627; an id another open transaction inserted waits for it), and every refusal
+-- of the advance (51001-51006).
+-- One attempt per unit is the unit's rule, not this procedure's: two calls in one transaction with different ids insert
+-- two attempts, each with its own range.
+EXEC (N'
+CREATE PROCEDURE [placement].[InsertAttempt]
+    @attemptId uniqueidentifier,
+    @activationId uniqueidentifier,
+    @unitBinding binary(32),
+    @manifestContentHash binary(32),
+    @catalogCount int,
+    @attemptSeq bigint OUTPUT,
+    @catalogFirst bigint OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    SET ROWCOUNT 0;
+    SET @attemptSeq = NULL;
+    SET @catalogFirst = NULL;
+
+    IF @@TRANCOUNT = 0
+        THROW 51011, N''An attempt is inserted only inside a transaction.'', 1;
+
+    IF @catalogCount IS NULL OR @catalogCount < 0
+        THROW 51012, N''A catalog count is at least 0.'', 1;
+
+    DECLARE @inserted TABLE ([AttemptSeq] bigint NULL);
+    INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
+    OUTPUT [inserted].[AttemptSeq] INTO @inserted ([AttemptSeq])
+    VALUES (@attemptId, @activationId, @unitBinding, @manifestContentHash, 0, NULL);
+
+    IF (SELECT COUNT(*) FROM @inserted WHERE [AttemptSeq] IS NOT NULL) <> 1
+        THROW 51013, N''The attempt was not inserted.'', 1;
+
+    DECLARE @seq bigint = (SELECT [AttemptSeq] FROM @inserted);
+    DECLARE @first bigint = NULL;
+    IF @catalogCount > 0
+    BEGIN
+        EXEC [placement].[AdvanceCatalogCounter] @attemptId = @attemptId, @catalogCount = @catalogCount, @catalogFirst = @first OUTPUT;
+        IF @first IS NULL
+            THROW 51014, N''The catalog range was not allocated.'', 1;
+    END;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM [unit].[Attempt] WITH (READCOMMITTEDLOCK)
+        WHERE [AttemptId] = @attemptId AND [AttemptSeq] = @seq AND [ActivationId] = @activationId
+          AND [UnitBinding] = @unitBinding AND [ManifestContentHash] = @manifestContentHash
+          AND [CatalogCount] = @catalogCount
+          AND (([CatalogFirst] IS NULL AND @first IS NULL) OR [CatalogFirst] = @first))
+        THROW 51015, N''The attempt row does not read back.'', 1;
+
+    SET @attemptSeq = @seq;
+    SET @catalogFirst = @first;
+END;
+');
