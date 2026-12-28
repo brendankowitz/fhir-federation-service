@@ -30,16 +30,28 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// parentheses. Anything else is refused because the gate cannot resolve it: a variable or parameter, an expression,
 /// <c>DEFAULT</c>, a <c>SELECT *</c>, a <c>UNION</c>, <c>INSERT … EXEC</c>, and any projection feeding <c>GateState</c>
 /// that holds a wildcard (<c>*</c> or <c>t.*</c>, in <c>INSERT … SELECT</c> or <c>OUTPUT … INTO</c>, a <c>MERGE</c>'s
-/// included), since its physical positions are not expanded column ordinals. So are writes the gate cannot see into: an
-/// <c>INSERT</c> or <c>OUTPUT … INTO</c> with no column list (except <c>DEFAULT VALUES</c>, whose defaults are checked),
-/// dynamic SQL that is not a single literal (<c>EXEC (@s)</c>, a concatenation, <c>sp_executesql</c> of a variable,
-/// and the procedures that run a string or a prepared statement, <c>sp_execute</c> and <c>sp_cursorexecute</c>
-/// included, under any schema), a procedure it cannot resolve to a schema-qualified name in this database
-/// (<c>EXEC @proc</c>, an unqualified name, or one with a database or server part), every <c>sys</c> procedure but an
-/// unqualified or <c>sys</c>-qualified literal <c>sp_executesql</c>, any <c>SELECT … INTO</c>, <c>BULK INSERT</c> and
-/// <c>OPENROWSET(BULK …)</c>. No shipped script needs any of these.
+/// included), since its physical positions are not expanded column ordinals. An <c>INSERT</c> or <c>OUTPUT … INTO</c>
+/// with no column list is refused too (except <c>DEFAULT VALUES</c>, whose defaults are checked).
 /// </para>
 /// <para>
+/// What may run or write is an allow-list, so an unknown form fails by default:
+/// </para>
+/// <list type="bullet">
+/// <item><c>EXEC</c> of a procedure only when it is schema-qualified in one of our sets (<c>control</c>,
+/// <c>ledger</c>, <c>unit</c>, <c>placement</c>), with no database or server part, since every such procedure's body is
+/// a migration script this gate checks; <c>EXEC</c> of one string literal and <c>sp_executesql</c> (unqualified or
+/// <c>sys</c>-qualified) with one literal statement, both parsed and checked recursively. Every other call is refused:
+/// a procedure named by a variable, an unqualified or foreign-schema name, any other <c>sys</c> procedure, and any
+/// database- or server-qualified name;</item>
+/// <item>data written only by the forms the gate inspects: <c>INSERT</c> (<c>VALUES</c>, <c>SELECT</c> or <c>EXEC</c>
+/// source), <c>UPDATE</c> and <c>MERGE</c> with plain assignments, <c>DELETE</c>, and <c>OUTPUT … INTO</c>, each into a
+/// named table or a table variable. Everything else that writes rows is refused: <c>SELECT … INTO</c>,
+/// <c>BULK INSERT</c>, <c>OPENROWSET(BULK …)</c>, an <c>UPDATE</c> through a method call (<c>.WRITE</c>), any other
+/// insert source, and a write to a rowset function or any other target. Ordinary reads are allowed.</item>
+/// </list>
+/// <para>
+/// It guards against our own mistakes in reviewed scripts, not against an attacker: anyone who can ship a migration
+/// already holds <c>db_owner</c>. A form it misses is a follow-up issue, not a reason to widen the allow-list.
 /// Known limits: a <c>GateState</c> renamed through a view, a common table expression's column list or a derived table's
 /// alias is not followed, nor is a procedure created outside the migrations. The column-level grants and
 /// <c>CK_Activation_Open</c> are the guards there.
@@ -83,27 +95,17 @@ internal static class GateStateLiteralGate
             "a wildcard expands to columns the gate cannot count, so it cannot tell which value lands in GateState";
 
         private const string Unresolved =
-            "the gate resolves only a schema-qualified procedure in this database, whose body a migration script defines";
-
-        private const string SystemProcedure =
-            "a system procedure's effect on GateState is not inspected; only a literal sp_executesql is followed";
+            "the gate follows only a procedure schema-qualified in our sets (control, ledger, unit, placement) in this database, or a literal sp_executesql";
 
         private const string Unseen =
-            "it writes rows whose columns and values the gate cannot see, so it cannot tell whether one is GateState";
+            "it writes rows in a form the gate does not inspect, so it cannot tell whether one is GateState";
 
-        // System procedures that run a string or a prepared statement the gate cannot follow, by base name under any
-        // schema: the prepare and cursor families and sp_sqlexec. sp_executesql is followed instead, when its statement
-        // is a literal.
-        private static readonly HashSet<string> StringRunners = new(StringComparer.OrdinalIgnoreCase)
-        {
-            "sp_sqlexec", "sp_prepare", "sp_prepexec", "sp_execute",
-            "sp_cursoropen", "sp_cursorprepare", "sp_cursorprepexec", "sp_cursorexecute",
-        };
+        // The schemas our migration sets own: a procedure in one of them is defined by a migration script this gate checks.
+        private static readonly HashSet<string> OwnSchemas = new(StringComparer.OrdinalIgnoreCase) { "control", "ledger", "unit", "placement" };
 
         public List<string> Violations { get; } = [];
 
-        // SELECT … INTO creates or fills a table from a projection the gate does not map to columns; no shipped script
-        // uses it, so every form is refused, procedure bodies included.
+        // SELECT … INTO creates or fills a table from a projection the gate does not map to columns.
         public override void Visit(SelectStatement node)
         {
             if (node.Into is not null)
@@ -115,6 +117,19 @@ internal static class GateStateLiteralGate
         public override void Visit(BulkInsertStatement node) => Refuse(node, "BULK INSERT", Unseen);
 
         public override void Visit(BulkOpenRowset node) => Refuse(node, "OPENROWSET(BULK …)", Unseen);
+
+        // UPDATE … SET column.WRITE(…) and other method-call assignments.
+        public override void Visit(FunctionCallSetClause node) => Refuse(node, "UPDATE SET by a method call", Unseen);
+
+        // INSERT, UPDATE, DELETE and MERGE write only into a named table (or an alias or common table expression of one)
+        // or a table variable.
+        public override void Visit(DataModificationSpecification node)
+        {
+            if (node.Target is not (NamedTableReference or VariableTableReference))
+            {
+                Refuse(node, "write to a " + node.Target?.GetType().Name, Unseen);
+            }
+        }
 
         // UPDATE … SET and a MERGE's UPDATE SET, through any table name or alias.
         public override void Visit(AssignmentSetClause node)
@@ -132,6 +147,12 @@ internal static class GateStateLiteralGate
 
         public override void Visit(OutputIntoClause node)
         {
+            if (node.IntoTable is not (NamedTableReference or VariableTableReference))
+            {
+                Refuse(node, "OUTPUT INTO a " + node.IntoTable?.GetType().Name, Unseen);
+                return;
+            }
+
             if (node.IntoTableColumns.Count == 0)
             {
                 Refuse(node, "OUTPUT INTO with no column list", NoColumnList);
@@ -182,12 +203,9 @@ internal static class GateStateLiteralGate
             }
         }
 
-        // Dynamic SQL is followed when it is a single literal and refused otherwise. sp_executesql is followed only
-        // unqualified or sys-qualified with no database or server part. Every other system or unqualified procedure is
-        // refused, and so is a procedure that runs a string or a prepared statement under any schema. A call to any other
-        // procedure is allowed only by a schema-qualified name in this database, since every migration-defined procedure's
-        // body is checked in its own script; a procedure named by a variable or another database's is refused, as is any
-        // executable form the gate does not recognise. No shipped script calls a system procedure, so none is allowed.
+        // EXEC is an allow-list: one string literal, sp_executesql (unqualified or sys-qualified) with one literal
+        // statement, both checked recursively, or a procedure schema-qualified in one of our sets with no database or
+        // server part, whose body is a migration script this gate checks. Everything else is refused.
         public override void Visit(ExecuteSpecification node)
         {
             switch (node.ExecutableEntity)
@@ -195,34 +213,31 @@ internal static class GateStateLiteralGate
                 case ExecutableStringList list:
                     CheckLiteral(node, list.Strings is [StringLiteral literal] ? literal : null, "EXEC (…)");
                     break;
-                case ExecutableProcedureReference { ProcedureReference.ProcedureVariable: not null }:
-                    Refuse(node, "EXEC of a procedure named by a variable", Unresolved);
-                    break;
-                case ExecutableProcedureReference { ProcedureReference.ProcedureReference.Name: { BaseIdentifier.Value: { } name } procedureName } procedure:
-                    string called = "EXEC of procedure " + string.Join('.', procedureName.Identifiers.Select(identifier => identifier.Value));
-                    bool local = procedureName.DatabaseIdentifier is null && procedureName.ServerIdentifier is null;
-                    bool system = procedureName.SchemaIdentifier is null
-                        || string.Equals(procedureName.SchemaIdentifier.Value, "sys", StringComparison.OrdinalIgnoreCase);
-                    if (StringRunners.Contains(name))
+                case ExecutableProcedureReference { ProcedureReference.ProcedureReference.Name: { BaseIdentifier.Value: { } name } procedureName } procedure
+                    when procedureName.DatabaseIdentifier is null && procedureName.ServerIdentifier is null:
+                    string? schema = procedureName.SchemaIdentifier?.Value;
+                    if (schema is not null && OwnSchemas.Contains(schema))
                     {
-                        Refuse(node, "dynamic SQL through " + name, Unreadable);
+                        break;
                     }
-                    else if (!local)
-                    {
-                        Refuse(node, called, Unresolved);
-                    }
-                    else if (system && string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase))
+
+                    if ((schema is null || string.Equals(schema, "sys", StringComparison.OrdinalIgnoreCase))
+                        && string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase))
                     {
                         ExecuteParameter? statement = procedure.Parameters.FirstOrDefault(parameter =>
                             string.Equals(parameter.Variable?.Name, "@stmt", StringComparison.OrdinalIgnoreCase))
                             ?? procedure.Parameters.FirstOrDefault(parameter => parameter.Variable is null);
                         CheckLiteral(node, statement?.ParameterValue as StringLiteral, "sp_executesql");
-                    }
-                    else if (system)
-                    {
-                        Refuse(node, called, procedureName.SchemaIdentifier is null ? Unresolved : SystemProcedure);
+                        break;
                     }
 
+                    Refuse(node, Called(procedureName), Unresolved);
+                    break;
+                case ExecutableProcedureReference { ProcedureReference.ProcedureReference.Name: { } procedureName }:
+                    Refuse(node, Called(procedureName), Unresolved);
+                    break;
+                case ExecutableProcedureReference { ProcedureReference.ProcedureVariable: not null }:
+                    Refuse(node, "EXEC of a procedure named by a variable", Unresolved);
                     break;
                 default:
                     Refuse(node, "EXEC of " + node.ExecutableEntity?.GetType().Name, Unresolved);
@@ -230,8 +245,17 @@ internal static class GateStateLiteralGate
             }
         }
 
+        private static string Called(SchemaObjectName name) =>
+            "EXEC of procedure " + string.Join('.', name.Identifiers.Select(identifier => identifier.Value));
+
         private void CheckInsert(TSqlFragment node, string label, IList<ColumnReferenceExpression> columns, InsertSource? source)
         {
+            if (source is not (ValuesInsertSource or SelectInsertSource or ExecuteInsertSource))
+            {
+                Refuse(node, label + " from a " + source?.GetType().Name, Unseen);
+                return;
+            }
+
             if (columns.Count == 0)
             {
                 if (source is not ValuesInsertSource { IsDefaultValues: true })
