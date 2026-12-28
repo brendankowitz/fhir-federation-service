@@ -1057,14 +1057,15 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         }
     }
 
-    private async Task<TestDatabase> ActivatedAsync(bool contained = false)
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync(contained: contained);
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await OpenActivation.InsertAsync(db, Activation, KeyId);
-        await db.ExecuteAsync("CREATE TABLE [dbo].[UnitProbe] ([Id] int NOT NULL PRIMARY KEY, [Attempt] int NOT NULL);");
-        return db;
-    }
+    private Task<TestDatabase> ActivatedAsync(bool contained = false) =>
+        sql.PreparedDatabaseAsync(
+            async db =>
+            {
+                await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+                await OpenActivation.InsertAsync(db, Activation, KeyId);
+                await db.ExecuteAsync("CREATE TABLE [dbo].[UnitProbe] ([Id] int NOT NULL PRIMARY KEY, [Attempt] int NOT NULL);");
+            },
+            contained: contained);
 
     /// <summary>A raw session that takes transaction-owned application locks outside any unit, to block or deadlock one.</summary>
     private sealed class AppLockSession : IAsyncDisposable

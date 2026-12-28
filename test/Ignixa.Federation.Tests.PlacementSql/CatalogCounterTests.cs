@@ -411,10 +411,6 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
             : throw new InvalidOperationException("No attempt row.");
     }
 
-    private async Task<TestDatabase> MigratedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        return db;
-    }
+    private Task<TestDatabase> MigratedAsync() =>
+        sql.PreparedDatabaseAsync(db => PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct));
 }

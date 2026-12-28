@@ -390,6 +390,18 @@ All notable changes to Ignixa Federation are recorded here. The format follows
     them, A `Assigned` geneses): 4 for a standalone create of a new key, none for a unit that owes no pair (#159).
 
   No migration and no grant change; R2 stays.
+- **Placement.Sql: re-key, re-pin and raise the seal key floor (vNext A3.4a-3).** `unit/0008_rekey_activation`,
+  `unit/0009_repin_activation` and `unit/0010_raise_seal_key_floor` add `[unit].[RekeyActivation]`, which moves a
+  restored copy, `Open` or `Closed`, to a fresh activation under its fresh database name from an exactly matched source
+  pair and leaves it `Closed`, `[unit].[RepinActivation]`, which sets the R4 pins, and `[unit].[RaiseSealKeyFloor]`,
+  which raises the floor. Each takes exclusive F first, refuses forced delayed durability and the wrong database before
+  a retry, compares the expected `GateVersion`, clears the approval, and records a `GateTransition` whose
+  `EvidenceDigest` binds the request: re-key's caller-supplied authorization digest, or a SHA-256 the procedure computes
+  over a versioned tag and the big-endian values. A lost reply resolves only on an exact match. Re-pin and the floor act
+  for the active recovery only and never lower a value; re-key may replace the active recovery only with a fresh id.
+  `unit/0007_gate_transition_predecessor` adds `[unit].[GateTransition].[PredecessorActivationId]`, set exactly on a
+  `Rekey` transition, so the history keeps the whole lineage and re-key never reuses an activation id, the first one of
+  an upgraded pre-gate row included. Only the recovery identity holds `EXECUTE` on them. None opens the gate.
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
   `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,

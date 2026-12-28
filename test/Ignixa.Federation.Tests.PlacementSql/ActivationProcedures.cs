@@ -42,8 +42,70 @@ internal static class ActivationProcedures
         return await RunAsync(command, cancellationToken);
     }
 
+    /// <summary>Runs <c>[unit].[RekeyActivation]</c> and returns its <c>@gateVersion</c>; a null argument is sent as a typed NULL.</summary>
+    public static async Task<long?> RekeyAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        RekeyArguments arguments,
+        CancellationToken cancellationToken = default)
+    {
+        await using var command = new SqlCommand("[unit].[RekeyActivation]", connection, transaction) { CommandType = CommandType.StoredProcedure };
+        command.Parameters.Add(Id("@transitionId", arguments.TransitionId));
+        command.Parameters.Add(Id("@recoveryId", arguments.RecoveryId));
+        command.Parameters.Add(Id("@predecessorActivationId", arguments.PredecessorActivationId));
+        command.Parameters.Add(Id("@activationId", arguments.ActivationId));
+        command.Parameters.Add(Version("@expectedGateVersion", arguments.ExpectedGateVersion));
+        command.Parameters.Add(Text("@expectedOldDatabaseName", arguments.ExpectedOldDatabaseName));
+        command.Parameters.Add(Text("@databaseName", arguments.DatabaseName));
+        command.Parameters.Add(Bytes("@authorizationDigest", arguments.AuthorizationDigest));
+        return await RunAsync(command, cancellationToken);
+    }
+
+    /// <summary>Runs <c>[unit].[RepinActivation]</c> and returns its <c>@gateVersion</c>; a null argument is sent as a typed NULL.</summary>
+    public static async Task<long?> RepinAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        RepinArguments arguments,
+        CancellationToken cancellationToken = default)
+    {
+        await using var command = new SqlCommand("[unit].[RepinActivation]", connection, transaction) { CommandType = CommandType.StoredProcedure };
+        command.Parameters.Add(Id("@transitionId", arguments.TransitionId));
+        command.Parameters.Add(Id("@activationId", arguments.ActivationId));
+        command.Parameters.Add(Id("@recoveryId", arguments.RecoveryId));
+        command.Parameters.Add(Version("@expectedGateVersion", arguments.ExpectedGateVersion));
+        command.Parameters.Add(Text("@databaseName", arguments.DatabaseName));
+        command.Parameters.Add(Bytes("@registryVersion", arguments.RegistryVersion));
+        command.Parameters.Add(new SqlParameter("@policyVersion", SqlDbType.Int) { Value = arguments.PolicyVersion is { } policy ? policy : DBNull.Value });
+        command.Parameters.Add(new SqlParameter("@topologyGeneration", SqlDbType.BigInt) { Value = arguments.TopologyGeneration is { } generation ? generation : DBNull.Value });
+        return await RunAsync(command, cancellationToken);
+    }
+
+    /// <summary>Runs <c>[unit].[RaiseSealKeyFloor]</c> and returns its <c>@gateVersion</c>; a null argument is sent as a typed NULL.</summary>
+    public static async Task<long?> RaiseSealKeyFloorAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        FloorArguments arguments,
+        CancellationToken cancellationToken = default)
+    {
+        await using var command = new SqlCommand("[unit].[RaiseSealKeyFloor]", connection, transaction) { CommandType = CommandType.StoredProcedure };
+        command.Parameters.Add(Id("@transitionId", arguments.TransitionId));
+        command.Parameters.Add(Id("@activationId", arguments.ActivationId));
+        command.Parameters.Add(Id("@recoveryId", arguments.RecoveryId));
+        command.Parameters.Add(Version("@expectedGateVersion", arguments.ExpectedGateVersion));
+        command.Parameters.Add(Text("@databaseName", arguments.DatabaseName));
+        command.Parameters.Add(new SqlParameter("@sealKeyFloor", SqlDbType.Int) { Value = arguments.SealKeyFloor is { } floor ? floor : DBNull.Value });
+        return await RunAsync(command, cancellationToken);
+    }
+
     private static SqlParameter Id(string name, Guid? value) =>
         new(name, SqlDbType.UniqueIdentifier) { Value = value is { } id ? id : DBNull.Value };
+
+    private static SqlParameter Version(string name, long? value) =>
+        new(name, SqlDbType.BigInt) { Value = value is { } version ? version : DBNull.Value };
+
+    // varbinary(max), so a digest of any length reaches the procedure whole and is refused there, never padded or cut here.
+    private static SqlParameter Bytes(string name, byte[]? value) =>
+        new(name, SqlDbType.VarBinary, -1) { Value = value is null ? DBNull.Value : value };
 
     // nvarchar(max), so a long argument reaches the procedure whole and is refused there, never cut here.
     private static SqlParameter Text(string name, string? value) =>

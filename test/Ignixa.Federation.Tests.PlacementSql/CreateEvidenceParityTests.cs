@@ -220,11 +220,10 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
 
     private static SqlPlacementUnits Units(TestDatabase db) => new(db.ConnectionString, db.Name, Activation, Keys, Long, new DurableEvidenceStore());
 
-    private async Task<TestDatabase> ActivatedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await OpenActivation.InsertAsync(db, Activation, KeyId);
-        return db;
-    }
+    private Task<TestDatabase> ActivatedAsync() =>
+        sql.PreparedDatabaseAsync(async db =>
+        {
+            await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+            await OpenActivation.InsertAsync(db, Activation, KeyId);
+        });
 }
