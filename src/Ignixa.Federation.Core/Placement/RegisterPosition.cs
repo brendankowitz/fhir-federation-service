@@ -8,8 +8,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A shard's log holds only its establishment, markers and recoveries, with about seven recovery entries per
-/// completed recovery (six steps and a restore binding). The whole history is read as one list, so the register
+/// A shard's log holds only its establishment, markers and recoveries. A completed recovery adds eight entries:
+/// six steps, a restore binding and a marker registration. The whole history is read as one list, so the register
 /// refuses to append past <see cref="MaxSequence"/>. The bound may be raised later but never lowered: existing
 /// positions must remain readable.
 /// </para>
