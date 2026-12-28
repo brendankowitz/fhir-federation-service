@@ -1621,9 +1621,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     }
 
     // At freeze, before any evidence append, a reserved create pair recorded with the unit aborts it: rolled back, 503.
-    // Without the pair the same unit commits. The pair here is only recorded, with no row written and no change: since
-    // A3.3c-2b the read-back refuses it first (its rows are missing, and no Placement-stream change names the write),
-    // before the pair match (A3.3c-1, Addendum 9 R3), which a real reservation reaches.
+    // Without the pair the same unit commits. The pair is recorded with its two Reserved Placement-stream changes, exactly
+    // as the catalog registers them, so the recorded writes and the changes agree; only its rows were never written. The
+    // read-back (A3.3c-2b) refuses it for the missing rows alone, before the pair match (A3.3c-1, Addendum 9 R3), which a
+    // real reservation reaches.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1638,16 +1639,27 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var pair = new ReservedCreate(
             new IdentityRecord(targetIdentity, key, 1, IdentityState.Reserved, owner),
             new IdentityRecord(SentinelId.New().For(targetIdentity), key, 1, IdentityState.Reserved, owner));
+        ReserveLocks heads = CreateEvidence.ReserveLocks(LedgerFixture.Keys, pair.Target.Identity, pair.Sentinel.Identity);
+        (GenesisChange targetGenesis, GenesisChange sentinelGenesis) = CreateEvidence.Reserved(LedgerFixture.Keys, pair);
+        PlacementLockSet locks = SyntheticChain().Locks.Union(PlacementLockSet.Create([heads.TargetHead, heads.SentinelHead]));
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
         bool? matched = null;
         bool? verified = null;
+        bool? matchesIfStored = null;
         SqlUnitStage? refusedAt = null;
 
-        Task<int> run = Units(db, store).RunAsync(SyntheticChain().Locks, async (unit, token) =>
+        Task<int> run = Units(db, store).RunAsync(locks, async (unit, token) =>
         {
             if (withPair)
             {
                 unit.RecordReservedCreate(pair, CreateEvidence.KeyIds(LedgerFixture.Keys, pair));
+                unit.RecordChange(new UnitChange(
+                    EvidenceStream.Placement, targetGenesis.RecordKey, 1, targetGenesis.Transition, targetGenesis.Target, NoFacts, heads.TargetHead));
+                unit.RecordChange(new UnitChange(
+                    EvidenceStream.Placement, sentinelGenesis.RecordKey, 1, sentinelGenesis.Transition, sentinelGenesis.Target, NoFacts, heads.SentinelHead));
+
+                // Had the rows been stored as recorded, the read-back would pass: the only gap is the rows.
+                matchesIfStored = CatalogReadBack.Matches(unit.CatalogWrites, unit.Changes, CatalogRowSet.Concat(unit.CatalogWrites.Select(write => write.Rows)));
             }
 
             try
@@ -1669,6 +1681,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         {
             await Should.ThrowAsync<PlacementUnavailableException>(() => run);
             commit.ShouldBe(SqlUnitCommit.RolledBack);
+            matchesIfStored.ShouldBe(true, "the recorded writes and the Placement-stream changes agree");
             verified.ShouldBe(false, "the recorded rows were never written");
             matched.ShouldBeNull("the read-back refuses before the match");
             refusedAt.ShouldBe(SqlUnitStage.CatalogReadBack, "the read-back, not the match or R2");
