@@ -80,55 +80,59 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
         ArgumentOutOfRangeException.ThrowIfLessThan(keyVersion, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(count, ReplayFactSealing.MinBlockSize);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(count, ReplayFactSealing.MaxBlockSize);
-        long? granted = null;
-        int? durability = null;
-        long? current = null;
+        (bool HasGrant, object? Grant, bool HasClose, object? Durability, object? Current) read;
         try
         {
-            await using var connection = new SqlConnection(_connectionString);
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            await using var reserve = new SqlCommand(Reserve, connection);
-            reserve.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = keyVersion });
-            reserve.Parameters.Add(new SqlParameter("@count", SqlDbType.Int) { Value = count });
-            await using SqlDataReader rows = await reserve.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                granted = rows[0] is long value ? value : throw new PlacementUnavailableException();
-                if (AfterOutputRowRead is { } instrumentation)
-                {
-                    await instrumentation().ConfigureAwait(false);
-                }
-            }
+            // SqlClient I/O only, under the boundary; what it returned is decided below, outside it.
+            read = await PlacementSqlBoundary.RunAsync(
+                    async () =>
+                    {
+                        await using var connection = new SqlConnection(_connectionString);
+                        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                        await using var reserve = new SqlCommand(Reserve, connection);
+                        reserve.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = keyVersion });
+                        reserve.Parameters.Add(new SqlParameter("@count", SqlDbType.Int) { Value = count });
+                        await using SqlDataReader rows = await reserve.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                        bool hasGrant = await rows.ReadAsync(cancellationToken).ConfigureAwait(false);
+                        object? grant = hasGrant ? rows[0] : null;
+                        if (hasGrant && AfterOutputRowRead is { } instrumentation)
+                        {
+                            await instrumentation().ConfigureAwait(false);
+                        }
 
-            if (await rows.NextResultAsync(cancellationToken).ConfigureAwait(false) && await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                durability = rows[0] as int?;
-                current = rows[1] switch
-                {
-                    long value => value,
-                    DBNull => null,
-                    _ => throw new PlacementUnavailableException(),
-                };
-            }
+                        bool hasClose = await rows.NextResultAsync(cancellationToken).ConfigureAwait(false) && await rows.ReadAsync(cancellationToken).ConfigureAwait(false);
+                        object? durabilityRead = hasClose ? rows[0] : null;
+                        object? currentRead = hasClose ? rows[1] : null;
 
-            // Read to the end: the OUTPUT row may precede the commit, so only a fully drained batch reports a grant, and an
-            // error raised after the OUTPUT row is never mistaken for one.
-            while (await rows.NextResultAsync(cancellationToken).ConfigureAwait(false))
-            {
-            }
+                        // Read to the end: the OUTPUT row may precede the commit, so only a fully drained batch reports a
+                        // grant, and an error raised after the OUTPUT row is never mistaken for one.
+                        while (await rows.NextResultAsync(cancellationToken).ConfigureAwait(false))
+                        {
+                        }
+
+                        return (hasGrant, grant, hasClose, durabilityRead, currentRead);
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
-        catch (Exception failure)
+        catch (SqlException)
         {
-            // A SQL error is never rethrown as it is, since it can quote values (PlacementSqlFailures). Whether the server
-            // counted is unknown, so the block is used.
-            Exception translated = PlacementSqlFailures.Translate(failure, cancellationToken);
-            if (ReferenceEquals(translated, failure))
-            {
-                throw;
-            }
-
-            throw translated;
+            // A SQL error is never rethrown as it is, since it can quote values. Whether the server counted is unknown, so
+            // the block is used.
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new PlacementUnavailableException();
         }
+
+        long? granted = read.HasGrant ? (read.Grant is long grant ? grant : throw new PlacementUnavailableException()) : null;
+        int? durability = read.HasClose ? read.Durability as int? : null;
+        long? current = !read.HasClose
+            ? null
+            : read.Current switch
+            {
+                long value => value,
+                DBNull => null,
+                _ => throw new PlacementUnavailableException(),
+            };
 
         return Outcome(granted, durability, current, count);
     }
