@@ -68,7 +68,12 @@ internal static class UnitChanges
     public static bool PlacementCovered(IPlacementKeyProtector keys, IReadOnlyList<ReservedCreate> owed, IReadOnlyList<UnitChange> changes)
     {
         ArgumentNullException.ThrowIfNull(changes);
-        return true;
+        GenesisChange[] geneses =
+        [
+            .. changes.Where(change => change.Stream == EvidenceStream.Placement && change.Sequence == 1)
+                .Select(change => new GenesisChange(change.RecordKey, change.Transition, change.Target)),
+        ];
+        return PlacementCoverage.Match(keys, owed, geneses) is not null;
     }
 
     /// <summary>The fact every record of a unit carries: the unit binding (<see cref="EvidenceManifest.ComputeUnitBinding"/>).</summary>
