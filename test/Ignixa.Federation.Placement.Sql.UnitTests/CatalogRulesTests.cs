@@ -150,7 +150,7 @@ public sealed class CatalogRulesTests
     [InlineData(IdentityState.Committed, IdentityState.Retired, EvidenceTransitions.Retired)]
     [InlineData(IdentityState.Committed, IdentityState.Quarantined, EvidenceTransitions.Quarantined)]
     [InlineData(IdentityState.Quarantined, IdentityState.Committed, EvidenceTransitions.QuarantineCleared)]
-    [InlineData(IdentityState.Quarantined, IdentityState.Retired, EvidenceTransitions.Retired)]
+    [InlineData(IdentityState.Quarantined, IdentityState.Retired, EvidenceTransitions.QuarantineCleared)]
     public void EachLegalSuccessorHasItsTransition(IdentityState from, IdentityState to, string transition)
     {
         CatalogRules.IsLegalSuccessor(from, to).ShouldBeTrue();

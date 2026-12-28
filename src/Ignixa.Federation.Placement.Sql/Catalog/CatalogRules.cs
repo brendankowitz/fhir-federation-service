@@ -106,7 +106,10 @@ internal static class CatalogRules
         _ => false,
     };
 
-    /// <summary>The identity-chain transition a legal step records.</summary>
+    /// <summary>
+    /// The identity-chain transition a legal step records: either exit from quarantine is
+    /// <see cref="EvidenceTransitions.QuarantineCleared"/>, whose facts name the state the identity returns to.
+    /// </summary>
     /// <param name="from">The current state.</param>
     /// <param name="to">The next state.</param>
     /// <returns>The transition name.</returns>
@@ -120,7 +123,7 @@ internal static class CatalogRules
 
         return (from, to) switch
         {
-            (IdentityState.Quarantined, IdentityState.Committed) => EvidenceTransitions.QuarantineCleared,
+            (IdentityState.Quarantined, IdentityState.Committed or IdentityState.Retired) => EvidenceTransitions.QuarantineCleared,
             (_, IdentityState.Committed) => EvidenceTransitions.Committed,
             (_, IdentityState.Retired) => EvidenceTransitions.Retired,
             _ => EvidenceTransitions.Quarantined,
