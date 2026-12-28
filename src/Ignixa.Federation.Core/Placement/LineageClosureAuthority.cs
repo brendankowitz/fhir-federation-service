@@ -10,10 +10,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// <remarks>
 /// <para>
 /// The register consumes the authority atomically with recording the closure. Single use is keyed by shard and
-/// <see cref="AuthorityId"/>: on one shard, a second use, for this or any other recovery, is refused; one recovery that
-/// covers several shards may close each of them with the same authority id, one authority value per shard, and
-/// <see cref="AuthorityId"/> may equal <see cref="RecoveryId"/>. An identical re-record of the recorded closure replays
-/// its receipt and consumes nothing. Historical closure evidence alone, including the sealed evidence the closure step
+/// <see cref="AuthorityId"/>: one recovery that covers several shards may close each of them with the same authority
+/// id, one authority value per shard, and <see cref="AuthorityId"/> may equal <see cref="RecoveryId"/>. An identical
+/// replay of a recorded closure with the same authority returns the original receipt and consumes nothing, even after
+/// revocation or supersession. Historical closure evidence alone, including the sealed evidence the closure step
 /// carries, never authorizes a new register mutation.
 /// </para>
 /// <para>
@@ -22,8 +22,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// equivalent durable interlock is established, so a closure request delayed past either transition cannot mutate the
 /// register. No SQL lock spans that external operation. Revocation happens at the credential level, outside
 /// <see cref="IBackendLineageAuthority"/>, which has no member for it: the holder's register-mutation rights are
-/// removed, then its outstanding requests are drained, and once revocation has taken effect the register refuses the
-/// authority. Constructing an authority proves nothing; the register verifies the grant evidence it carries.
+/// removed, then its outstanding requests are drained. The register refuses a new closure that presents a consumed,
+/// revoked or unauthenticated authority. Constructing an authority proves nothing; the register verifies the grant
+/// evidence it carries.
 /// </para>
 /// </remarks>
 public sealed record LineageClosureAuthority
