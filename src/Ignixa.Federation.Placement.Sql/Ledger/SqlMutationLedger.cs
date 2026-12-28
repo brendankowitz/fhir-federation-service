@@ -353,12 +353,16 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // The claim's ledger chain: its record key names the chain, and its evidence head lock serializes the chain's head.
     private PlacementFrame LedgerChain(LedgerReplayFacts facts) => PlacementFrame.Chain(EvidenceChainKind.Ledger, LedgerFrame(facts));
 
-    private string LedgerRecordKey(LedgerReplayFacts facts) => _keys.ProtectRecordKey(LedgerChain(facts));
+    private string LedgerRecordKey(LedgerReplayFacts facts) => LedgerRecordKey(LedgerFrame(facts));
+
+    private string LedgerRecordKey(PlacementFrame ledgerFrame) => _keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Ledger, ledgerFrame));
 
     // The claim-facts chain over the same ledger frame L derives from, so its record key fixes L (#118).
     private PlacementFrame ClaimFactsChain(LedgerReplayFacts facts) => PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, LedgerFrame(facts));
 
-    private string ClaimFactsRecordKey(LedgerReplayFacts facts) => _keys.ProtectRecordKey(ClaimFactsChain(facts));
+    private string ClaimFactsRecordKey(LedgerReplayFacts facts) => ClaimFactsRecordKey(LedgerFrame(facts));
+
+    private string ClaimFactsRecordKey(PlacementFrame ledgerFrame) => _keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, ledgerFrame));
 
     /// <summary>The fact names of a <c>Claimed</c> record.</summary>
     internal static class ClaimedFactNames
@@ -506,17 +510,33 @@ internal sealed class SqlMutationLedger : IMutationLedger
         PlacementFrame frame = PlacementFrame.Ledger(_federation, stableCaller, interactionKind, idempotencyToken);
         try
         {
-            string ledgerKey = _keys.ProtectLedgerLookup(frame);
-            PlacementLockKey ledgerLock = _keys.ProtectLock(PlacementLockClass.Ledger, frame);
+            // Every key the SQL half needs is derived from the frame before any SQL (Jb39R): L, the ledger lock K (whose
+            // keyed value is also the key the settlement check reads), and the record keys of the claim's two records.
+            ReadKeys keys = new(
+                _keys.ProtectLedgerLookup(frame),
+                _keys.ProtectLock(PlacementLockClass.Ledger, frame),
+                LedgerRecordKey(frame),
+                ClaimFactsRecordKey(frame));
+            string ledgerKey = keys.LedgerKey;
 
-            // Every SQL read first, under F and K, in a transaction committed and on a connection closed before either
-            // evidence read (#151): an evidence store that stalls holds no pooled connection and no SQL lock.
-            ClaimRow? row = await ReadRowAsync(ledgerKey, ledgerLock, cancellationToken).ConfigureAwait(false);
-            if (row is null)
+            // Every SQL read first, under F and K, in a transaction committed and on a connection closed before anything
+            // else: no protector call and no evidence read runs while F or K is held, so a protector (a remote KMS, say) or
+            // an evidence store that stalls holds no pooled connection and no SQL lock (#151, Jb39R).
+            LockedRow? locked = await ReadRowAsync(keys, cancellationToken).ConfigureAwait(false);
+            if (locked is null)
             {
                 return null;
             }
 
+            // Only now, with F and K released: open the sealed replay facts, which must name this very frame, since the
+            // keys the SQL half read under were derived from the frame, not from the facts.
+            (LedgerReplayFacts facts, Target target) = Open(_opener, ledgerKey, locked.Stored, locked.Identities);
+            if (!LedgerFrame(facts).Equals(frame))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            var row = new ClaimRow(locked.Stored, locked.Identities, facts, target, locked.Claimed, locked.ClaimFacts);
             ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, row, cancellationToken).ConfigureAwait(false);
             return Verify(_federation, _keys, ledgerKey, row.Stored, row.Facts, row.Target, claimFacts, row.Identities);
         }
@@ -530,8 +550,20 @@ internal sealed class SqlMutationLedger : IMutationLedger
         }
     }
 
-    // What the SQL half of a read found: the row and its identity rows, the replay facts opened from it, and the receipts of
-    // the claim's two evidence records.
+    // The keys a read derives from its frame before any SQL: L, the frame's ledger lock K, and the record keys of the
+    // claim's Claimed and ClaimFacts records.
+    private sealed record ReadKeys(string LedgerKey, PlacementLockKey LedgerLock, string ClaimedKey, string ClaimFactsKey);
+
+    // What the SQL half of a read found under F and K, still sealed: the row and its identity rows, and the receipts of the
+    // claim's two evidence records.
+    private sealed record LockedRow(
+        StoredIntent Stored,
+        IReadOnlyList<(string Key, Guid AdmissionId)> Identities,
+        EvidenceReceipt Claimed,
+        EvidenceReceipt ClaimFacts);
+
+    // What a read found once it opened the row's replay facts, with F and K released: the row and its identity rows, the
+    // replay facts, and the receipts of the claim's two evidence records.
     private sealed record ClaimRow(
         StoredIntent Stored,
         IReadOnlyList<(string Key, Guid AdmissionId)> Identities,
@@ -548,13 +580,13 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // connection closes as this method returns, before any evidence read. A short read is never trusted: the stored
     // identities must be exactly the ones the sealed facts recompute, so a result truncated by the session's settings is
     // refused as unavailable, never a smaller set.
-    private async Task<ClaimRow?> ReadRowAsync(string ledgerKey, PlacementLockKey ledgerLock, CancellationToken cancellationToken)
+    private async Task<LockedRow?> ReadRowAsync(ReadKeys keys, CancellationToken cancellationToken)
     {
         (SqlConnection connection, SqlTransaction transaction) = await _units.BeginReadAsync(cancellationToken).ConfigureAwait(false);
         bool failed = false;
         try
         {
-            return await ReadUnderLocksAsync(ledgerKey, ledgerLock, connection, transaction, cancellationToken).ConfigureAwait(false);
+            return await ReadUnderLocksAsync(keys, connection, transaction, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -598,15 +630,15 @@ internal sealed class SqlMutationLedger : IMutationLedger
     }
 
     // The read itself, on the fenced connection and transaction: K shared, the locked reads, then COMMIT, which releases F
-    // and K before ReadRowAsync disposes the transaction and the connection.
-    private async Task<ClaimRow?> ReadUnderLocksAsync(
-        string ledgerKey, PlacementLockKey ledgerLock, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    // and K before ReadRowAsync disposes the transaction and the connection. SQL only: every key was derived before, and the
+    // row is opened after, so no protector call runs while F or K is held (Jb39R).
+    private async Task<LockedRow?> ReadUnderLocksAsync(ReadKeys keys, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
         object? locked = await PlacementSqlBoundary.RunAsync(
                 async () =>
                 {
                     await using SqlCommand take = Command(TakeSharedLedgerLock, connection, transaction);
-                    take.Parameters.Add(new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = ledgerLock.LockName });
+                    take.Parameters.Add(new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = keys.LedgerLock.LockName });
                     take.Parameters.Add(new SqlParameter("@timeout", SqlDbType.Int) { Value = _units.LockTimeoutMilliseconds });
                     return await take.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
                 },
@@ -623,7 +655,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
                 async () =>
                 {
                     await using SqlCommand read = Command(ReadIntent, connection, transaction);
-                    read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(ledgerKey) });
+                    read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(keys.LedgerKey) });
                     await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
                     StoredIntent? row = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
                         ? new StoredIntent(
@@ -636,14 +668,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
                             (byte[])reader.GetValue(6),
                             BinaryPrimitives.ReadUInt64BigEndian((byte[])reader.GetValue(7)))
                         : null;
-                    var keys = new List<(string Key, Guid AdmissionId)>();
+                    var found = new List<(string Key, Guid AdmissionId)>();
                     await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
                     while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        keys.Add((Convert.ToHexStringLower((byte[])reader.GetValue(0)), reader.GetGuid(1)));
+                        found.Add((Convert.ToHexStringLower((byte[])reader.GetValue(0)), reader.GetGuid(1)));
                     }
 
-                    return (row, keys);
+                    return (row, found);
                 },
                 cancellationToken)
             .ConfigureAwait(false);
@@ -654,18 +686,13 @@ internal sealed class SqlMutationLedger : IMutationLedger
             return null;
         }
 
-        (LedgerReplayFacts facts, Target target) = Open(_opener, ledgerKey, stored, identities);
-
         // A record is returned only once its attempt is settled: while the latest attempt on the ledger key has no seal
         // row, the committed row may never be sealed, so the read fails closed rather than return an unsealed record.
         object? settled = await PlacementSqlBoundary.RunAsync(
                 async () =>
                 {
                     await using SqlCommand latest = Command(LatestLedgerAttempt, connection, transaction);
-                    latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32)
-                    {
-                        Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)).Keyed),
-                    });
+                    latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(keys.LedgerLock.Keyed) });
                     return await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
                 },
                 cancellationToken)
@@ -676,8 +703,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
         }
 
         // The receipts of both records, from one attempt: the claim's.
-        string claimedKey = LedgerRecordKey(facts);
-        string claimFactsKey = ClaimFactsRecordKey(facts);
+        string claimedKey = keys.ClaimedKey;
+        string claimFactsKey = keys.ClaimFactsKey;
         List<(byte[] Key, Guid Attempt, byte[] Hash)> rows = await PlacementSqlBoundary.RunAsync(
                 async () =>
                 {
@@ -715,7 +742,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
         // Releases F and K; the connection then closes as this method returns, before either evidence read.
         await PlacementSqlBoundary.RunAsync(() => transaction.CommitAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
-        return new ClaimRow(stored, identities, facts, target, claimedReceipt, claimFactsReceipt);
+        return new LockedRow(stored, identities, claimedReceipt, claimFactsReceipt);
     }
 
     // Every ledger statement runs with the units' command timeout: above their server-side lock wait, and never infinite.
