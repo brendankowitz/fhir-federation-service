@@ -15,10 +15,11 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 
 /// <summary>
 /// The #152 acceptance on evidence the production SQL path emitted: an update or a delete claimed through
-/// <see cref="SqlMutationLedger"/> in a unit that commits and seals, every SQL row the claim produced then deleted, and
-/// <see cref="ClaimEvidence.Rebuild"/> given only the evidence store's bytes and the replay fact protector rebuilds the
-/// same ledger row facts, ledger key L, operation identity keys and locks that SQL held. The Core rebuild tests build
-/// their own evidence; this one catches the writer and the rebuild drifting apart.
+/// <see cref="SqlMutationLedger"/> in a unit that commits and seals, every row the claim inserted then deleted (the
+/// encryption counter it advances and the activation it reads remain), and <see cref="ClaimEvidence.Rebuild"/> given
+/// only the evidence store's bytes and the replay fact protector rebuilds the same replay facts, claim facts, ledger key
+/// L, operation identity keys and locks that SQL held. The Core rebuild tests build their own evidence; this one catches
+/// the writer and the rebuild drifting apart.
 /// </summary>
 public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
 {
@@ -31,7 +32,7 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
     [Theory]
     [InlineData("update")]
     [InlineData("delete")]
-    public async Task AClaimSealedThroughSql_RebuildsFromItsEvidenceAlone_AfterEveryRowItWroteIsDeleted(string interactionKind)
+    public async Task AClaimSealedThroughSql_RebuildsFromItsEvidenceAlone_AfterEveryRowItInsertedIsDeleted(string interactionKind)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
         await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
@@ -79,12 +80,23 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
         sqlLedgerKey.ShouldBe(fixture.LedgerKey);
         original.Binding.LedgerKey.ShouldBe(sqlLedgerKey);
         original.IdentityKeys.ShouldBe(sqlIdentityKeys);
-        PlacementLockKey ledgerLock = LedgerFixture.Keys.ProtectLock(
-            PlacementLockClass.Ledger, PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, interactionKind, fixture.Token));
-        sqlLocks.ShouldContain(Held(ledgerLock));
 
-        // 3. Delete every row the claim produced, children first; the counters and activation it found stay, as they were
-        // provisioned before it. Every table is back to its row count from before the claim, and SQL no longer knows it.
+        // The locks the claim must hold, derived from the fixture's inputs and the frame constructors rather than through
+        // ClaimEvidence.ClaimLocks: the ledger lock, each identity's lock and the head locks of the two chains over the
+        // ledger frame. SQL holds exactly these.
+        PlacementFrame ledgerFrame = PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, interactionKind, fixture.Token);
+        PlacementLockKey[] expectedLocks =
+        [
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, ledgerFrame),
+            .. fixture.Identities.Select(identity => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Ledger, ledgerFrame)),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, ledgerFrame)),
+        ];
+        expectedLocks.Select(Held).ShouldBe(sqlLocks, ignoreOrder: true);
+
+        // 3. Delete every row the claim inserted, children first. The encryption counter rows it advances and the activation
+        // it reads remain, as they were provisioned before it. Every table is back to its row count from before the claim,
+        // and SQL no longer knows it.
         await db.ExecuteAsync(
             """
             DELETE FROM [ledger].[OperationIdentity];
@@ -125,20 +137,33 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
             claimFactsBytes,
             claimFactsReceipt);
 
-        // 5. The same result as before: the facts byte for byte, L, the identity keys and the locks.
+        // 5. The same result as before: the replay facts byte for byte, the claim facts, L, the identity keys and the locks.
+        // The SQL read opens its claim facts from the same ClaimFacts record, so they are also checked against the intent's.
         Encoded(rebuilt.Facts).ShouldBe(Encoded(original.Facts));
+        ShouldBeTheSame(rebuilt.ClaimFacts, original.ClaimFacts);
+        ShouldBeTheSame(rebuilt.ClaimFacts, intent.ClaimFacts);
         rebuilt.Binding.LedgerKey.ShouldBe(sqlLedgerKey);
         rebuilt.Binding.AdmissionId.ShouldBe(original.Binding.AdmissionId);
         rebuilt.Binding.Target.ShouldBe(original.Binding.Target);
         rebuilt.State.Transition.ShouldBe(original.State.Transition);
         rebuilt.IdentityKeys.ShouldBe(sqlIdentityKeys);
         PlacementLockKey[] rebuiltLocks = ClaimEvidence.ClaimLocks(LedgerFixture.Federation, LedgerFixture.Keys, rebuilt.Facts);
-        rebuiltLocks[0].ShouldBe(ledgerLock);
+        rebuiltLocks.ShouldBe(expectedLocks);
         rebuiltLocks.Select(Held).ShouldBe(sqlLocks, ignoreOrder: true);
     }
 
     // A lock as a pending membership row holds it: its class number and its keyed digest.
     private static string Held(PlacementLockKey key) => $"{(int)key.Class}:{key.Keyed}";
+
+    // ClaimFacts has reference equality; its parts are records, so compare them member by member, in order.
+    private static void ShouldBeTheSame(ClaimFacts actual, ClaimFacts expected)
+    {
+        actual.AdmissionId.ShouldBe(expected.AdmissionId);
+        actual.InteractionKind.ShouldBe(expected.InteractionKind);
+        actual.IdentityMap.ShouldBe(expected.IdentityMap);
+        actual.Targets.ShouldBe(expected.Targets);
+        actual.Expectations.ShouldBe(expected.Expectations);
+    }
 
     // The one member record with the transition: its stored bytes, which hash to its receipt and decode against it.
     private static (byte[] Bytes, EvidenceReceipt Receipt) StoredRecord(DurableEvidenceStore store, EvidenceManifest manifest, string transition)
