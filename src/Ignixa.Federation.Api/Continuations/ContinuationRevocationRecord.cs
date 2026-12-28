@@ -32,7 +32,7 @@ internal interface IContinuationRevocationRecord
 /// Called with each entry file just before it is inspected (its link, mode and content); production passes none. Tests make
 /// it throw to stand in for a file whose inspection fails: a stale handle, an I/O error, a file removed meanwhile.
 /// </param>
-internal sealed class ContinuationRevocationRecord(DirectoryInfo directory, Action<FileInfo>? inspecting = null) : IContinuationRevocationRecord
+internal sealed class ContinuationRevocationRecord(DirectoryInfo directory, Action<FileSystemInfo>? inspecting = null) : IContinuationRevocationRecord
 {
     /// <summary>
     /// The file the operator creates once in the record's directory, holding a random id (for example a GUID). The id is
@@ -123,7 +123,9 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory, Acti
                 return true;
             }
 
-            foreach (FileInfo file in current.EnumerateFiles(RevocationEntry.NamePattern, SearchOption.TopDirectoryOnly))
+            // Every entry with the prefix, whatever it is (a directory, or a link to one, has an entry's name as much as a file
+            // does) and whatever the case of its name, so a name the reader can't use is reported on every system alike.
+            foreach (FileSystemInfo file in current.EnumerateFileSystemInfos(RevocationEntry.NamePattern, Listing))
             {
                 // The name first, before the file is touched: what it says is kept whatever happens to the file. A name
                 // that can't be read: whatever the file was meant to revoke is unknown, so no key is honoured until it is
@@ -146,9 +148,9 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory, Acti
                 {
                     inspecting?.Invoke(file);
 
-                    // A link could lead anywhere, and the gateway never writes one: it is never followed, and the record is
-                    // unavailable until it is replaced; its name is honoured meanwhile.
-                    if (ContinuationKeyRingRepository.ExposureOf(file) == FileExposure.Link)
+                    // A link of any kind could lead anywhere, and the gateway writes neither a link nor a directory: neither is
+                    // followed, and the record is unavailable until it is replaced; its name is honoured meanwhile.
+                    if (file.LinkTarget is not null)
                     {
                         Problem(
                             RevocationRecordStatus.Unavailable,
@@ -156,10 +158,18 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory, Acti
                         continue;
                     }
 
+                    if (file is not FileInfo entryFile)
+                    {
+                        Problem(
+                            RevocationRecordStatus.Unavailable,
+                            $"A revocation record entry ({file.Name}, in {Setting}) is a directory; keep real entries in the record's directory.");
+                        continue;
+                    }
+
                     // Entries hold only key ids and dates, so who can read them doesn't matter, and an SMB mount fixes every
                     // file's mode anyway; who can write them does.
                     writableByOthers |= !OperatingSystem.IsWindows() && (file.UnixFileMode & WritableByOthers) != 0;
-                    RevocationEntry? content = ReadContent(file);
+                    RevocationEntry? content = ReadContent(entryFile);
                     bool intact = named is not null && content is not null && string.Equals(content.FileName, file.Name, StringComparison.Ordinal);
                     if (fromName >= 0)
                     {
@@ -206,6 +216,15 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory, Acti
             Damaged = damaged,
         };
     }
+
+    // Top level only; every entry, hidden or not; names matched without regard to case on every system.
+    private static readonly EnumerationOptions Listing = new()
+    {
+        RecurseSubdirectories = false,
+        AttributesToSkip = 0,
+        MatchCasing = MatchCasing.CaseInsensitive,
+        IgnoreInaccessible = false,
+    };
 
     private static int Rank(RevocationRecordStatus status) => status switch
     {

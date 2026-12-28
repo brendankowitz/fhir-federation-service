@@ -1107,8 +1107,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
 
         RevocationEntry unreadable = RevocationEntry.ForKey(first, DateTimeOffset.UtcNow);
         string path = Path.Combine(ring.Record.Path, unreadable.FileName);
-        WriteEntry(ring.Record, unreadable);
-        Action giveBack = DenyReading(path);
+        Action giveBack = WriteUnreadable(path, unreadable.Content.ToArray());
         try
         {
             WriteEntry(ring.Record, RevocationEntry.ForKey(second, DateTimeOffset.UtcNow));
@@ -1466,6 +1465,22 @@ public sealed class ContinuationKeyRingRevocationRecordTests
 
     }
 
+    // Copilot on 2377008: every entry with the prefix is listed whatever the case of its name, so a name the reader can't use
+    // closes the gate on every system alike; before, Linux skipped it without a word.
+    [Fact]
+    public void EntryWhoseNameDiffersOnlyInCase_IsInvalid_OnEverySystem()
+    {
+        using var directory = new RecordDirectory();
+        RevocationEntry entry = RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow);
+        string upper = "REVOKED-" + entry.FileName["revoked-".Length..];
+        SharedFiles.WriteAllBytes(Path.Combine(directory.Path, upper), entry.Content.ToArray());
+
+        RevocationRecordReading reading = new ContinuationRevocationRecord(new DirectoryInfo(directory.Path)).Read();
+
+        reading.Status.ShouldBe(RevocationRecordStatus.Invalid);
+        reading.Problem.ShouldNotBeNull().ShouldContain(upper);
+    }
+
     // Round 5 (Juniper): independent of the order the file system lists entries in. Whichever file the read visits first fails
     // its inspection, and every other file is still read; the failing one is honoured from its name.
     [Fact]
@@ -1506,7 +1521,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         using var ring = new RingDirectory();
         int failing = 0;
         string? failingName = null;
-        void Inspecting(FileInfo file)
+        void Inspecting(FileSystemInfo file)
         {
             if (Volatile.Read(ref failing) == 1 && file.Name == failingName)
             {
