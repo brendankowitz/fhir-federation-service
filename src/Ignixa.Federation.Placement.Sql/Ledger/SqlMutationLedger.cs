@@ -349,47 +349,23 @@ internal sealed class SqlMutationLedger : IMutationLedger
             _keys.ProtectLock(PlacementLockClass.EvidenceHead, LedgerChain(facts)));
     }
 
-    private PlacementFrame LedgerFrame(LedgerReplayFacts facts) =>
-        PlacementFrame.Ledger(_federation, facts.StableCaller, facts.InteractionKind, facts.IdempotencyToken);
+    // The claim's derivations are Core's (ClaimEvidence), shared with the zero-SQL rebuild; these bind this store's
+    // federation and protector.
+    private PlacementFrame LedgerFrame(LedgerReplayFacts facts) => ClaimEvidence.LedgerFrame(_federation, facts);
 
-    // The claim's ledger chain: its record key names the chain, and its evidence head lock serializes the chain's head.
-    private PlacementFrame LedgerChain(LedgerReplayFacts facts) => PlacementFrame.Chain(EvidenceChainKind.Ledger, LedgerFrame(facts));
+    private PlacementFrame LedgerChain(LedgerReplayFacts facts) => ClaimEvidence.LedgerChain(LedgerFrame(facts));
 
     private string LedgerRecordKey(LedgerReplayFacts facts) => LedgerRecordKey(LedgerFrame(facts));
 
-    private string LedgerRecordKey(PlacementFrame ledgerFrame) => _keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Ledger, ledgerFrame));
+    private string LedgerRecordKey(PlacementFrame ledgerFrame) => ClaimEvidence.LedgerRecordKey(_keys, ledgerFrame);
 
-    // The claim-facts chain over the same ledger frame L derives from, so its record key fixes L (#118).
-    private PlacementFrame ClaimFactsChain(LedgerReplayFacts facts) => PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, LedgerFrame(facts));
+    private PlacementFrame ClaimFactsChain(LedgerReplayFacts facts) => ClaimEvidence.ClaimFactsChain(LedgerFrame(facts));
 
     private string ClaimFactsRecordKey(LedgerReplayFacts facts) => ClaimFactsRecordKey(LedgerFrame(facts));
 
-    private string ClaimFactsRecordKey(PlacementFrame ledgerFrame) => _keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, ledgerFrame));
+    private string ClaimFactsRecordKey(PlacementFrame ledgerFrame) => ClaimEvidence.ClaimFactsRecordKey(_keys, ledgerFrame);
 
-    /// <summary>The fact names of a <c>Claimed</c> record.</summary>
-    internal static class ClaimedFactNames
-    {
-        internal const string AdmissionId = "admissionId";
-        internal const string Fingerprint = "fingerprint";
-        internal const string CallerScopeHash = "callerScopeHash";
-        internal const string GrantDigest = "grantDigest";
-        internal const string InteractionKind = "interactionKind";
-
-        /// <summary>The SHA-256 of the claim facts' ciphertext (<see cref="UnitChanges.ClaimFactsHashFact"/>).</summary>
-        internal const string ClaimFactsHash = UnitChanges.ClaimFactsHashFact;
-    }
-
-    // The locks a claim writes under: the ledger-frame lock for L, the identity lock of every exact identity and the
-    // evidence head locks of its ledger chain and its claim-facts chain, from this store's federation and protector, never
-    // from the intent's own lists. The head locks put both chains' heads in the manifest's affected keys and pending
-    // membership.
-    private PlacementLockKey[] ClaimLocks(LedgerReplayFacts facts) =>
-    [
-        _keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)),
-        .. facts.Identities.Select(identity => _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
-        _keys.ProtectLock(PlacementLockClass.EvidenceHead, LedgerChain(facts)),
-        _keys.ProtectLock(PlacementLockClass.EvidenceHead, ClaimFactsChain(facts)),
-    ];
+    private PlacementLockKey[] ClaimLocks(LedgerReplayFacts facts) => ClaimEvidence.ClaimLocks(_federation, _keys, facts);
 
     // The claim's statements on its unit's connection and transaction, which it never commits or rolls back. Never
     // exposed, so no caller can write a claim into a unit's transaction without the unit knowing.

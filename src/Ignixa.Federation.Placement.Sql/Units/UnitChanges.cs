@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 
 namespace Ignixa.Federation.Placement.Sql.Units;
@@ -55,7 +56,7 @@ internal static class UnitChanges
     /// The fact a ledger <see cref="EvidenceTransitions.Claimed"/> record carries: the SHA-256 (lowercase hex) of the
     /// ciphertext of the claim's <see cref="EvidenceTransitions.ClaimFacts"/> record.
     /// </summary>
-    internal const string ClaimFactsHashFact = "claimFactsHash";
+    internal const string ClaimFactsHashFact = ClaimedFactNames.ClaimFactsHash;
 
     /// <summary>
     /// Checks, before the first append, that the bound drafts pair every ledger <see cref="EvidenceTransitions.ClaimFacts"/>
