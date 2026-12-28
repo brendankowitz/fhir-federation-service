@@ -175,8 +175,10 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     SqlTransaction ISqlUnitContext.Transaction => Usable()._transaction;
 
     /// <summary>
-    /// Records that a provider sharing this unit inserted or changed a catalog row, or reserved an identity, through it:
-    /// an effective change this slice cannot seal, so <see cref="CommitAsync"/> then refuses the unit.
+    /// Records an effective change a provider sharing this unit makes through it, a catalog row it inserts or changes or
+    /// an identity it reserves, that this slice cannot seal, so <see cref="CommitAsync"/> then refuses the unit. The
+    /// provider records it by the rules of <see cref="RecordChange"/>: after a locked read decides to write and before the
+    /// statement runs, or, for a write that can lose at execution, after its <c>OUTPUT</c> confirms the win.
     /// </summary>
     /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
     internal void RecordEffectiveChange()
