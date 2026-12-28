@@ -29,6 +29,12 @@ namespace Ignixa.Federation.Core.Ledger;
 /// identity count (<c>uint32</c>), then each identity's shard alias, type and id, in ordinal order. Decoding is strict:
 /// any other shape is refused.
 /// </para>
+/// <para>
+/// The image a claim's protected facts embed (#152) is the same encoding under the magic <c>ILRI</c> without the
+/// claim-facts hash, so a rebuild with no SQL restores these facts from the evidence and adds the hash it recomputes. The
+/// magic and version byte are the plaintext's version discriminator, separate from the evidence envelope's format
+/// version.
+/// </para>
 /// <para>Immutable and thread-safe. <see cref="ToString"/> reveals no fact.</para>
 /// </remarks>
 public sealed class LedgerReplayFacts
@@ -47,6 +53,7 @@ public sealed class LedgerReplayFacts
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly byte[] Magic = "ILRF"u8.ToArray();
+    private static readonly byte[] ImageMagic = "ILRI"u8.ToArray();
     private static readonly byte[] AssociatedDomain = "Ignixa.Federation/replayFacts/v1"u8.ToArray();
 
     /// <param name="stableCaller">The nonempty stable caller identity, as in the ledger frame.</param>
@@ -226,13 +233,29 @@ public sealed class LedgerReplayFacts
 
     /// <summary>Encodes the facts in format v1.</summary>
     /// <exception cref="InvalidOperationException">The facts carry no claim-facts hash yet.</exception>
-    internal byte[] Encode()
+    internal byte[] Encode() =>
+        EncodeAs(Magic, ClaimFactsHash ?? throw new InvalidOperationException("Replay facts are sealed only with the hash of their claim facts."));
+
+    /// <summary>
+    /// Encodes the image a claim's protected facts embed (#152): the facts in format v1 under the magic <c>ILRI</c>, without
+    /// the claim-facts hash, which hashes the payload the image is sealed in. Any hash these facts carry is left out.
+    /// </summary>
+    internal byte[] EncodeImage() => EncodeAs(ImageMagic, claimFactsHash: null);
+
+    /// <summary>Decodes format v1, strictly.</summary>
+    /// <exception cref="InvalidDataException">The bytes are not exactly one valid v1 encoding.</exception>
+    internal static LedgerReplayFacts Decode(ReadOnlySpan<byte> bytes) => DecodeAs(bytes, image: false);
+
+    /// <summary>Decodes an image (<see cref="EncodeImage"/>) strictly, to facts with no claim-facts hash.</summary>
+    /// <exception cref="InvalidDataException">The bytes are not exactly one valid v1 image.</exception>
+    internal static LedgerReplayFacts DecodeImage(ReadOnlySpan<byte> bytes) => DecodeAs(bytes, image: true);
+
+    // The sealed facts and the image share one field order; the image alone has no claim-facts hash field.
+    private byte[] EncodeAs(byte[] magic, string? claimFactsHash)
     {
-        string claimFactsHash = ClaimFactsHash
-            ?? throw new InvalidOperationException("Replay facts are sealed only with the hash of their claim facts.");
         var fields = new List<byte[]>(FieldsBeforeIdentities + (3 * Identities.Count))
         {
-            Magic,
+            magic,
             new[] { FormatVersion },
             StrictUtf8.GetBytes(StableCaller),
             StrictUtf8.GetBytes(InteractionKind),
@@ -240,11 +263,15 @@ public sealed class LedgerReplayFacts
             Encoding.ASCII.GetBytes(Fingerprint),
             Encoding.ASCII.GetBytes(CallerScopeHash),
             Encoding.ASCII.GetBytes(GrantDigest),
-            Encoding.ASCII.GetBytes(claimFactsHash),
-            AdmissionId.ToByteArray(bigEndian: true),
-            BigEndian((uint)Identities.Count),
         };
 
+        if (claimFactsHash is not null)
+        {
+            fields.Add(Encoding.ASCII.GetBytes(claimFactsHash));
+        }
+
+        fields.Add(AdmissionId.ToByteArray(bigEndian: true));
+        fields.Add(BigEndian((uint)Identities.Count));
         foreach (QualifiedIdentity identity in Identities
             .OrderBy(id => id.ShardAlias.Value, StringComparer.Ordinal)
             .ThenBy(id => id.Type.Value, StringComparer.Ordinal)
@@ -258,14 +285,12 @@ public sealed class LedgerReplayFacts
         return PlacementFraming.Frame([.. fields]);
     }
 
-    /// <summary>Decodes format v1, strictly.</summary>
-    /// <exception cref="InvalidDataException">The bytes are not exactly one valid v1 encoding.</exception>
-    internal static LedgerReplayFacts Decode(ReadOnlySpan<byte> bytes)
+    private static LedgerReplayFacts DecodeAs(ReadOnlySpan<byte> bytes, bool image)
     {
         var reader = new PlacementFraming.FieldReader(bytes, "Malformed ledger replay facts.");
-        if (!reader.Next().SequenceEqual(Magic) || !reader.Next().SequenceEqual([FormatVersion]))
+        if (!reader.Next().SequenceEqual(image ? ImageMagic : Magic) || !reader.Next().SequenceEqual([FormatVersion]))
         {
-            throw new InvalidDataException("Not ledger replay facts in format v1.");
+            throw new InvalidDataException(image ? "Not a ledger replay image in format v1." : "Not ledger replay facts in format v1.");
         }
 
         try
@@ -276,7 +301,7 @@ public sealed class LedgerReplayFacts
             string fingerprint = Ascii(reader.Next());
             string callerScopeHash = Ascii(reader.Next());
             string grantDigest = Ascii(reader.Next());
-            string claimFactsHash = Ascii(reader.Next());
+            string? claimFactsHash = image ? null : Ascii(reader.Next());
             ReadOnlySpan<byte> admission = reader.Next();
             ReadOnlySpan<byte> countField = reader.Next();
             if (admission.Length != 16 || countField.Length != sizeof(uint))
@@ -305,7 +330,7 @@ public sealed class LedgerReplayFacts
 
             // The canonical form is unique: anything that decodes but is not re-encoded byte for byte (identities out of
             // order, say) is not this format. The re-encoding is a second full plaintext: cleared whether or not it matches.
-            byte[] canonical = facts.Encode();
+            byte[] canonical = image ? facts.EncodeImage() : facts.Encode();
             try
             {
                 return canonical.AsSpan().SequenceEqual(bytes)
@@ -322,7 +347,6 @@ public sealed class LedgerReplayFacts
             throw new InvalidDataException("Malformed ledger replay facts.");
         }
     }
-
     /// <summary>
     /// The associated data sealed facts are bound to: the versioned domain, the ledger key L, the pinned target (shard
     /// alias, routing generation and placement epoch, which the store keeps in plain columns) and the key version.
