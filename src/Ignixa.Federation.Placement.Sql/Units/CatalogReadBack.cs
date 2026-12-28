@@ -24,10 +24,10 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// <para>
 /// <b>Locks.</b> It runs under F and K and before C, on the unit's transaction. Each table is read
 /// <c>WITH (READCOMMITTEDLOCK, FORCESEEK)</c>, never with <c>ROWLOCK</c>: every key is the table's whole primary key, so
-/// the plan seeks each row by key (the <c>VALUES</c> list outer, the table inner) and takes shared locks only on the rows
-/// the unit itself wrote, under its own K. An unhinted plan could scan a small table and wait on another unit's
-/// uncommitted rows while this unit holds its own exclusively, a deadlock between units with disjoint K. Lock escalation
-/// by another, large unit can still make it wait, up to the command timeout, which is then the 503. Batches of at most
+/// the plan seeks each row by key (the <c>VALUES</c> list outer, the table inner). An unhinted plan could scan a small
+/// table and wait on another unit's uncommitted rows while this unit holds its own exclusively, a deadlock between units
+/// with disjoint K. The seek avoids scanning unrelated rows; SQL Server chooses the lock granularity, so page or table
+/// locks, or lock escalation, can still make it wait, up to the command timeout, which is then a 503. Batches of at most
 /// <see cref="MaxKeysPerBatch"/> keys keep each request under SQL Server's 2,100-parameter limit; a unit has up to 8,192
 /// members, and K keeps every row still between batches.
 /// </para>

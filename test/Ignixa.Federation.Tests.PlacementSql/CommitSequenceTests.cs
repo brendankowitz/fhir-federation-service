@@ -575,11 +575,12 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     }
 
     // A3.3c-2b: the read-back must seek each key, never scan. A second connection holds an uncommitted, unrelated row in
-    // each catalog table. A unit reading back a few hundred keys against those nearly empty tables (where an unhinted plan
-    // favours a scan) must finish within a short command timeout: a scan would ask for a shared lock on the other
-    // transaction's row and wait, which shows up as a timeout. Nothing is stored under the keys, so the comparison is
-    // false; this test measures the read's access path, not the comparison. Observed red in CI without FORCESEEK (run
-    // 52283724541: an execution timeout in the read-back after 8.8 s): the unhinted plan scans and blocks.
+    // each catalog table. A unit reading back 400 keys (100 assignments, 200 identities, 100 pairs) against those nearly
+    // empty tables (where an unhinted plan favours a scan) must finish within a short command timeout: a scan would ask for
+    // a shared lock on the other transaction's row and wait, which shows up as a timeout. Nothing is stored under the keys,
+    // so the comparison is false; this test measures the read's access path, not the comparison. Observed red in CI
+    // without FORCESEEK (run 52283724541: an execution timeout in the read-back after 8.8 s): the unhinted plan scans and
+    // blocks. (The commit that added this test said 500 keys; it binds 400.)
     [Fact]
     public async Task TheReadBack_OfManyKeys_SeeksPastAnotherTransactionsUncommittedRows()
     {
@@ -631,7 +632,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             timer.Stop();
 
             matched.ShouldBeFalse("nothing is stored under the keys; the read itself is what is tested");
-            timer.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(5), "a seek never waits on another transaction's rows");
+            timer.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(5), "a seek does not scan the other transaction's unrelated rows");
         }
 
         await holding.RollbackAsync(Ct);
