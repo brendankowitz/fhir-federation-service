@@ -28,10 +28,13 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// <para>
 /// A value passes only when it is the string literal <c>'Closed'</c> (or <c>N'Closed'</c>), exactly, optionally in
 /// parentheses. Anything else is refused because the gate cannot resolve it: a variable or parameter, an expression,
-/// <c>DEFAULT</c>, a <c>SELECT *</c>, a <c>UNION</c>, <c>INSERT … EXEC</c>. So are writes the gate cannot see into: an
+/// <c>DEFAULT</c>, a <c>SELECT *</c>, a <c>UNION</c>, <c>INSERT … EXEC</c>, and any projection feeding <c>GateState</c>
+/// that holds a wildcard (<c>*</c> or <c>t.*</c>, in <c>INSERT … SELECT</c> or <c>OUTPUT … INTO</c>, a <c>MERGE</c>'s
+/// included), since its physical positions are not expanded column ordinals. So are writes the gate cannot see into: an
 /// <c>INSERT</c> or <c>OUTPUT … INTO</c> with no column list (except <c>DEFAULT VALUES</c>, whose defaults are checked),
-/// and dynamic SQL that is not a single literal (<c>EXEC (@s)</c>, a concatenation, <c>sp_executesql</c> of a variable,
-/// and the system procedures that run a string).
+/// dynamic SQL that is not a single literal (<c>EXEC (@s)</c>, a concatenation, <c>sp_executesql</c> of a variable,
+/// and the system procedures that run a string), and a procedure it cannot resolve to a schema-qualified name in this
+/// database (<c>EXEC @proc</c>, an unqualified name, or one with a database or server part).
 /// </para>
 /// <para>
 /// Known limits: a <c>GateState</c> renamed through a view, a common table expression's column list or a derived table's
@@ -73,6 +76,12 @@ internal static class GateStateLiteralGate
 
         private const string Unreadable = "the gate cannot see whether the string it runs writes GateState";
 
+        private const string Wildcard =
+            "a wildcard expands to columns the gate cannot count, so it cannot tell which value lands in GateState";
+
+        private const string Unresolved =
+            "the gate resolves only a schema-qualified procedure in this database, whose body a migration script defines";
+
         // System procedures that run a string or a prepared statement the gate cannot follow, by base name under any schema.
         private static readonly HashSet<string> StringRunners = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -100,6 +109,12 @@ internal static class GateStateLiteralGate
             if (node.IntoTableColumns.Count == 0)
             {
                 Refuse(node, "OUTPUT INTO with no column list", NoColumnList);
+                return;
+            }
+
+            if (GateStateIndexes(node.IntoTableColumns).Any() && node.SelectColumns.Any(column => column is SelectStarExpression))
+            {
+                Refuse(node, "OUTPUT INTO " + Column + " from a wildcard projection", Wildcard);
                 return;
             }
 
@@ -141,8 +156,10 @@ internal static class GateStateLiteralGate
             }
         }
 
-        // Dynamic SQL is followed when it is a single literal and refused otherwise; a call to any other procedure is
-        // allowed, since every migration-defined procedure's body is checked in its own script.
+        // Dynamic SQL is followed when it is a single literal and refused otherwise. A call to any other procedure is
+        // allowed only by a schema-qualified name in this database, since every migration-defined procedure's body is
+        // checked in its own script; a procedure named by a variable, an unqualified name (resolved by the caller's
+        // default schema) or another database's is refused, as is any executable form the gate does not recognise.
         public override void Visit(ExecuteSpecification node)
         {
             switch (node.ExecutableEntity)
@@ -150,7 +167,10 @@ internal static class GateStateLiteralGate
                 case ExecutableStringList list:
                     CheckLiteral(node, list.Strings is [StringLiteral literal] ? literal : null, "EXEC (…)");
                     break;
-                case ExecutableProcedureReference { ProcedureReference.ProcedureReference.Name.BaseIdentifier.Value: { } name } procedure:
+                case ExecutableProcedureReference { ProcedureReference.ProcedureVariable: not null }:
+                    Refuse(node, "EXEC of a procedure named by a variable", Unresolved);
+                    break;
+                case ExecutableProcedureReference { ProcedureReference.ProcedureReference.Name: { BaseIdentifier.Value: { } name } procedureName } procedure:
                     if (string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase))
                     {
                         ExecuteParameter? statement = procedure.Parameters.FirstOrDefault(parameter =>
@@ -162,7 +182,14 @@ internal static class GateStateLiteralGate
                     {
                         Refuse(node, "dynamic SQL through " + name, Unreadable);
                     }
+                    else if (procedureName.SchemaIdentifier is null || procedureName.DatabaseIdentifier is not null || procedureName.ServerIdentifier is not null)
+                    {
+                        Refuse(node, "EXEC of procedure " + string.Join('.', procedureName.Identifiers.Select(identifier => identifier.Value)), Unresolved);
+                    }
 
+                    break;
+                default:
+                    Refuse(node, "EXEC of " + node.ExecutableEntity?.GetType().Name, Unresolved);
                     break;
             }
         }
@@ -176,6 +203,14 @@ internal static class GateStateLiteralGate
                     Refuse(node, label + " with no column list", NoColumnList);
                 }
 
+                return;
+            }
+
+            if (GateStateIndexes(columns).Any()
+                && source is SelectInsertSource { Select: QuerySpecification projection }
+                && projection.SelectElements.Any(element => element is SelectStarExpression))
+            {
+                Refuse(node, label + " into " + Column + " from a wildcard projection", Wildcard);
                 return;
             }
 
