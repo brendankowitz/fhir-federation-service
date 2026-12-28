@@ -155,6 +155,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// <summary>Gets what happened to COMMIT; <see cref="SqlUnitCommit.NotSent"/> until <see cref="CommitAsync"/> decides.</summary>
     internal SqlUnitCommit Commit { get; private set; }
 
+    /// <summary>
+    /// Whether <paramref name="units"/> is the instance that opened this unit: a store must take only its own units, and
+    /// a unit another instance opened (another database, with the same activation and key) is foreign by reference.
+    /// </summary>
+    /// <param name="units">The candidate opener.</param>
+    /// <returns><see langword="true"/> when <paramref name="units"/> opened this unit.</returns>
+    internal bool OpenedBy(SqlPlacementUnits units) => ReferenceEquals(_units, units);
+
     /// <inheritdoc/>
     SqlConnection ISqlUnitContext.Connection => Usable()._connection;
 
@@ -172,11 +180,20 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _hasEffectiveChange = true;
     }
 
+    /// <summary>Gets the changes registered so far, in order; a provider builds its drafts from its own.</summary>
+    internal IReadOnlyList<UnitChange> Changes => _changes;
+
     /// <summary>
-    /// Registers a sealable effective change a provider made through the unit, once its write is known to have won.
-    /// <see cref="CommitAsync"/> matches the caller's drafts one to one, in order, against the registered changes. The
-    /// unit must hold the change's evidence head lock; a provider requires it with its other locks before writing.
+    /// Registers a sealable effective change a provider makes through the unit. <see cref="CommitAsync"/> matches the
+    /// caller's drafts one to one, in order, against the registered changes. The unit must hold the change's evidence
+    /// head lock; a provider requires it with its other locks before writing.
     /// </summary>
+    /// <remarks>
+    /// When a provider records depends on where its write can lose. A write decided under the held locks records after its
+    /// locked read decides to write and before the statement runs. A compare-and-set that can lose at execution records
+    /// only after its <c>OUTPUT</c> confirms the win. Either way a decided loss records nothing, and any failure after
+    /// recording dooms the unit.
+    /// </remarks>
     /// <param name="change">The change, with the facts and head lock the provider derived.</param>
     /// <exception cref="ArgumentException">The change's head lock is not an evidence head lock.</exception>
     /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold the head lock; the unit is doomed.</exception>
@@ -193,6 +210,15 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         RequireLocks([change.HeadLock]);
         _changes.Add(change);
     }
+
+    /// <summary>
+    /// Checks that the unit can still run a provider's operation: open, with its transaction not ended underneath it, and
+    /// then with no unsettled predecessor on its keys. A provider calls it first, outside the scope in which its own
+    /// failures doom the unit, so these refusals leave the unit as it is.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The unit is no longer usable: doomed, committing, finished or disposed.</exception>
+    /// <exception cref="PlacementSettlementRequiredException">The unit is usable, and a predecessor attempt on a locked key is unsettled.</exception>
+    internal void RequireUsable() => _ = Usable();
 
     /// <summary>Asks for the settlement of the unsettled attempt the unit found on one of its keys when it opened, if any.</summary>
     /// <exception cref="PlacementSettlementRequiredException">A predecessor attempt on a locked key is unsettled.</exception>
@@ -297,6 +323,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw;
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        // Each Claimed must name the ciphertext of the ClaimFacts record before it. Both come from the provider, so a
+        // disagreement is the unit's fault: 503, nothing appended.
+        if (!UnitChanges.ClaimFactsAgree(bound))
         {
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
@@ -462,7 +496,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
 
         var manifest = new EvidenceManifest(
-            attemptId, ActivationId, bound[0].Facts[UnitChanges.UnitBindingFact], members, Locks.Keys, [.. dependencies.Values]);
+            attemptId, ActivationId, bound[0].Facts[UnitChanges.UnitBindingFact], members, Locks.Keys, EvidenceManifest.CanonicalDependencyOrder(dependencies.Values));
         ManifestReceipt manifestReceipt = await _units.BoundedAsync(token => writer.AppendManifestAsync(manifest, token), cancellationToken).ConfigureAwait(false);
 
         // As for records: the receipt must be the one the store reads back for this attempt's durable manifest.
@@ -626,7 +660,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
         try
         {
-            await using var state = new SqlCommand("SELECT XACT_STATE();", _connection, _transaction);
+            await using var state = new SqlCommand("SELECT XACT_STATE();", _connection, _transaction) { CommandTimeout = _units.CommandTimeoutSeconds };
             return Convert.ToInt32(await state.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) == 1;
         }
         catch (Exception failure) when (failure is SqlException or InvalidOperationException)

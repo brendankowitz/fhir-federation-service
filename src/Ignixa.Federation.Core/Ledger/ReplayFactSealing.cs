@@ -59,6 +59,9 @@ public sealed class ReplayFactSealing
     /// <summary>The default block size.</summary>
     public const int DefaultBlockSize = 1024;
 
+    /// <summary>The default deadline of one refill, whatever its takers wait for.</summary>
+    public static readonly TimeSpan DefaultRefillTimeout = TimeSpan.FromSeconds(30);
+
     /// <summary>
     /// The largest block size: the most one refill reserves. It does not bound what a crash loses, which is every unused
     /// count this process holds, in memory and in outstanding allotments (see the remarks).
@@ -83,6 +86,7 @@ public sealed class ReplayFactSealing
     private readonly IReplayFactProtector _protector;
     private readonly IEncryptionCounter _counter;
     private readonly int _blockSize;
+    private readonly TimeSpan _refillTimeout;
     private readonly ConcurrentDictionary<int, Pool> _pools = new();
 
     // The reserved count this sealer last saw for each key version it refilled.
@@ -98,13 +102,18 @@ public sealed class ReplayFactSealing
     /// <param name="counter">The durable encryption counter.</param>
     /// <param name="blockSize">How many counts one refill reserves, <see cref="MinBlockSize"/> to <see cref="MaxBlockSize"/>.</param>
     /// <exception cref="ArgumentNullException">A dependency is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="blockSize"/> is outside its bound.</exception>
-    public ReplayFactSealing(IReplayFactProtector protector, IEncryptionCounter counter, int blockSize = DefaultBlockSize)
+    /// <param name="refillTimeout">
+    /// The deadline of one refill, <see cref="DefaultRefillTimeout"/> when omitted: past it the refill fails (503), its
+    /// reservation counts as used whenever it answers and never enters memory, and a later taker starts a fresh refill.
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="blockSize"/> is outside its bound, or <paramref name="refillTimeout"/> is not positive or is longer than <see cref="PlacementTimeouts.Max"/>.</exception>
+    public ReplayFactSealing(IReplayFactProtector protector, IEncryptionCounter counter, int blockSize = DefaultBlockSize, TimeSpan? refillTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(protector);
         ArgumentNullException.ThrowIfNull(counter);
         ArgumentOutOfRangeException.ThrowIfLessThan(blockSize, MinBlockSize);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(blockSize, MaxBlockSize);
+        _refillTimeout = PlacementTimeouts.Require(refillTimeout ?? DefaultRefillTimeout, nameof(refillTimeout));
         _protector = protector;
         _counter = counter;
         _blockSize = blockSize;
@@ -208,20 +217,55 @@ public sealed class ReplayFactSealing
         try
         {
             EncryptionReservation reservation;
+            bool late;
+            Task<EncryptionReservation>? reserve = null;
+
+            // Not a taker's token: one taker's cancellation must not fail the refill the others wait on. The refill has its
+            // own deadline instead, which it also gives the counter; it is disposed once the reservation has answered.
+#pragma warning disable CA2000 // disposed by DisposeWhenAnswered, once the reservation has answered
+            var deadline = new CancellationTokenSource(_refillTimeout);
+#pragma warning restore CA2000
             try
             {
-                // Not the taker's token: one taker's cancellation must not fail the refill the others wait on.
-                reservation = await _counter.ReserveAsync(keyVersion, _blockSize, CancellationToken.None).ConfigureAwait(false);
+                // The deadline runs from before the call, so a counter that blocks before returning its task (breaking
+                // IEncryptionCounter's contract) spends the deadline rather than restarting it.
+                reserve = _counter.ReserveAsync(keyVersion, _blockSize, deadline.Token);
+                reservation = await reserve.WaitAsync(deadline.Token).ConfigureAwait(false);
+
+                // Sampled after the await resumes, not when the grant completed: a grant that completed just before the
+                // deadline can still read as late if its continuation is delayed, and one that completed after it as on
+                // time if the deadline's timer is delayed. Both are safe: every grant is durably counted, so crediting it
+                // or refusing it (counted, nothing credited) never reuses a count.
+                late = deadline.IsCancellationRequested;
             }
             catch (Exception failure) when (failure is not OutOfMemoryException)
             {
-                // Uncertain or failed: the block may be counted, so it is used. Nothing is added.
+                // Uncertain or failed, a timeout included: the block may be counted, so it is used. Nothing is added, and
+                // whatever a late reservation answers is observed and dropped, never credited.
+                Abandon(reserve);
                 Refuse(keyVersion, "unavailable");
                 throw new PlacementUnavailableException();
+            }
+            finally
+            {
+                DisposeWhenAnswered(reserve, deadline);
             }
 
             switch (reservation.Status)
             {
+                case EncryptionReservationStatus.Granted when late:
+                    // A grant completed after the deadline fired (from a counter that blocked before returning its task):
+                    // the block stays counted, as every grant is, and nothing is credited. The deadline is a timer, so under
+                    // load it can fire later than its nominal time, and a grant completing before it fires is credited;
+                    // that is safe, since every grant is durably counted. Refusing a grant once the deadline has fired
+                    // bounds how long one refill can affect its takers.
+                    lock (pool)
+                    {
+                        Observe(keyVersion, reservation.Count);
+                    }
+
+                    Refuse(keyVersion, "unavailable");
+                    throw new PlacementUnavailableException();
                 case EncryptionReservationStatus.Granted:
                     // The count seen and the pool move together, so no taker sees the new count without its block.
                     lock (pool)
@@ -288,6 +332,21 @@ public sealed class ReplayFactSealing
 
         return new Pool();
     });
+
+    // A reservation the refill gave up on: its outcome, whenever it comes, is observed and dropped.
+    private static void Abandon(Task<EncryptionReservation>? reserve) =>
+        reserve?.ContinueWith(static answered => _ = answered.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    private static void DisposeWhenAnswered(Task<EncryptionReservation>? reserve, CancellationTokenSource deadline)
+    {
+        if (reserve is null || reserve.IsCompleted)
+        {
+            deadline.Dispose();
+            return;
+        }
+
+        reserve.ContinueWith(static (_, source) => ((CancellationTokenSource)source!).Dispose(), deadline, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
 
     private void Observe(int keyVersion, long reserved) =>
         _reserved.AddOrUpdate(keyVersion, reserved, (_, seen) => Math.Max(seen, reserved));

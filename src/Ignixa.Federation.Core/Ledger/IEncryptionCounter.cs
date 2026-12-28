@@ -9,6 +9,12 @@ namespace Ignixa.Federation.Core.Ledger;
 /// A reservation is atomic across hosts and never takes the count past <see cref="ReplayFactSealing.Limit"/>; the count
 /// never decreases. It runs outside every placement unit and lock. An outcome it cannot confirm (a timeout, a lost reply)
 /// throws: the caller treats the block as used and never hands it out.
+/// <para>
+/// <see cref="ReserveAsync"/> returns its task promptly and never blocks before its first await: no synchronous I/O, lock
+/// wait or retry delay before the task is returned. The refill bounds a reservation by its deadline, which runs from
+/// before the call; a call that blocks before returning its task is outside what the deadline can abandon, and a grant it
+/// completes after the deadline is refused (the block stays counted and nothing is credited).
+/// </para>
 /// </remarks>
 public interface IEncryptionCounter
 {

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
@@ -42,6 +43,22 @@ public sealed class DurableEvidenceStoreTests
 
         adopted.ShouldBe(original);
         (await store.ReadRecordAsync(adopted, Ct)).Utc.ShouldBe(DateTimeOffset.UnixEpoch);
+    }
+
+    // #118 follow-up: as production's writer does, a ledger record adopts only when it and the stored one
+    // both carry the common ledger facts (fingerprint, caller scope, grant digest, interaction kind): an identical
+    // retry missing any of them is refused, never adopted.
+    [Theory]
+    [InlineData("fingerprint")]
+    [InlineData("callerScopeHash")]
+    [InlineData("grantDigest")]
+    [InlineData("interactionKind")]
+    public async Task ALedgerRecordMissingACommonFact_IsNeverAdopted(string missing)
+    {
+        var store = new DurableEvidenceStore();
+        await store.AppendAsync(Record(DateTimeOffset.UnixEpoch, without: missing), Ct);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendAsync(Record(DateTimeOffset.UnixEpoch.AddMinutes(5), without: missing), Ct));
     }
 
     [Fact]
@@ -103,13 +120,11 @@ public sealed class DurableEvidenceStoreTests
         await Should.ThrowAsync<PlacementUnavailableException>(() => store.GetManifestAsync(Attempt, Ct));
     }
 
-    // The seal's bytes carry the time it was written. A retry after a lost response, at a later time, adopts the original
-    // seal (its bytes, time and receipt) because it binds the same attempt, manifest and mapping.
+    // A seal holds no time, so a retry after a lost response writes the same bytes and adopts the original receipt.
     [Fact]
-    public async Task ALostSealResponse_IsAdopted_WithTheOriginalTime_NotDuplicated()
+    public async Task ALostSealResponse_IsAdopted_NotDuplicated()
     {
-        var clock = new ManualClock(DateTimeOffset.UnixEpoch);
-        var store = new DurableEvidenceStore(clock);
+        var store = new DurableEvidenceStore();
         EvidenceManifest manifest = await ManifestAsync(store);
         ManifestReceipt manifestReceipt = await store.AppendManifestAsync(manifest, Ct);
         var seal = new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(Activation));
@@ -117,16 +132,111 @@ public sealed class DurableEvidenceStoreTests
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendSealAsync(seal, Ct));
         SealReceipt original = (await store.VerifySealAsync(Attempt, Ct)).ShouldNotBeNull();
-        clock.Now = DateTimeOffset.UnixEpoch.AddMinutes(3);
+        byte[] originalBytes = store.SealBytes(Attempt).ShouldNotBeNull();
         SealReceipt adopted = await store.AppendSealAsync(seal, Ct);
 
         adopted.ShouldBe(original);
-        store.SealedUtc(Attempt).ShouldBe(DateTimeOffset.UnixEpoch);
+        original.ContentHash.ShouldBe(Convert.ToHexStringLower(SHA256.HashData(seal.Encode())));
+        store.SealBytes(Attempt).ShouldBe(originalBytes);
         store.Count(DurableEvidenceStore.Boundary.Seal).ShouldBe(1);
+        store.Writes(DurableEvidenceStore.Boundary.Seal).ShouldBe(1, "the retry adopted; it wrote nothing");
         (await store.VerifySealAsync(Guid.NewGuid(), Ct)).ShouldBeNull();
     }
 
-    private static EvidenceRecord Record(DateTimeOffset utc, long epoch = 7) =>
+    // A seal verifies against the manifest it names; once that manifest is gone or holds other bytes, the seal is
+    // invalid evidence, which fails closed and is never absence.
+    [Theory]
+    [InlineData("lost")]
+    [InlineData("altered")]
+    public async Task ASealWhoseManifestNoLongerVerifies_FailsClosed(string damage)
+    {
+        var store = new DurableEvidenceStore();
+        EvidenceManifest manifest = await ManifestAsync(store);
+        ManifestReceipt manifestReceipt = await store.AppendManifestAsync(manifest, Ct);
+        await store.AppendSealAsync(new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(Activation)), Ct);
+
+        if (damage == "lost")
+        {
+            store.LoseManifest(Attempt);
+        }
+        else
+        {
+            // The replacement manifest still verifies under its own bytes, so only the seal's stored manifest hash refuses it.
+            store.AlterManifestHash(Attempt);
+            (await store.GetManifestAsync(Attempt, Ct)).ShouldNotBeNull().Receipt.ShouldNotBe(manifestReceipt);
+        }
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.VerifySealAsync(Attempt, Ct));
+    }
+
+    // #118: a ClaimFacts record adopts only the frozen bytes. A stored blob that is not the candidate's payload (a reseal
+    // of the same facts included) is refused; a lost response with the frozen bytes adopts and keeps the original.
+    [Fact]
+    public async Task AClaimFactsBlobThatIsNotTheFrozenPayload_IsRefused()
+    {
+        var store = new DurableEvidenceStore();
+        await store.AppendAsync(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3)), Ct);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => store.AppendAsync(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 4)), Ct));
+    }
+
+    [Fact]
+    public async Task ALostClaimFactsResponse_WithTheFrozenBytes_AdoptsAndKeepsTheOriginal()
+    {
+        var store = new DurableEvidenceStore();
+        store.FailNext(DurableEvidenceStore.Boundary.Record, DurableEvidenceStore.Fault.LoseResponse);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendAsync(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3)), Ct));
+
+        EvidenceReceipt adopted = await store.AppendAsync(ClaimFactsRecord(DateTimeOffset.UnixEpoch.AddMinutes(5), Payload(1, 2, 3)), Ct);
+
+        EvidenceRecord stored = await store.ReadRecordAsync(adopted, Ct);
+        stored.Utc.ShouldBe(DateTimeOffset.UnixEpoch, "the original bytes and time are kept");
+        stored.Payload.ShouldBe(Payload(1, 2, 3));
+        store.Count(DurableEvidenceStore.Boundary.Record).ShouldBe(1);
+    }
+
+    private static EvidenceRecord ClaimFactsRecord(DateTimeOffset utc, ProtectedPayload payload) =>
+        new(
+            new EvidenceDraft(
+                EvidenceStream.Ledger, RecordKey, EvidenceTransitions.ClaimFacts, new Target(ShardAlias.Parse("k7q2"), 3, 7), Activation, 1, utc,
+                LedgerFacts(), payload),
+            Attempt,
+            new string('0', 64));
+
+    // The common facts every ledger record carries (IEvidenceWriter: a missing or different one never adopts), plus the
+    // unit binding.
+    private static Dictionary<string, string> LedgerFacts(string? without = null)
+    {
+        var facts = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["unitBinding"] = new string('a', 64),
+            ["fingerprint"] = new string('b', 64),
+            ["callerScopeHash"] = new string('c', 64),
+            ["grantDigest"] = new string('d', 64),
+            ["interactionKind"] = "update",
+        };
+        if (without is not null)
+        {
+            facts.Remove(without);
+        }
+
+        return facts;
+    }
+
+    // A payload over fixed ciphertext bytes, under key version 1.
+    private static ProtectedPayload Payload(params byte[] ciphertext) => ProtectedPayload.Seal(new FixedCiphertext(ciphertext), 1, new byte[ciphertext.Length], []);
+
+    private sealed class FixedCiphertext(byte[] ciphertext) : Ignixa.Federation.Core.Ledger.IReplayFactProtector
+    {
+        public int CurrentKeyVersion => 1;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => [.. ciphertext];
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw new NotSupportedException();
+    }
+
+    private static EvidenceRecord Record(DateTimeOffset utc, long epoch = 7, string? without = null) =>
         new EvidenceDraft(
             EvidenceStream.Ledger,
             RecordKey,
@@ -135,19 +245,12 @@ public sealed class DurableEvidenceStoreTests
             Activation,
             1,
             utc,
-            new Dictionary<string, string> { ["unitBinding"] = new string('a', 64) }).Bind(Attempt, predecessor: null);
+            LedgerFacts(without)).Bind(Attempt, predecessor: null);
 
     private static async Task<EvidenceManifest> ManifestAsync(DurableEvidenceStore store)
     {
         EvidenceReceipt member = await store.AppendAsync(Record(DateTimeOffset.UnixEpoch), Ct);
         PlacementLockKey key = PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Ledger, new string('4', 64), "federation-key-1");
         return new EvidenceManifest(Attempt, Activation, new string('a', 64), [new ManifestMember(member, predecessor: null)], [key], []);
-    }
-
-    private sealed class ManualClock(DateTimeOffset now) : TimeProvider
-    {
-        public DateTimeOffset Now { get; set; } = now;
-
-        public override DateTimeOffset GetUtcNow() => Now;
     }
 }

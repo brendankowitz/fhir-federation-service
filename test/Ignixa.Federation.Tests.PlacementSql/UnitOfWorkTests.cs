@@ -102,7 +102,32 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
     }
 
-    public static TheoryData<string> FenceFaults => ["another expected database", "stored name in another case", "stored name with a trailing space", "another activation", "a closed gate", "no activation row", "another stored key lineage", "a lock set from another lineage", "delayed durability forced"];
+    internal const string LockSetFromAnotherLineage = "a lock set from another lineage";
+
+    internal static readonly string[] FenceFaultNames = ["another expected database", "stored name in another case", "stored name with a trailing space", "another activation", "a closed gate", "no activation row", "another stored key lineage", LockSetFromAnotherLineage, "delayed durability forced"];
+
+    public static TheoryData<string> FenceFaults => [.. FenceFaultNames];
+
+    /// <summary>
+    /// Applies <paramref name="fault"/> if it lives in the database or in the database name a unit expects, and returns
+    /// that name. <see cref="LockSetFromAnotherLineage"/> lives in the caller's lock set, so it changes nothing here.
+    /// </summary>
+    internal static async Task<string> BreakFenceAsync(TestDatabase db, string fault)
+    {
+        switch (fault)
+        {
+            case "another expected database": return db.Name + "x";
+            case "stored name in another case": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = UPPER([DatabaseName]);"); break;
+            case "stored name with a trailing space": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = [DatabaseName] + N' ';"); break;
+            case "another activation": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [ActivationId] = NEWID();"); break;
+            case "a closed gate": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [GateState] = 'Closed';"); break;
+            case "no activation row": await db.ExecuteAsync("DELETE FROM [unit].[Activation];"); break;
+            case "another stored key lineage": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [KeyId] = 'federation-key-2';"); break;
+            case "delayed durability forced": await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = FORCED;"); break;
+        }
+
+        return db.Name;
+    }
 
     /// <summary>
     /// F is verified before any K lock and before the body: with a K key held elsewhere and a five-minute lock timeout, a
@@ -115,20 +140,10 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     {
         await using TestDatabase db = await ActivatedAsync();
         PlacementLockKey key = Key(PlacementLockClass.Ledger, '1');
-        string expectedDatabase = db.Name;
-        PlacementLockSet locks = Set(key);
-        switch (fault)
-        {
-            case "another expected database": expectedDatabase = db.Name + "x"; break;
-            case "stored name in another case": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = UPPER([DatabaseName]);"); break;
-            case "stored name with a trailing space": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = [DatabaseName] + N' ';"); break;
-            case "another activation": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [ActivationId] = NEWID();"); break;
-            case "a closed gate": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [GateState] = 'Closed';"); break;
-            case "no activation row": await db.ExecuteAsync("DELETE FROM [unit].[Activation];"); break;
-            case "another stored key lineage": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [KeyId] = 'federation-key-2';"); break;
-            case "a lock set from another lineage": locks = PlacementLockSet.Create([PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Ledger, new string('1', 64), "federation-key-2")]); break;
-            case "delayed durability forced": await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = FORCED;"); break;
-        }
+        string expectedDatabase = await BreakFenceAsync(db, fault);
+        PlacementLockSet locks = fault == LockSetFromAnotherLineage
+            ? PlacementLockSet.Create([PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Ledger, new string('1', 64), "federation-key-2")])
+            : Set(key);
 
         await using AppLockSession holder = await AppLockSession.OpenAsync(db);
         (await holder.TakeAsync(key.LockName, TimeSpan.Zero)).ShouldBeGreaterThanOrEqualTo(0);

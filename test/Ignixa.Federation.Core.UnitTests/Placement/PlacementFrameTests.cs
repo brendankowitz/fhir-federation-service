@@ -157,6 +157,23 @@ public sealed class PlacementFrameTests
         }
     }
 
+    // The claim-facts chain (#118) is a ledger-stream chain of its own over the same ledger frame: framed as stream
+    // "ledger", chain kind "claimFacts", then the ledger frame, so its record key and head lock differ from the ledger
+    // chain's for the same L.
+    [Fact]
+    public void Chain_ClaimFacts_FramesTheLedgerStreamAndItsOwnKindOverTheLedgerFrame()
+    {
+        PlacementFrame ledger = PlacementFrame.Ledger("f", "c", "update", Token);
+
+        PlacementFrame claimFacts = PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, ledger);
+
+        claimFacts.Kind.ShouldBe(PlacementFrameKind.Chain);
+        claimFacts.Bytes.ToArray().ShouldBe(PlacementFraming.Frame("ledger"u8.ToArray(), "claimFacts"u8.ToArray(), ledger.Bytes.ToArray()));
+        claimFacts.ShouldNotBe(PlacementFrame.Chain(EvidenceChainKind.Ledger, ledger));
+        Should.Throw<ArgumentException>(() => PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, PlacementFrame.Exact(Identity("a1", "Patient", "abc"))))
+            .ParamName.ShouldBe("subject");
+    }
+
     [Fact]
     public void Chain_RefusesANullSubjectOrUndefinedKind()
     {

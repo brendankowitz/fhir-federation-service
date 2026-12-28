@@ -52,6 +52,52 @@ internal static class UnitChanges
     internal const string UnitBindingFact = "unitBinding";
 
     /// <summary>
+    /// The fact a ledger <see cref="EvidenceTransitions.Claimed"/> record carries: the SHA-256 (lowercase hex) of the
+    /// ciphertext of the claim's <see cref="EvidenceTransitions.ClaimFacts"/> record.
+    /// </summary>
+    internal const string ClaimFactsHashFact = "claimFactsHash";
+
+    /// <summary>
+    /// Checks, before the first append, that the bound drafts pair every ledger <see cref="EvidenceTransitions.ClaimFacts"/>
+    /// record with the <see cref="EvidenceTransitions.Claimed"/> record that follows it, the k-th with the k-th, and that
+    /// each <c>Claimed</c>'s <see cref="ClaimFactsHashFact"/> is its <c>ClaimFacts</c> payload's ciphertext hash. A unit
+    /// with neither passes. The facts come from the provider, so a disagreement is the unit's fault, not the caller's.
+    /// </summary>
+    public static bool ClaimFactsAgree(IReadOnlyList<EvidenceDraft> drafts)
+    {
+        ArgumentNullException.ThrowIfNull(drafts);
+        var pending = new Queue<string>();
+        foreach (EvidenceDraft draft in drafts)
+        {
+            if (draft.Stream != EvidenceStream.Ledger)
+            {
+                continue;
+            }
+
+            if (draft.Transition == EvidenceTransitions.ClaimFacts)
+            {
+                if (draft.Payload is null)
+                {
+                    return false;
+                }
+
+                pending.Enqueue(draft.Payload.ComputeCiphertextHash());
+            }
+            else if (draft.Transition == EvidenceTransitions.Claimed)
+            {
+                if (!pending.TryDequeue(out string? expected)
+                    || !draft.Facts.TryGetValue(ClaimFactsHashFact, out string? named)
+                    || !string.Equals(expected, named, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return pending.Count == 0;
+    }
+
+    /// <summary>
     /// Matches <paramref name="drafts"/> one to one, in order, to <paramref name="changes"/> and returns them with their
     /// derived facts: the provider's facts and the unit binding. A supplied fact must be one of those and equal to it;
     /// an omitted one is filled. The unit binding is computed from the drafts' logical positions. A draft's payload must
@@ -59,7 +105,8 @@ internal static class UnitChanges
     /// </summary>
     /// <exception cref="ArgumentException">
     /// The lists differ in length, a draft's stream, key, sequence, transition, target, activation or payload differs
-    /// from its change, or a supplied fact is unknown or conflicts.
+    /// from its change, a supplied fact is unknown or conflicts, or there are more than
+    /// <see cref="EvidenceManifest.MaxMembers"/> (8,192) changes, the most one manifest holds.
     /// </exception>
     public static EvidenceDraft[] Bind(IReadOnlyList<UnitChange> changes, IReadOnlyList<EvidenceDraft> drafts, Guid activationId)
     {

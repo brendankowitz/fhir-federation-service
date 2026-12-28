@@ -231,6 +231,44 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `FederationLedgerEncryptionRefused` pages on; every refusal reason now starts at 0 per key version (#131).
   `ReplayFactSealing` refuses a take its last-seen capacity cannot cover before any refill, and a taker whose refill
   failed takes an allotment returned meanwhile.
+- **Placement SQL: the catalog schema and `SqlPlacementCatalog` (vNext A3.3b; not wired into the host).** The new
+  migration `placement/0002_catalog` creates `[placement].[Assignment]`, `[Identity]`, `[CreatePair]` and
+  `[CatalogCounter]`, and inserts the counter's one seed row; the embedded schema manifest is regenerated for it.
+  `SqlPlacementCatalog` implements `IPlacementCatalog`. It reads standalone (shared F, one snapshot per statement, no lock
+  hint) or enlisted in a unit (latest-committed), and claims, reserves a create pair or transitions an identity only
+  enlisted. Each write is decided from its locked read and confirmed by the keys its `OUTPUT` returns, never a row
+  count, and any failure after the decision dooms the unit. Every read checks pending membership on each key it
+  decides on, found or not, and asks for an unsealed attempt's settlement rather than return its rows. The runtime
+  identity needs `SELECT` and `INSERT` on `Assignment`, `Identity` and `CreatePair` and `UPDATE ([State])` on
+  `Identity`. `[placement].[CatalogCounter]`: runtime: SELECT only; it advances the counter through EXECUTE on the
+  catalog advance procedure, added in A3.3c. Catalog commits stay refused (C1): a unit with an effective catalog change
+  rolls back at commit with a payload-free 503 until A3.3c allocates the catalog version range its seal needs. See
+  [placement-sql](docs/vnext/placement-sql.md).
+- **Core ledger: protected claim facts for update and delete claims (part of #118).** `ClaimFacts` (public) holds what a
+  claim froze beyond its replay facts: the identity map, each entry's pinned target and each entry's expectation, sealed
+  once per attempt as the payload of the claim's `ClaimFacts` evidence record, under associated data that excludes the
+  record's time and fact strings. `LedgerIntent.Create` takes them, `LedgerReplayFacts` carries `ClaimFactsHash`, and a
+  restored `LedgerRecord` exposes them. A claim spends two counted encryptions per body run, appends `ClaimFacts` before
+  `Claimed`, and a read requires the stored ciphertext's hash to match both `Claimed` and the replay facts, or it is 503.
+  Creates stay refused before any encryption. `ReplayFactSealing` takes a `refillTimeout`: the shared refill's own deadline.
+  Every ledger read feeding a replay is `READCOMMITTEDLOCK`, so a claim in flight is waited for (bounded by the command
+  timeout, then 503), never read as absent, and the ledger refuses `Command Timeout=0`. The ledger's read connection
+  never enlists and is closed before any evidence read. A read requires the Claimed record's admission, fingerprint,
+  caller scope, grant digest, interaction kind and target, and the ClaimFacts record's target, to match the replay facts
+  and the row; any difference is 503. A claim cannot yet be rebuilt from sealed evidence alone if SQL is lost (#152).
+  `SqlMutationLedger` takes an `evidenceTimeout` (default 30 s) bounding each evidence read once the store returns its
+  task (`IEvidenceWriter` implementations must return promptly, never block first); an abandoned read is observed. Only
+  the caller's cancellation is cancellation, anything else (a protector cancelling itself included) is 503. `ClaimFacts`
+  lists are read-only. The identity map is capped at 1,000 elements in total, references included; dispatch must refuse
+  a larger request with a client error. Replay-fact sealing and opening clear the final encoded buffer, the opened
+  buffer and the canonical check's re-encoding; the per-field arrays and the decoded values are not cleared.
+  `PlacementTimeouts` (Core, public) is the one bound on the lock, evidence and refill timeouts (more than zero, at most
+  ten minutes), checked at construction: the units' lock and evidence timeouts, the ledger's evidence timeout and the
+  refill timeout. The refill's deadline runs from before the counter call, and a grant completing after it is refused
+  with its block counted. The ledger's claim and read and the encryption counter map their failures alike: the caller's
+  cancellation propagates, any other cancellation and SqlClient's failures are 503 (SqlClient's at
+  `PlacementSqlBoundary`), anything else passes through. A decoded claim-facts list count above 1,000 is refused before
+  its items are parsed.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
@@ -371,6 +409,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Changed
 
+- **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
+  caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
+  own configured federation and key protector, as a claim does. `SqlMutationLedger` now takes the `SqlPlacementUnits` it
+  reads through (instead of a connection string): a read opens through their one open-and-fence path, so it holds F with
+  every check F makes (a wrong activation or database, a closed gate or a missing activation row is 503 with nothing
+  read), then takes that lock shared, in a short read transaction released before any evidence read, so a replay waits
+  for a claim in flight instead of reading it as absent. Each wait is bounded by the units' lock timeout and ends in
+  503. The standalone read never decides an admission, which happens under F and K.
 - **A continuation store outage keeps the replica ready (#132).** With stock Redis paging configured, a Redis outage now
   makes `continuation-redis` Degraded instead of Unhealthy, so `/health/ready` stays 200: reads and searches whose
   links fit inline keep working, and only creating or following a cached link answers 503 `transient`. There is no
@@ -382,6 +428,27 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Fixed
 
+- **Background loops end quietly when the host stops (#106).** Since .NET 10 a background service's loop runs on the
+  thread pool, so a failure can reach it after shutdown has begun. Once stopping is requested, any failure now ends the
+  capability publication worker, the shard capability refresher, the shard startup probes, the caller-signing worker and
+  the continuation key ring successfully; before, a failure the loop did not expect then (or, for the key ring and the
+  startup probes, the cancellation itself) faulted or cancelled the service, and the host's stop reported it. A failure
+  while running is unchanged. The caller-signing worker also treats a backchannel the container has already disposed as
+  a failed refresh rather than a fault, and no longer disposes a backchannel the host supplied when its loop ends, and
+  the key ring records a failed cycle even once the container is disposed.
+- **Placement SQL: foreign units, command timeouts and read cleanup (#154).** A ledger claim refuses a unit its own
+  placement units did not open (`ArgumentException`, unit not doomed). The units' session-settings and `XACT_STATE`
+  commands and the encryption counter's reserve now set their own command timeouts, so `Command Timeout=0` in a
+  connection string never applies to them. The ledger read's transaction and connection cleanup runs inside
+  `PlacementSqlBoundary`, and the read derives every key from its frame before any SQL and opens the sealed facts only
+  after releasing F and K, so no protector call runs under them. A unit's own settle-before-any-write signal no longer
+  dooms the unit when a ledger claim or an enlisted catalog operation meets it, so the unit keeps repeating it, its
+  commit included.
+- **Ledger claim-facts follow-ups (#118).** The ClaimFacts record carries the common ledger facts (fingerprint,
+  caller-scope hash, grant digest, interaction kind), so a writer can adopt it on 412. `ClaimExpectation` no longer
+  prints its version id. A unit's K lock refuses a missing `sp_getapplock` result instead of reading it as acquired. A
+  claim derives its locks inside the scope that dooms the unit and maps failures, so a key provider cancelling itself is
+  503. `PlacementTimeouts` is described as bounding the lock, evidence and refill timeouts.
 - **The caller-signing worker never touches a disposed container.** Its refresh loop runs on the thread pool and read
   its backchannel settings, and since #133 its meter, from the service container, so a loop that first ran after the host
   had been disposed failed with "Cannot access a disposed object" and was logged as a failed background service. It now

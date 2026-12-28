@@ -256,6 +256,39 @@ public sealed class ReplayFactSealingTests
         }
     }
 
+    // #129 follow-up (a): the shared refill has its own deadline, whatever its takers wait for. A reservation that never
+    // answers fails the refill (503) once the deadline passes; its late result counts as used and never enters memory,
+    // and a later taker starts a fresh refill.
+    [Fact]
+    public async Task ARefillWhoseCounterNeverAnswers_FailsAtItsOwnDeadline_AndALaterTakerRefillsAfresh()
+    {
+        const int Version = 7151;
+        var counter = new ScriptedCounter();
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: PerRequest, refillTimeout: TimeSpan.FromMilliseconds(200));
+        using var refusals = new RefusalListener();
+
+        // The taker itself would wait forever: only the refill's own deadline ends it.
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        refusals.Of(Version, "unavailable").ShouldBe(1);
+
+        counter.Next = Task.FromResult(EncryptionReservation.Granted(2 * PerRequest));
+        using (EncryptionAllotment fresh = await sealing.TakeAsync(1, Ct))
+        {
+            fresh.Remaining.ShouldBe(PerRequest);
+        }
+
+        counter.Calls.ShouldBe(2, "a fresh refill, not the hung one");
+
+        // The hung reservation answers late: its block is counted as used and never handed out. Memory holds only the
+        // fresh block (returned unused above), so a second take must refill, and that refill fails.
+        counter.Hung.SetResult(EncryptionReservation.Granted(PerRequest));
+        await Task.Delay(100, Ct);
+        counter.Next = Task.FromException<EncryptionReservation>(new PlacementUnavailableException());
+        using EncryptionAllotment fromTheFreshBlock = await sealing.TakeAsync(1, Ct);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct));
+        counter.Calls.ShouldBe(3);
+    }
+
     [Fact]
     public async Task ABlockMayBeReservedUpToTheLimitExactly()
     {
@@ -391,6 +424,22 @@ public sealed class ReplayFactSealingTests
             () => new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), blockSize));
     }
 
+    // #151: a refill timeout outside the placement timeout bound (above zero, at most ten minutes) is refused
+    // at construction, never when a refill first uses it, where TimeSpan.MaxValue would escape as ArgumentOutOfRangeException
+    // instead of the 503.
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(6_000_000_001L)]
+    [InlineData(long.MaxValue)]
+    public void ARefillTimeoutOutsideTheBound_IsRefused(long ticks)
+    {
+        Should.Throw<ArgumentOutOfRangeException>(
+            () => new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), refillTimeout: TimeSpan.FromTicks(ticks)))
+            .ParamName.ShouldBe("refillTimeout");
+        _ = new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), refillTimeout: PlacementTimeouts.Max);
+    }
+
     [Theory]
     [InlineData(ReplayFactSealing.MinBlockSize)]
     [InlineData(ReplayFactSealing.DefaultBlockSize)]
@@ -513,6 +562,84 @@ public sealed class ReplayFactSealingTests
         {
             await Task.Delay(5, deadline.Token);
         }
+    }
+
+    // #151: the refill's deadline runs from before the counter is called, so a counter that blocks before
+    // returning its task (breaking IEncryptionCounter's contract) cannot outlive it unnoticed. A grant that completes after
+    // the deadline has fired is refused: its block stays counted and nothing is credited, so a later taker refills afresh.
+    // Deterministic: the counter blocks until it sees the refill's own deadline token cancelled, so the deadline has fired
+    // before the grant returns, whatever the load. (The deadline is a timer: under load it can fire later than its nominal
+    // time, and a grant returning before it fires is credited, which is safe, since the block is durably counted. Racing a
+    // wall-clock sleep against that timer is what made this test flaky.)
+    [Fact]
+    public async Task AGrantThatArrivesAfterTheRefillDeadline_IsRefused_AndNotCredited()
+    {
+        const int Version = 7152;
+        var counter = new BlockingUntilTheDeadlineCounter();
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: PerRequest, refillTimeout: TimeSpan.FromMilliseconds(100));
+        using var refusals = new RefusalListener();
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct).WaitAsync(TimeSpan.FromSeconds(60), Ct));
+        counter.SawTheDeadline.ShouldBeTrue("the grant was returned only after the refill's deadline had fired");
+        refusals.Of(Version, "unavailable").ShouldBe(1);
+
+        // The late block was never credited, so the next take must refill afresh. That refill answers at once; only under
+        // extreme load could it, too, outlive its 100 ms deadline, so its own outcome is checked only when it is granted.
+        EncryptionAllotment? fresh = null;
+        try
+        {
+            fresh = await sealing.TakeAsync(1, Ct);
+        }
+        catch (PlacementUnavailableException)
+        {
+            // A fresh refill that itself ran past its deadline: still a second call, which is what this asserts.
+        }
+
+        using (fresh)
+        {
+            fresh?.Remaining.ShouldBe(PerRequest);
+        }
+
+        counter.Calls.ShouldBe(2, "the late block was never credited, so the taker refilled afresh");
+    }
+
+    // A counter whose first reservation blocks the calling thread until the refill's deadline token is cancelled (so the
+    // deadline has definitely fired; at most 30 seconds), then returns a grant: a counter that breaks IEncryptionCounter's
+    // contract to return its task promptly. Later reservations answer at once.
+    private sealed class BlockingUntilTheDeadlineCounter : IEncryptionCounter
+    {
+        private int _calls;
+        private volatile bool _sawTheDeadline;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public bool SawTheDeadline => _sawTheDeadline;
+
+        public Task<EncryptionReservation> ReserveAsync(int keyVersion, int count, CancellationToken cancellationToken)
+        {
+            int call = Interlocked.Increment(ref _calls);
+            if (call == 1)
+            {
+                _sawTheDeadline = cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(30));
+            }
+
+            return Task.FromResult(EncryptionReservation.Granted((long)call * count));
+        }
+    }
+
+    // A counter whose first reservation never answers on its own (it ignores cancellation), and whose later ones return Next.
+    private sealed class ScriptedCounter : IEncryptionCounter
+    {
+        private int _calls;
+
+        public TaskCompletionSource<EncryptionReservation> Hung { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<EncryptionReservation>? Next { get; set; }
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public Task<EncryptionReservation> ReserveAsync(int keyVersion, int count, CancellationToken cancellationToken) =>
+            Interlocked.Increment(ref _calls) == 1 ? Hung.Task : Next ?? throw new InvalidOperationException("No scripted reservation.");
     }
 
     private sealed class RefusalListener : IDisposable

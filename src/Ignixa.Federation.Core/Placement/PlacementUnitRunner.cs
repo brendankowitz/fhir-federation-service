@@ -112,6 +112,12 @@ public static class PlacementUnitRunner
     /// <exception cref="InvalidOperationException">
     /// The body returned while <see cref="IPlacementUnitOfWork.Outcome"/> was not terminal.
     /// </exception>
+    /// <exception cref="ArgumentException">
+    /// A widening would make the lock set hold more than <see cref="PlacementLockSet.MaxKeys"/> keys, so the unit can
+    /// never be declared: the unit is disposed, rolling it back with nothing appended, and the runner does not restart.
+    /// Like any other over-cap unit this is a caller error, never <see cref="PlacementUnavailableException"/>; the
+    /// request limit belongs at admission.
+    /// </exception>
     public static async Task<T> RunAsync<T>(
         IPlacementCatalog catalog,
         PlacementLockSet initial,
@@ -156,6 +162,7 @@ public static class PlacementUnitRunner
     /// <exception cref="InvalidOperationException">
     /// The body returned while <see cref="IPlacementUnitOfWork.Outcome"/> was not terminal.
     /// </exception>
+    /// <exception cref="ArgumentException">As for the K-only overload.</exception>
     public static async Task<T> RunAsync<T>(
         IPlacementCatalog catalog,
         PlacementControlStages stages,

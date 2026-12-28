@@ -104,6 +104,13 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private string? _observedLag;
     private CancellationToken _stopping;
 
+    // The shared ring's gate, taken while the host starts it: the loop runs on the thread pool, and its failure handling must
+    // still work once the container is disposed. Set before the loop starts and never changed.
+    private ContinuationKeyGate? _gate;
+
+    // The shared ring's repository, taken with the gate for the same reason; the revocation paths use it inside the loop.
+    private ContinuationKeyRingRepository? _repository;
+
     private ContinuationKeyRing(
         ContinuationKeyRingSettings settings, IServiceProvider services, ContinuationKeyRingTiming timing, ILogger<ContinuationKeyRing> logger)
     {
@@ -236,6 +243,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 Publish(HealthCheckResult.Healthy("Ephemeral continuation keys, acknowledged: links die with this process."));
                 break;
             default:
+                _gate = _services.GetRequiredService<ContinuationKeyGate>();
+                _repository = _services.GetRequiredService<SharedRing>().Repository;
                 if (Registration.FrameworkLoaderRestored)
                 {
                     LogLoaderRestored(_logger);
@@ -279,41 +288,45 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         // Key decisions use the wall clock, as Data Protection does; a test clock registered for the host must not move them.
-        while (!stoppingToken.IsCancellationRequested)
+        try
         {
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                // Off the host's start path, and abandoned at shutdown: a share call can hang, and neither may wait on it.
-                await ObserveIfAbandoned(Task.Run(Cycle, CancellationToken.None)).WaitAsync(stoppingToken).ConfigureAwait(false);
-            }
-            catch (Exception) when (stoppingToken.IsCancellationRequested)
-            {
-                // Stopping: whether the wait was cancelled or a cycle failed as the host stopped, the loop ends quietly. A
-                // failure here no longer matters, and must not fault the service and make the host's StopAsync throw it.
-                return;
-            }
-            catch (Exception ex)
-            {
-                // Any failure, including a malformed element another writer left in the ring, must leave the host running
-                // and retrying. The exception can name the share or describe key material; its type is enough.
-                LogCycleFailed(_logger, ex.GetType().Name);
-
-                // An outage: the key Data Protection last loaded, and any lag already known, stand. While that key is valid
-                // this replica keeps serving, so a share outage doesn't take every replica out of readiness at once. Without
-                // a loaded key, the reason it has none still stands too.
-                Apply(_state with
+                try
                 {
-                    Behind = _state.Behind ?? _observedLag,
-                    Outcome = KeyRingOutcome.Failed,
-                    Problem = _state.LoadedUntil is null ? _state.Problem : null,
-                    Warnings = [],
-                    Record = _recordState,
-                });
-            }
+                    // Off the host's start path, and abandoned at shutdown: a share call can hang, and neither may wait on it.
+                    await ObserveIfAbandoned(Task.Run(Cycle, CancellationToken.None)).WaitAsync(stoppingToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                {
+                    // Any failure, including a malformed element another writer left in the ring, must leave the host running
+                    // and retrying. The exception can name the share or describe key material; its type is enough.
+                    LogCycleFailed(_logger, ex.GetType().Name);
 
-            // Retry quickly while there's no usable key, or while the provider hasn't loaded the current one yet.
-            bool soon = ContinuationKeyRingReadiness.Decide(_state, DateTimeOffset.UtcNow).Readiness.Status == HealthStatus.Unhealthy;
-            await Task.Delay(soon ? _timing.Retry : _timing.Check, stoppingToken).ConfigureAwait(false);
+                    // An outage: the key Data Protection last loaded, and any lag already known, stand. While that key is valid
+                    // this replica keeps serving, so a share outage doesn't take every replica out of readiness at once. Without
+                    // a loaded key, the reason it has none still stands too. The gate was taken at start, so this works even
+                    // once the container is disposed.
+                    Apply(_state with
+                    {
+                        Behind = _state.Behind ?? _observedLag,
+                        Outcome = KeyRingOutcome.Failed,
+                        Problem = _state.LoadedUntil is null ? _state.Problem : null,
+                        Warnings = [],
+                        Record = _recordState,
+                    });
+                }
+
+                // Retry quickly while there's no usable key, or while the provider hasn't loaded the current one yet.
+                bool soon = ContinuationKeyRingReadiness.Decide(_state, DateTimeOffset.UtcNow).Readiness.Status == HealthStatus.Unhealthy;
+                await Task.Delay(soon ? _timing.Retry : _timing.Check, _timing.Waits, stoppingToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        {
+            // Stopping: whether a wait was cancelled, between cycles or on one, or a cycle or its failure handling failed as the
+            // host stopped, the loop ends quietly. A failure here no longer matters, and must not fault or cancel the service
+            // (the host's StopAsync would report either).
         }
     }
 
@@ -321,7 +334,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// Observes the fault of work a caller may stop waiting for (at shutdown or a time limit). What it meets after that,
     /// such as the host's disposed container, is moot, and must never surface as an unobserved task exception.
     /// </summary>
-    private static T ObserveIfAbandoned<T>(T work)
+    internal static T ObserveIfAbandoned<T>(T work)
         where T : Task
     {
         _ = work.ContinueWith(
@@ -347,7 +360,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     {
         _state = state;
         _observedLag = null;
-        _services.GetRequiredService<ContinuationKeyGate>().Publish(state);
+        _gate!.Publish(state);
     }
 
     /// <summary>This replica holds no usable key: links are refused and it isn't ready until a probe shows a loaded key.</summary>
@@ -497,7 +510,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         // its old key, so expire it and look again; the resolver already prefers a successor within 5 minutes of its
         // activation, so a 60-second cycle meets it there before the old key ends. The framework refreshes an expired ring
         // in the background and serves the old one meanwhile, so wait briefly for it, here and off the request path.
-        IDataProtector probe = _services.GetRequiredService<ContinuationKeyGate>().Inner.CreateProtector(ProbePurpose);
+        IDataProtector probe = _gate!.Inner.CreateProtector(ProbePurpose);
         IKey head = current!;
         bool Behind(Guid key) => key != head.KeyId && (all.FirstOrDefault(k => k.KeyId == key)?.ActivationDate ?? DateTimeOffset.MinValue) <= head.ActivationDate;
         // Lag a probe shows is kept for this cycle before the probe's round trip completes, unpublished, so a healthy
@@ -691,7 +704,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     {
         try
         {
-            return _services.GetRequiredService<SharedRing>().Repository.RevocationsOfLastRead();
+            return _repository!.RevocationsOfLastRead();
         }
         catch (FormatException)
         {
@@ -700,7 +713,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     }
 
     private void PublishToGate() =>
-        _services.GetRequiredService<ContinuationKeyGate>().ObserveRevocations(_revoked.Union(_onlyThisCheck).Union(_doubtful));
+        _gate!.ObserveRevocations(_revoked.Union(_onlyThisCheck).Union(_doubtful));
 
     private bool IsRevokedHere(Guid key) => _revoked.Contains(key) || _onlyThisCheck.Contains(key) || _doubtful.Contains(key);
 
@@ -943,7 +956,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         // Checked again just before the lock file may be created: the share may have been unmounted since the first look,
         // and nothing is created in an empty mountpoint.
-        if (reinstated.Length == 0 || !writable || !_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
+        if (reinstated.Length == 0 || !writable || !_repository!.IsProvisioned)
         {
             // A read-only ring refuses the key here and is already reported; a writable peer revokes it on the share.
             _reRevokeLockMisses = 0;

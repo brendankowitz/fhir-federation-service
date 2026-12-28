@@ -140,20 +140,31 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         "expected 'PRIMARY KEY CLUSTERED ([LedgerKey] ASC)', " +
         "found 'PRIMARY KEY CLUSTERED ([LedgerKey] ASC) NO_PAGE_LOCKS'")]
     [InlineData(
-        // The test database's collation is case-insensitive, so SCHEMA_ID(N'placement') finds [Placement]. The empty
-        // schema is re-created through EXEC because CREATE SCHEMA must begin its batch.
+        // The test database's collation is case-insensitive, so SCHEMA_ID(N'placement') finds [Placement]. The catalog's
+        // tables are dropped first so the schema can be, which the shape check also reports; the schema is re-created
+        // through EXEC because CREATE SCHEMA must begin its batch.
         """
+        DROP TABLE [placement].[CreatePair];
+        DROP TABLE [placement].[Identity];
+        DROP TABLE [placement].[Assignment];
+        DROP TABLE [placement].[CatalogCounter];
         DROP SCHEMA [placement];
         EXEC (N'CREATE SCHEMA [Placement] AUTHORIZATION [dbo];');
         """,
         "[placement] (SCHEMA) name: expected 'placement', found 'Placement'")]
     [InlineData(
+        // The message shows the first differences only, after the name's: AExtra sorts before every catalog object, so the
+        // dropped tables' lines cannot push it out.
         """
+        DROP TABLE [placement].[CreatePair];
+        DROP TABLE [placement].[Identity];
+        DROP TABLE [placement].[Assignment];
+        DROP TABLE [placement].[CatalogCounter];
         DROP SCHEMA [placement];
         EXEC (N'CREATE SCHEMA [Placement] AUTHORIZATION [dbo];');
-        EXEC (N'CREATE TABLE [Placement].[Extra] ([Id] int NOT NULL);');
+        EXEC (N'CREATE TABLE [Placement].[AExtra] ([Id] int NOT NULL);');
         """,
-        "[placement].[Extra] (USER_TABLE): found, not in the manifest")]
+        "[placement].[AExtra] (USER_TABLE): found, not in the manifest")]
     public async Task AChangeOutsideTheRunner_IsASchemaShapeMismatch(string change, string difference)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();

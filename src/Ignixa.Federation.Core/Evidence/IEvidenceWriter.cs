@@ -70,6 +70,12 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <c>Claimed</c>, which is why resealing within an attempt is forbidden; replay refuses that mismatch. The writer
 /// keeps the stored bytes and receipt and never re-encrypts.
 /// </para>
+/// <para>
+/// Every method returns its task promptly and never blocks before its first await: no synchronous I/O, lock wait or
+/// retry delay before the task is returned. Callers bound each call by its task (<see cref="Task.WaitAsync(CancellationToken)"/>
+/// under a deadline), so they can abandon a call that ignores cancellation; a call that blocks before returning its task is
+/// outside that bound, and while SQL locks are held it would hold them. Work that may block runs after the first await.
+/// </para>
 /// </remarks>
 public interface IEvidenceWriter
 {
