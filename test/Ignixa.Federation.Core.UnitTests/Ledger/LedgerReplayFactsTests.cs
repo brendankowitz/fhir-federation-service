@@ -160,8 +160,8 @@ public sealed class LedgerReplayFactsTests
         Should.Throw<InvalidOperationException>(() => withHash.WithClaimFactsHash(LedgerFixture.ClaimFactsHash));
     }
 
-    // KAT (may change until v1 freeze; computed independently with Python's struct over the placement framing): the image
-    // of two identities, which the encoding orders by alias, type and id.
+    // KAT (changes only by an explicit v1 ruling; computed independently with Python's struct over the placement
+    // framing): the image of two identities, which the encoding orders by alias, type and id.
     private const string ImageKat =
         "00000004494c524900000001010000000863616c6c65722d310000000675706461746500000040" + "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161" +
         "00000040" + "62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262" +

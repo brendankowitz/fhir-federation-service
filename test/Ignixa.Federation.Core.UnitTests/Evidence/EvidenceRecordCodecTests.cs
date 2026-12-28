@@ -14,8 +14,9 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// <remarks>
 /// The known-answer vectors are evidence format version 1, a stable candidate (see <see cref="EvidenceFormat"/>): until
 /// the final freeze they change only by an explicit design ruling with updated vectors and an impact assessment, and they
-/// are immutable after it. No vector pins the protected payload's shape, which Part 2 completes before the final freeze;
-/// a ClaimFacts record is covered by round-trip, strict-decode and adoption tests only.
+/// are immutable after it. No record vector carries a protected payload: the envelope's canonical bytes are pinned by
+/// <see cref="ProtectedPayloadTests"/>, and the ClaimFacts plaintext inside it is Part 2's. A ClaimFacts record is
+/// covered by round-trip, strict-decode and adoption tests only.
 /// </remarks>
 public sealed class EvidenceRecordCodecTests
 {
