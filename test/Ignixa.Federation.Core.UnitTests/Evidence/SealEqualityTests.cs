@@ -29,7 +29,8 @@ public sealed class SealEqualityTests
     }
 
     // The unit-binding and mutation variants change the manifest, so its content hash, which the seal binds; they show that
-    // seals of different manifest content are unequal, not that each manifest field takes part on its own.
+    // seals of different manifest content are unequal, not that each manifest field takes part on its own. The range
+    // variant keeps the manifest and changes only the sealed range.
     [Fact]
     public void Equality_SealsOfDifferentManifestContentOrRange_AreUnequal()
     {
@@ -39,20 +40,29 @@ public sealed class SealEqualityTests
             Build(unitBinding: OtherHash),
             Build(first: 12),
             Build(mutationHash: OtherHash),
-            Build(contentHash: OtherHash),
         ];
 
         foreach (SealReceipt variant in variants)
         {
+            variant.Seal.ShouldNotBe(baseline.Seal);
             variant.ShouldNotBe(baseline);
             baseline.Equals(variant).ShouldBeFalse();
         }
 
-        variants[0].Seal.ShouldNotBe(baseline.Seal);
-        variants[1].Seal.ShouldNotBe(baseline.Seal);
-        variants[2].Seal.ShouldNotBe(baseline.Seal);
-        variants[3].Seal.ShouldBe(baseline.Seal);
         baseline.Seal.Equals(null).ShouldBeFalse();
+    }
+
+    // The receipt's content hash is the hash of the seal's stored bytes, not part of the seal, so it decides receipt
+    // equality alone.
+    [Fact]
+    public void Equality_SealReceiptsOverDifferentSealBytes_AreUnequal_WhileSealsAreEqual()
+    {
+        SealReceipt baseline = Build();
+        SealReceipt otherBytes = Build(contentHash: OtherHash);
+
+        otherBytes.Seal.ShouldBe(baseline.Seal);
+        otherBytes.ShouldNotBe(baseline);
+        baseline.Equals(otherBytes).ShouldBeFalse();
     }
 
     [Fact]
