@@ -343,6 +343,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   it; no create claim could be won then, so a unit with a reservation was refused at that match (since #164 a single
   standalone create can be claimed, and its own pair passes the match). A ledger claim in a unit of another key lineage is documented as what it is since #154,
   a foreign unit (`ArgumentException`, not doomed).
+  - **Placement SQL: tests for the remaining create reservation rules (#190; tests only).** Five rules that were
+    implemented but had no tests now do:
+    - a reserve whose K misses either identity or either chain head asks to widen and dooms the unit before any write;
+    - a complete pair with a retired target is a `Retired` conflict and writes nothing;
+    - a stored retired sentinel reads as unavailable, never as retired;
+    - a stored sentinel at `sentinel.For(target)` whose resource key names another id is a `503` at reserve, never
+      `Occupied`;
+    - a sentinel transition is refused as an argument error naming the expected row, for every next state and both key
+      kinds, even when the offered row exactly matches the stored sentinel and its chain head.
+
+    No product code changes.
 - **Placement.Sql: bootstrap and close the activation gate (vNext A3.4a-2).** `unit/0005_bootstrap_activation` and
   `unit/0006_close_activation` add `[unit].[BootstrapActivation]`, which creates the activation row `Closed` at
   `GateVersion` 1 with the platform incarnation, and `[unit].[CloseActivation]`, which closes the gate under a new
