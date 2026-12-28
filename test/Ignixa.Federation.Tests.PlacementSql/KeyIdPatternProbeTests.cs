@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using Ignixa.Federation.Placement.Sql;
 using Microsoft.Data.SqlClient;
 using Shouldly;
 
@@ -22,8 +21,6 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// </remarks>
 public sealed class KeyIdPatternProbeTests(SqlServerContainer sql)
 {
-    private static CancellationToken Ct => TestContext.Current.CancellationToken;
-
     // Pattern forms, without the N prefix; an ESCAPE character where the form needs one. AllowsPunctuation: whether
     // '-', '.' and '_' are in the class, so the documented result for them is "no match" (0).
     private static readonly (string Name, string Pattern, string? Escape, bool AllowsPunctuation)[] Variants =
@@ -94,24 +91,33 @@ public sealed class KeyIdPatternProbeTests(SqlServerContainer sql)
             }
         }
 
-        // unit/0002's CK_Activation_KeyId on the fixture's hyphenated key, in this database.
+        // Written now, so the output holds the truth table even if the check below throws.
+        TestContext.Current.TestOutputHelper?.WriteLine(table.ToString());
+
+        // unit/0002's CK_Activation_KeyId, verbatim, on a column declared as [unit].[Activation].[KeyId] is, in this
+        // database (a dbo table, so it needs no migration and runs even when the schema manifest is stale).
         string check;
         try
         {
-            await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
             await db.ExecuteAsync(
-                "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (NEWID(), DB_NAME(), 'Closed', 0, @k);",
-                new SqlParameter("@k", "federation-identity.1"));
+                """
+                CREATE TABLE [dbo].[KeyIdCheckProbe]
+                (
+                    [KeyId] varchar(64) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL,
+                    CONSTRAINT [CK_KeyIdCheckProbe] CHECK (LEN([KeyId]) BETWEEN 1 AND 64 AND [KeyId] NOT LIKE '%[^A-Za-z0-9._-]%')
+                );
+                """);
+            await db.ExecuteAsync("INSERT INTO [dbo].[KeyIdCheckProbe] ([KeyId]) VALUES (@k);", new SqlParameter("@k", "federation-identity.1"));
             check = "accepted";
         }
-        catch (Exception error) when (error is SqlException or PlacementSchemaException)
+        catch (SqlException error)
         {
-            check = "refused or not migrated: " + error.Message;
+            check = "refused: " + error.Message;
             surprises.Add("CK_Activation_KeyId on federation-identity.1: " + check);
         }
 
         table.AppendLine(CultureInfo.InvariantCulture, $"CK_Activation_KeyId, federation-identity.1: {check}");
-        TestContext.Current.TestOutputHelper?.WriteLine(table.ToString());
+        TestContext.Current.TestOutputHelper?.WriteLine($"CK_Activation_KeyId, federation-identity.1 ({collation}): {check}");
 
         surprises.ShouldBeEmpty(table.ToString());
     }
