@@ -468,6 +468,41 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await CounterAsync(db)).ShouldBe(0, "as before the unit");
     }
 
+    // #171 (Copilot): R2 refuses a unit that registered an effective change, not only one with a catalog member. A valid
+    // ledger-only claim (no Placement member, n = 0, so no range is allocated) plus an effective change registered through
+    // the unit passes every earlier step, the freeze guard included (it has evidence), and is refused by R2 alone: every
+    // SQL write rolls back (the rows as before the unit), the counter is unchanged, and the claim's two records and its
+    // manifest stay in the store as orphans.
+    [Fact]
+    public async Task ALedgerOnlyClaim_WithARegisteredEffectiveChange_IsRefusedByR2()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = IntentFor(fixture, fixture.Identities);
+        string rowsBefore = await RowsAsync(db);
+        long counterBefore = await CounterAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
+            unit.RecordEffectiveChange();
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), Ct));
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, on the registered effective change alone");
+            unit.AllocatedCatalogFirst.ShouldBeNull("a ledger-only manifest allocates no range");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        (await RowsAsync(db)).ShouldBe(rowsBefore, "every SQL write rolled back");
+        (await CounterAsync(db)).ShouldBe(counterBefore);
+        store.Count(Boundary.Record).ShouldBe(2, "the claim's orphan ClaimFacts and Claimed records");
+        store.Count(Boundary.Manifest).ShouldBe(1, "the orphan manifest");
+    }
+
     public static TheoryData<string> CatalogChangeKinds =>
         ["an assignment claim", "an identity transition", "a create reservation", "an effective change with no evidence"];
 
