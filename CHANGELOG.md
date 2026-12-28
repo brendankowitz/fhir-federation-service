@@ -434,6 +434,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Fixed
 
+- **Background loops end quietly when the host stops (#106).** Since .NET 10 a background service's loop runs on the
+  thread pool, so a failure can reach it after shutdown has begun. Once stopping is requested, any failure now ends the
+  capability publication worker, the shard capability refresher, the shard startup probes, the caller-signing worker and
+  the continuation key ring successfully; before, a failure the loop did not expect then (or, for the key ring and the
+  startup probes, the cancellation itself) faulted or cancelled the service, and the host's stop reported it. A failure
+  while running is unchanged. The caller-signing worker also treats a backchannel the container has already disposed as
+  a failed refresh rather than a fault, and no longer disposes a backchannel the host supplied when its loop ends, and
+  the key ring records a failed cycle even once the container is disposed.
 - **Placement SQL: foreign units, command timeouts and read cleanup (#154).** A ledger claim refuses a unit its own
   placement units did not open (`ArgumentException`, unit not doomed). The units' session-settings and `XACT_STATE`
   commands and the encryption counter's reserve now set their own command timeouts, so `Command Timeout=0` in a

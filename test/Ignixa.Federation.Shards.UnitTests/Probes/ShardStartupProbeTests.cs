@@ -305,7 +305,7 @@ public sealed class ShardStartupProbeTests
 
         await fixture.Host.StopAsync(Ct).WaitAsync(Watchdog.Interval, Ct);
 
-        worker.ExecuteTask.IsCanceled.ShouldBeTrue();
+        worker.ExecuteTask.IsCompletedSuccessfully.ShouldBeTrue(worker.ExecuteTask.Exception?.ToString() ?? worker.ExecuteTask.Status.ToString());
         StartupProbeHost.ProbeWires(fixture.West).ShouldBeEmpty();
         HealthReportEntry entry = await fixture.CheckAsync(Ct);
         entry.Status.ShouldBe(HealthStatus.Unhealthy);
@@ -329,5 +329,97 @@ public sealed class ShardStartupProbeTests
         entry.Status.ShouldBe(HealthStatus.Unhealthy);
         Datum(entry, "east", Get).ShouldBe("strict=NotTested;replay=NotTested");
         Datum(entry, "west", Get).ShouldBe("strict=NotTested;replay=NotTested");
+    }
+
+    // The probe's version check runs synchronously on the worker's path, so cancellation cannot end it: the check is held
+    // until the test has requested the stop, then fails. Once stopping, any failure ends the pass quietly: the host's stop
+    // would otherwise report it.
+    [Fact]
+    public async Task AnUnexpectedFaultRaisedWhileStopping_EndsThePassQuietly()
+    {
+        await using var fixture = new StartupProbeHost(ShardHarness.GetOnly, ShardHarness.GetOnly);
+        fixture.EastRoutes.Succeed(Patient, ShardSearchMethod.Get, NextLinkRedemption.FollowGet);
+        fixture.WestRoutes.Succeed(Patient, ShardSearchMethod.Get, NextLinkRedemption.FollowGet);
+        var held = new HeldVersionCheck(TestSpecifications.R4);
+        fixture.BuildHost(
+            services =>
+            {
+                services.AddShardStartupProbes(fixture.PatientForEveryShard());
+                services.AddSingleton<IFederationSearchSpecification>(held);
+            },
+            hostOptions: o => o.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.Ignore);
+
+        await fixture.Host.StartAsync(Ct);
+        ShardStartupProbeWorker worker = fixture.Worker;
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog.Interval, Ct);
+            Task stop = worker.StopAsync(Ct);
+            worker.ExecuteTask!.IsCompleted.ShouldBeFalse("only the held check can end the pass");
+            held.Fail();
+
+            await held.Failed.WaitAsync(Watchdog.Interval, Ct);
+            await stop.WaitAsync(Watchdog.Interval, Ct);
+            worker.ExecuteTask.IsCompletedSuccessfully.ShouldBeTrue(worker.ExecuteTask.Exception?.ToString() ?? worker.ExecuteTask.Status.ToString());
+        }
+        finally
+        {
+            // An assertion may have failed while the check is held.
+            held.Fail();
+        }
+
+        HealthReportEntry entry = await fixture.CheckAsync(Ct);
+        entry.Status.ShouldBe(HealthStatus.Unhealthy);
+        Datum(entry, "east", Get).ShouldBe("strict=NotTested;replay=NotTested");
+    }
+
+    // The search specification, except that the startup probe's first version check blocks until told to fail.
+    private sealed class HeldVersionCheck(IFederationSearchSpecification inner) : IFederationSearchSpecification
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _fail = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _armed = 1;
+
+        public Task Entered => _entered.Task;
+
+        public Task Failed => _failed.Task;
+
+        public FhirVersion Version => inner.Version;
+
+        public string PublishedVersion => inner.PublishedVersion;
+
+        public IFhirSchemaProvider Schema => inner.Schema;
+
+        public IReadOnlySet<string> AcceptedShardVersions
+        {
+            get
+            {
+                if (Environment.StackTrace.Contains(nameof(StrictHandlingProbe), StringComparison.Ordinal) && Interlocked.Exchange(ref _armed, 0) == 1)
+                {
+                    _entered.TrySetResult();
+                    _fail.Task.Wait(Watchdog.Interval);
+                    _failed.TrySetResult();
+                    throw new InvalidOperationException("synthetic specification bug, raised while stopping");
+                }
+
+                return inner.AcceptedShardVersions;
+            }
+        }
+
+        public void Fail() => _fail.TrySetResult();
+
+        public bool IsResourceType(string name) => inner.IsResourceType(name);
+
+        public Ignixa.Search.Models.SearchParameterInfo? FindDefinition(ResourceType type, string code) => inner.FindDefinition(type, code);
+
+        public Ignixa.Search.Parsing.ParameterTrace? Compile(
+            ResourceType type, string key, string value, SearchFailureCode notCompiled, out SearchFailureCode failure) =>
+            inner.Compile(type, key, value, notCompiled, out failure);
+
+        public bool IsPlainReference(Ignixa.Search.Models.SearchParameterInfo definition, ResourceType source) =>
+            inner.IsPlainReference(definition, source);
+
+        public bool IsReferenceValue(string alternative) => inner.IsReferenceValue(alternative);
     }
 }

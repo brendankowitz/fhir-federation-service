@@ -13,6 +13,9 @@ internal sealed class ManualTimeProvider : TimeProvider
     /// <summary>Gets or sets whether <see cref="Advance"/> fires due timers. When off, a due timer stays pending.</summary>
     public bool TimersEnabled { get; set; } = true;
 
+    /// <summary>Raised on the creating thread, after a timer is registered, with the due time it was created with.</summary>
+    public event Action<TimeSpan>? TimerCreated;
+
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
     public override long GetTimestamp()
@@ -33,6 +36,7 @@ internal sealed class ManualTimeProvider : TimeProvider
             timer.Schedule(dueTime, _ticks);
         }
 
+        TimerCreated?.Invoke(dueTime);
         return timer;
     }
 
