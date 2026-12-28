@@ -5,8 +5,8 @@ namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
 /// A shard's lineage marker as the register holds it: the marker's exact identity, the sentinel its create-only write
-/// uses, the nonce and canonical content digest that let a crash retry rebuild the same marker, and the lineage it
-/// records.
+/// uses, the nonce and canonical content digest from which a crash retry rebuilds and verifies the same marker, and
+/// the lineage it records.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -20,6 +20,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// content digest covers all permitted control content, excluding only explicitly allowed server-managed metadata.
 /// Adoption of a marker found on the backend requires proof of exactly one matching historical version, never a version
 /// identifier. Constructing a value proves nothing.
+/// </para>
+/// <para>
+/// The canonical content is a deterministic function of this record (the marker's resource type and id, the lineage's
+/// shard, token and generation, and the nonce) under the marker profile's codec, which adds only constants and the
+/// allowlisted server-managed metadata the digest excludes. A retry rebuilds the content from this record and writes
+/// it only if its digest equals <see cref="ContentDigest"/>; otherwise it refuses, writes nothing and the shard stays
+/// closed. A profile whose content needs any other variable field is not a valid marker profile under this contract.
 /// </para>
 /// </remarks>
 public sealed record RegisteredMarker

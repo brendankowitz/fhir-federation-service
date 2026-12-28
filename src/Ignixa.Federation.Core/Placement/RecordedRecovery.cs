@@ -23,8 +23,9 @@ public sealed record RecordedRecovery
     /// <param name="isLatest">Whether this is the shard's latest recovery.</param>
     /// <exception cref="ArgumentNullException"><paramref name="receipt"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="supersededBy"/> is empty or this recovery's own id; or a superseded recovery is the latest or is
-    /// at <see cref="LineageRecoveryStep.Reopened"/>, which no recovery can supersede.
+    /// <paramref name="supersededBy"/> is empty or this recovery's own id; a superseded recovery is the latest or is
+    /// at <see cref="LineageRecoveryStep.Reopened"/>, which no recovery can supersede; or a recovery that is not the
+    /// latest was neither reopened nor superseded.
     /// </exception>
     public RecordedRecovery(RecoveryReceipt receipt, Guid? supersededBy, bool isLatest)
     {
@@ -40,6 +41,10 @@ public sealed record RecordedRecovery
             {
                 throw new ArgumentException("A superseded recovery is neither the latest nor reopened.", nameof(supersededBy));
             }
+        }
+        else if (!isLatest && receipt.Recovery.Step != LineageRecoveryStep.Reopened)
+        {
+            throw new ArgumentException("A recovery that is not the latest was reopened or superseded.", nameof(isLatest));
         }
 
         Receipt = receipt;

@@ -13,7 +13,8 @@ public sealed class LineageRegisterRecordTests
     private static readonly Guid RecoveryId = Guid.NewGuid();
     private static readonly BackendLineage From = new(East, Token, 4);
 
-    public static TheoryData<LineageRecoveryStep> EveryStep() => [.. Enum.GetValues<LineageRecoveryStep>()];
+    public static TheoryData<LineageRecoveryStep> StepsBeforeReopening() =>
+        [.. Enum.GetValues<LineageRecoveryStep>().Where(step => step != LineageRecoveryStep.Reopened)];
 
     [Fact]
     public void Position_RefusesASequenceBelowOneOrAMalformedHash()
@@ -34,13 +35,18 @@ public sealed class LineageRegisterRecordTests
     }
 
     [Theory]
-    [MemberData(nameof(EveryStep))]
-    public void Receipt_RefusesAPositionThatCannotFollowEstablishmentAndTheEarlierSteps(LineageRecoveryStep step)
+    [InlineData(LineageRecoveryStep.Closed, 2L)]
+    [InlineData(LineageRecoveryStep.Excluded, 3L)]
+    [InlineData(LineageRecoveryStep.GenerationAdvanced, 5L)]
+    [InlineData(LineageRecoveryStep.WitnessVerified, 7L)]
+    [InlineData(LineageRecoveryStep.Sealed, 8L)]
+    [InlineData(LineageRecoveryStep.Reopened, 9L)]
+    public void Receipt_RequiresRoomForAllPriorRegisterEntries(LineageRecoveryStep step, long minimumSequence)
     {
         LineageRecovery recovery = AtStep(step);
 
-        Should.Throw<ArgumentException>(() => new RecoveryReceipt(recovery, new RegisterPosition((long)step, Hash(1))));
-        new RecoveryReceipt(recovery, new RegisterPosition((long)step + 1, Hash(1))).Position.Sequence.ShouldBe((long)step + 1);
+        Should.Throw<ArgumentException>(() => new RecoveryReceipt(recovery, new RegisterPosition(minimumSequence - 1, Hash(1))));
+        new RecoveryReceipt(recovery, new RegisterPosition(minimumSequence, Hash(1))).Position.Sequence.ShouldBe(minimumSequence);
     }
 
     [Fact]
@@ -90,16 +96,37 @@ public sealed class LineageRegisterRecordTests
     public void Recorded_RefusesASupersededRecoveryThatIsLatestOrReopened()
     {
         Guid successor = Guid.NewGuid();
-        RecoveryReceipt sealedReceipt = new(AtStep(LineageRecoveryStep.Sealed), new RegisterPosition(6, Hash(1)));
+        RecoveryReceipt sealedReceipt = new(AtStep(LineageRecoveryStep.Sealed), new RegisterPosition(8, Hash(1)));
 
         Should.Throw<ArgumentException>(() => new RecordedRecovery(sealedReceipt, successor, true));
         Should.Throw<ArgumentException>(() => new RecordedRecovery(
-            new RecoveryReceipt(AtStep(LineageRecoveryStep.Reopened), new RegisterPosition(7, Hash(1))), successor, false));
+            new RecoveryReceipt(AtStep(LineageRecoveryStep.Reopened), new RegisterPosition(9, Hash(1))), successor, false));
 
         RecordedRecovery superseded = new(sealedReceipt, successor, false);
         superseded.Receipt.ShouldBe(sealedReceipt);
         superseded.SupersededBy.ShouldBe(successor);
         superseded.IsLatest.ShouldBeFalse();
+    }
+
+    [Theory]
+    [MemberData(nameof(StepsBeforeReopening))]
+    public void Recorded_RefusesAnEarlierRecoveryNeitherReopenedNorSuperseded(LineageRecoveryStep step)
+    {
+        RecoveryReceipt receipt = new(AtStep(step), new RegisterPosition(9, Hash(1)));
+
+        Should.Throw<ArgumentException>(() => new RecordedRecovery(receipt, null, false));
+    }
+
+    [Fact]
+    public void Recorded_AcceptsAnEarlierReopenedRecovery()
+    {
+        RecoveryReceipt receipt = new(AtStep(LineageRecoveryStep.Reopened), new RegisterPosition(9, Hash(1)));
+
+        RecordedRecovery earlier = new(receipt, null, false);
+
+        earlier.Receipt.ShouldBe(receipt);
+        earlier.SupersededBy.ShouldBeNull();
+        earlier.IsLatest.ShouldBeFalse();
     }
 
     [Fact]
