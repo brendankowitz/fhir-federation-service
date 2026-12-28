@@ -94,6 +94,26 @@ public sealed class GateStateLiteralGateTests
     [InlineData("CREATE PROCEDURE [unit].[P] @s nvarchar(max) AS EXEC sp_sqlexec @s;", "dynamic SQL")]
     [InlineData("CREATE TABLE x (a int;", "parse error")]
     [InlineData("EXEC(N'UPDATE SET WHERE');", "parse error")]
+    // A wildcard in a projection feeding GateState: physical positions are not expanded column ordinals.
+    [InlineData("INSERT INTO [unit].[Activation] ([GateState], [KeyId]) SELECT 'Closed', * FROM [demo].[S];", "wildcard")]
+    [InlineData("INSERT INTO [unit].[Activation] ([KeyId], [GateState]) SELECT s.*, 'Closed' FROM [demo].[S] AS s;", "wildcard")]
+    [InlineData(
+        "DECLARE @t TABLE ([GateState] varchar(16), [KeyId] varchar(64)); UPDATE [unit].[Activation] SET [KeyId] = 'k' OUTPUT 'Closed', [inserted].* INTO @t ([GateState], [KeyId]);",
+        "wildcard")]
+    [InlineData(
+        "DECLARE @t TABLE ([GateState] varchar(16), [Id] int); MERGE [demo].[S] AS t USING [demo].[R] AS r ON t.[Id] = r.[Id] WHEN MATCHED THEN UPDATE SET t.[Id] = r.[Id] OUTPUT 'Closed', [inserted].* INTO @t ([GateState], [Id]);",
+        "wildcard")]
+    [InlineData(
+        "MERGE [unit].[Activation] AS t USING (SELECT * FROM [demo].[S]) AS src ON t.[Singleton] = src.[Singleton] WHEN NOT MATCHED THEN INSERT ([GateState]) VALUES (src.[GateState]);",
+        "MERGE")]
+    // A procedure the gate cannot resolve to a schema-qualified name in this database.
+    [InlineData("DECLARE @p sysname = N'unit.P'; EXEC @p;", "procedure named by a variable")]
+    [InlineData("CREATE PROCEDURE [unit].[P] @p sysname AS EXEC @p;", "procedure named by a variable")]
+    [InlineData("DECLARE @p sysname = N'unit.P'; INSERT INTO [demo].[X] ([Id]) EXEC @p;", "procedure named by a variable")]
+    [InlineData("EXEC P;", "EXEC of procedure P")]
+    [InlineData("CREATE PROCEDURE [unit].[Outer] AS EXEC [Inner];", "EXEC of procedure Inner")]
+    [InlineData("EXEC [db].[unit].[P];", "EXEC of procedure db.unit.P")]
+    [InlineData("EXEC [srv].[db].[unit].[P];", "EXEC of procedure srv.db.unit.P")]
     public void Check_RefusesAnyGateStateValueItCannotResolveToTheLiteralClosed(string sql, string expected)
     {
         IReadOnlyList<string> violations = GateStateLiteralGate.Check(sql);
@@ -123,6 +143,9 @@ public sealed class GateStateLiteralGateTests
     [InlineData("EXEC(N'CREATE PROCEDURE [unit].[Close] AS UPDATE [unit].[Activation] SET [GateState] = ''Closed'';')")]
     [InlineData("EXEC sp_executesql N'UPDATE [unit].[Activation] SET [GateState] = ''Closed'';'")]
     [InlineData("EXEC [demo].[P];")]
+    [InlineData("EXEC sys.sp_executesql N'SELECT 1;'")]
+    [InlineData("INSERT INTO [unit].[Activation] ([GateState], [KeyId]) SELECT 'Closed', s.[KeyId] FROM (SELECT * FROM [demo].[S]) AS s;")]
+    [InlineData("INSERT INTO [demo].[X] ([Id], [Note]) SELECT * FROM [demo].[S];")]
     public void Check_AllowsTheLiteralClosed_ReadsAndOtherColumns(string sql)
     {
         GateStateLiteralGate.Check(sql).ShouldBeEmpty(sql);
