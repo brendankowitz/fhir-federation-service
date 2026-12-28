@@ -239,7 +239,7 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   timeout, then 503), never read as absent, and the ledger refuses `Command Timeout=0`. The ledger's read connection
   never enlists and is closed before any evidence read. A read requires the Claimed record's admission, fingerprint,
   caller scope, grant digest, interaction kind and target, and the ClaimFacts record's target, to match the replay facts
-  and the row; any difference is 503. A claim cannot yet be rebuilt from sealed evidence alone if SQL is lost (#152).
+  and the row; any difference is 503. Since #152 (below), a claim can be rebuilt from its sealed evidence alone if SQL is lost.
   `SqlMutationLedger` takes an `evidenceTimeout` (default 30 s) bounding each evidence read once the store returns its
   task (`IEvidenceWriter` implementations must return promptly, never block first); an abandoned read is observed. Only
   the caller's cancellation is cancellation, anything else (a protector cancelling itself included) is 503. `ClaimFacts`
@@ -253,6 +253,28 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   cancellation propagates, any other cancellation and SqlClient's failures are 503 (SqlClient's at
   `PlacementSqlBoundary`), anything else passes through. A decoded claim-facts list count above 1,000 is refused before
   its items are parsed.
+- **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
+  claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
+  `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,
+  public) restores a `Claimed` update or delete claim from the unit's verified manifest and seal and the claim's two
+  records, with no SQL, no I/O and no encryption. It checks the seal and membership, genesis, activation and target,
+  `claimFactsHash`, the canonical admission, both record keys (rebuilt from the image, which gives L), the common
+  ledger facts and the manifest's lock coverage, then finishes through `LedgerRecord.Restore` at version 0. Any
+  disagreement is a payload-free 503. The claim-facts associated data binds the activation instead of L, because a
+  rebuild cannot know L before opening; the record key fixes L instead. `ClaimFacts.Seal` takes the activation and the
+  replay facts whose image it embeds, and `ClaimFacts.Open` takes the activation and returns the claim facts with the
+  image. The ledger's derivations (`ClaimEvidence`: frame, record keys, chains, `ClaimLocks`) and `ClaimedFactNames`
+  move into Core, where `SqlMutationLedger` uses them. A read also requires the embedded image to match the row's
+  replay facts (`LedgerReplayFacts.IsImageOf`, public). `EvidenceRecord.CanAdopt` never adopts a ledger record, stored
+  or candidate, that lacks a common ledger fact (fingerprint, caller scope hash, grant digest, interaction kind).
+  **The v1 payload shape changes (no production evidence exists):** `protectedPayload` is an array of segments
+  (`scope`, `keyId`, `keyVersion`, `ciphertext`; addendum 11) instead of a two-member object. This build writes and
+  reads only one `service` segment and refuses a reserved `subject` segment or any other profile as unsupported.
+  `claimFactsHash` is the SHA-256 of the whole canonical payload, not of the ciphertext alone. Each segment's
+  associated data appends its frame (scope, key id, key version, index, count), and so does the SQL copy of the replay
+  facts (no schema change). A claim still spends two counted encryptions, one per segment. The erasure gate
+  (Unapproved by default) and its enforcement belong to the admission and recovery PRs. See
+  [Claim facts](docs/vnext/write-placement.md#claim-facts).
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
