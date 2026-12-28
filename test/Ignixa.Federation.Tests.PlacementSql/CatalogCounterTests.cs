@@ -156,26 +156,56 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
     {
         { "counter", CounterNotAdvanced },
         { "range", RangeNotSet },
+        { "counter moved by a trigger on the attempt", CounterNotAdvanced },
     };
 
     // OUTPUT is not proof of a write: an INSTEAD OF UPDATE trigger that swallows the update still lets OUTPUT report the
-    // row as if it were updated. So the procedure reads back, with a locking read in the same batch, the counter's new
-    // value and the attempt's range, and THROWs on any difference: the transaction rolls back and no version is consumed.
+    // row as if it were updated. And a trigger on the attempt can move the counter after the counter's own step. So the
+    // procedure reads back both postconditions after both writes, with a locking read in the same batch: the counter's new
+    // value and the attempt's range. Any difference THROWs: the transaction rolls back and no version is consumed.
     [Theory]
     [MemberData(nameof(SwallowedUpdates))]
     public async Task AnUpdateATriggerSwallows_IsCaughtByTheReadBack_AndConsumesNoVersion(string swallowed, int number)
     {
         await using TestDatabase db = await MigratedAsync();
         Guid attempt = await InsertAttemptAsync(db);
-        await db.ExecuteAsync(swallowed == "counter"
-            ? "CREATE TRIGGER [placement].[SwallowCounterUpdate] ON [placement].[CatalogCounter] INSTEAD OF UPDATE AS BEGIN SET NOCOUNT ON; END;"
-            : "CREATE TRIGGER [unit].[SwallowAttemptUpdate] ON [unit].[Attempt] INSTEAD OF UPDATE AS BEGIN SET NOCOUNT ON; END;");
+        await db.ExecuteAsync(swallowed switch
+        {
+            "counter" => "CREATE TRIGGER [placement].[SwallowCounterUpdate] ON [placement].[CatalogCounter] INSTEAD OF UPDATE AS BEGIN SET NOCOUNT ON; END;",
+            "range" => "CREATE TRIGGER [unit].[SwallowAttemptUpdate] ON [unit].[Attempt] INSTEAD OF UPDATE AS BEGIN SET NOCOUNT ON; END;",
+            _ => "CREATE TRIGGER [unit].[MoveCounterOnAttemptUpdate] ON [unit].[Attempt] AFTER UPDATE AS BEGIN SET NOCOUNT ON; UPDATE [placement].[CatalogCounter] SET [Value] = [Value] + 1 WHERE [Singleton] = 1; END;",
+        });
         await using var connection = new SqlConnection(db.ConnectionString);
         await connection.OpenAsync(Ct);
 
         await using (SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
         {
             (await Should.ThrowAsync<SqlException>(() => AdvanceAsync(connection, transaction, attempt, 2))).Number.ShouldBe(number);
+            (await TrancountAsync(connection)).ShouldBe(0, "the refusal rolled the transaction back");
+        }
+
+        (await CounterAsync(db)).ShouldBe(0);
+        (await RangeAsync(db, attempt)).ShouldBe((0, (long?)null));
+    }
+
+    // A committed ledger-only attempt has the same range as a fresh one (0, NULL). A sealed one is refused as not one-shot
+    // (51004), so a wrong attempt id can never give a sealed attempt a range: its range and the counter are unchanged.
+    [Fact]
+    public async Task ASealedLedgerOnlyAttempt_IsRefused_AndKeepsItsEmptyRange()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Guid attempt = await InsertAttemptAsync(db);
+        await db.ExecuteAsync(
+            "INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) VALUES (@a, @hash, @seal);",
+            new SqlParameter("@a", attempt),
+            Hash(),
+            new SqlParameter("@seal", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)9, 32).ToArray() });
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+
+        await using (SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        {
+            (await Should.ThrowAsync<SqlException>(() => AdvanceAsync(connection, transaction, attempt, 2))).Number.ShouldBe(NoOneShotRange);
             (await TrancountAsync(connection)).ShouldBe(0, "the refusal rolled the transaction back");
         }
 
