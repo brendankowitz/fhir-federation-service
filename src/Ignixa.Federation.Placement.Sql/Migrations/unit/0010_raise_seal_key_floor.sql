@@ -1,11 +1,12 @@
 -- The seal-key-floor procedure (vNext A3.4a-3, design row 6 and section 3, S4.4, Addendum 17): the recovery identity's
--- way to raise SealKeyFloor, the lowest identity-key version allowed to seal, for the active recovery while the gate is
--- Closed. It only raises: custody versions increase and are never reused (A10 Q7). Every raise invalidates the approval
--- (S4.1): it NULLs ApprovalId and ApprovalDigest and adds 1 to GateVersion. It records one
--- GateTransition(RaiseSealKeyFloor) carrying @recoveryId and @activationId, keyed by the caller's @transitionId, with an
--- EvidenceDigest the procedure computes over the request (below), so a retry is matched against exactly the floor it
--- carries. The operator order of S4.4 is documented, not enforced here: custody issues the new version, the migrator
--- provisions its counter at 0, recovery raises the floor, and only then does custody make the version current.
+-- way to raise SealKeyFloor, the lowest replay-encryption key version allowed to seal (not the identity key, which has no
+-- such rotation), for the active recovery while the gate is Closed. It only raises: custody versions increase and are
+-- never reused (A10 Q7). Every raise invalidates the approval (S4.1): it NULLs ApprovalId and ApprovalDigest and adds 1
+-- to GateVersion. It records one GateTransition(RaiseSealKeyFloor) carrying @recoveryId and @activationId, keyed by the
+-- caller's @transitionId, with an EvidenceDigest the procedure computes over the request (below), so a retry is matched
+-- against exactly the floor it carries. The operator order of S4.4 is documented, not enforced here: custody issues the
+-- new replay-encryption key version, the migrator provisions its counter at 0, recovery raises the floor, and only then
+-- does custody make the version current.
 -- It runs inside the caller's transaction and refuses one outside any (51080), with XACT_ABORT, so any refusal or error
 -- rolls the whole transaction back, and with ANSI_WARNINGS ON whatever the caller's session set. Its first statement
 -- after that check takes exclusive F: a locking read of the singleton row WITH (XLOCK, HOLDLOCK, ROWLOCK), serializable,
