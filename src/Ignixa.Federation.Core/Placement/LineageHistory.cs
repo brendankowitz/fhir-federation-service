@@ -15,9 +15,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// nothing.
 /// </para>
 /// <para>
-/// A valid chain can lose its tail without revealing the omission. A pin or receipt whose position lies beyond the head
-/// does not occur on the history, so recovery stays closed; so does one at a sequence the history holds with another
-/// hash or lineage, whatever the head's sequence.
+/// A hash chain cannot detect a cleanly truncated suffix without a surviving witness: a history that lost its tail is
+/// still a valid chain. Only a surviving witness, a sealed receipt or pin recording a later position, reveals the
+/// loss: its position lies beyond the head, so it does not occur on the history and recovery stays closed. So does one
+/// at a sequence the history holds with another hash or lineage, whatever the head's sequence.
 /// </para>
 /// </remarks>
 public sealed class LineageHistory

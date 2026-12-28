@@ -9,17 +9,21 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The register consumes the authority atomically with recording the closure; a second use, for this or any other
-/// recovery, is refused. An identical re-record of the recorded closure replays its receipt and consumes nothing.
-/// Historical closure evidence alone, including the sealed evidence the closure step carries, never authorizes a new
-/// register mutation.
+/// The register consumes the authority atomically with recording the closure. Single use is keyed by shard and
+/// <see cref="AuthorityId"/>: on one shard, a second use, for this or any other recovery, is refused; one recovery that
+/// covers several shards may close each of them with the same authority id, one authority value per shard, and
+/// <see cref="AuthorityId"/> may equal <see cref="RecoveryId"/>. An identical re-record of the recorded closure replays
+/// its receipt and consumes nothing. Historical closure evidence alone, including the sealed evidence the closure step
+/// carries, never authorizes a new register mutation.
 /// </para>
 /// <para>
 /// The authority is interlocked against SQL reopening and supersession. Before SQL approval or a supersession
 /// completes, the outstanding register-mutation requests of the preceding authority are revoked and drained, or an
 /// equivalent durable interlock is established, so a closure request delayed past either transition cannot mutate the
-/// register. No SQL lock spans that external operation. Constructing an authority proves nothing; the register verifies
-/// the grant evidence it carries.
+/// register. No SQL lock spans that external operation. Revocation happens at the credential level, outside
+/// <see cref="IBackendLineageAuthority"/>, which has no member for it: the holder's register-mutation rights are
+/// removed, then its outstanding requests are drained, and once revocation has taken effect the register refuses the
+/// authority. Constructing an authority proves nothing; the register verifies the grant evidence it carries.
 /// </para>
 /// </remarks>
 public sealed record LineageClosureAuthority
@@ -27,7 +31,7 @@ public sealed record LineageClosureAuthority
     /// <summary>Creates a closure-authority value.</summary>
     /// <param name="shard">The one shard whose closure it authorizes.</param>
     /// <param name="recoveryId">The one recovery, SQL's active recovery id, it is bound to.</param>
-    /// <param name="authorityId">The authority's own identifier, consumed by its single use.</param>
+    /// <param name="authorityId">The authority's own identifier, consumed once on <paramref name="shard"/>.</param>
     /// <param name="grantEvidenceHash">The SHA-256 hex of the sealed evidence of the grant.</param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">An id is empty or the hash is not 64 lowercase hex characters.</exception>
@@ -46,7 +50,7 @@ public sealed record LineageClosureAuthority
     /// <summary>Gets the one recovery it is bound to.</summary>
     public Guid RecoveryId { get; }
 
-    /// <summary>Gets the authority's own identifier, consumed by its single use.</summary>
+    /// <summary>Gets the authority's own identifier, consumed once per shard.</summary>
     public Guid AuthorityId { get; }
 
     /// <summary>Gets the SHA-256 hex of the sealed evidence of the grant.</summary>

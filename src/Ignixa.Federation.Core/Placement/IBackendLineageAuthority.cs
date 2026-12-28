@@ -29,6 +29,16 @@ namespace Ignixa.Federation.Core.Placement;
 /// generation, so they are additional defence only and never replace exclusion.
 /// </para>
 /// <para>
+/// The log is the authority: each shard's immutable, hash-chained, ordered log of register entries is the only
+/// authority for everything this contract reads or records. Any mutable state record a provider keeps is an optional
+/// projection of that log, never independent authority. After a crash between appending an entry and updating such a
+/// projection, the log wins. A competing request first reconciles the entry already in the log, replaying it if
+/// identical, before it attempts a successor. Neither a replay nor a stale projection ever moves a shard's state
+/// backwards. A hash chain cannot detect a cleanly truncated suffix without a surviving witness, such as a sealed
+/// receipt or pin recording a later position, so continuity is proved by <see cref="LineageHistory.Contains"/> against
+/// those witnesses, never by the chain alone.
+/// </para>
+/// <para>
 /// One recovery runs in this order: <see cref="CloseAsync"/> records <see cref="LineageRecoveryStep.Closed"/>, only
 /// once an authorized backend-changing operation has been selected; <see cref="RecordAsync"/> records
 /// <see cref="LineageRecoveryStep.Excluded"/>; <see cref="BindRestoreAsync"/> binds the one operation; the operation
@@ -54,7 +64,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// Replay: an identical re-record of any step, of any binding, of an establishment, of a marker or of the genesis
 /// returns its original receipt, for a superseded recovery too, and records nothing new; a request that reuses a
-/// recorded identity without being identical is refused. A <see cref="LineageRecovery.RecoveryId"/> is SQL's active
+/// recorded identity without being identical is refused. A step's receipt is a <see cref="RecoveryReceipt"/>, equal on
+/// every replay; read-time standing, such as a later supersession, is reported separately by
+/// <see cref="GetRecoveryAsync"/>. A <see cref="LineageRecovery.RecoveryId"/> is SQL's active
 /// recovery id; one recovery may cover several shards, so the register keys recoveries by shard and recovery id. A
 /// receipt, replayed or historical, never restores authority: it shows what was recorded, and every new decision
 /// rereads the register.
@@ -122,7 +134,7 @@ public interface IBackendLineageAuthority
     /// <param name="recoveryId">The recovery id, which is SQL's active recovery id.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>
-    /// The recovery at its latest recorded step with that step's receipt and its status at the time of the read; or
+    /// The receipt of the recovery's latest recorded step and its standing at the time of the read; or
     /// <see langword="null"/> when the register has never recorded that recovery for the shard.
     /// </returns>
     /// <remarks>Recovery only. The result is a receipt, never permission.</remarks>
@@ -150,7 +162,7 @@ public interface IBackendLineageAuthority
     /// <param name="recovery">The new recovery at <see cref="LineageRecoveryStep.Closed"/>.</param>
     /// <param name="authority">The single-use closure authority that names this shard and recovery.</param>
     /// <param name="cancellationToken">Cancels the write; the outcome may then be unknown.</param>
-    /// <returns>The recovery as recorded, with its receipt.</returns>
+    /// <returns>The closure's receipt.</returns>
     /// <remarks>
     /// <para>
     /// Record <see cref="LineageRecoveryStep.Closed"/> only when an authorized backend-changing operation has been
@@ -163,6 +175,14 @@ public interface IBackendLineageAuthority
     /// current. Historical closure evidence alone cannot authorize a new register mutation. Before SQL approval or
     /// supersession completes, the caller revokes and drains outstanding register-mutation requests from the preceding
     /// authority, or establishes an equivalent durable interlock. No SQL lock spans this call.
+    /// </para>
+    /// <para>
+    /// Single use is keyed by shard and <see cref="LineageClosureAuthority.AuthorityId"/>: on one shard an authority id
+    /// is consumed once, for one recovery, while one recovery covering several shards may close each of them with the
+    /// same authority id. No member of this contract revokes an authority. Revocation happens at the credential level,
+    /// outside this interface: the holder's register-mutation rights are removed, then its outstanding requests are
+    /// drained. Once revocation has taken effect, the register refuses the authority, so a closure delayed past it
+    /// fails.
     /// </para>
     /// <para>
     /// The register requires authenticated evidence of a committed closure of this activation and database under
@@ -188,7 +208,7 @@ public interface IBackendLineageAuthority
     /// open one, or names none while one is open; or its id is recorded and the request is not identical.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
-    Task<RecordedRecovery> CloseAsync(
+    Task<RecoveryReceipt> CloseAsync(
         LineageRecovery recovery,
         LineageClosureAuthority authority,
         CancellationToken cancellationToken);
@@ -201,8 +221,7 @@ public interface IBackendLineageAuthority
     /// <param name="recovery">The recovery at its next step.</param>
     /// <param name="cancellationToken">Cancels the write; the outcome may then be unknown.</param>
     /// <returns>
-    /// The recovery as recorded, with its receipt; for a <see cref="LineageRecoveryStep.GenerationAdvanced"/> step this
-    /// is the advance's receipt.
+    /// The step's receipt; for a <see cref="LineageRecoveryStep.GenerationAdvanced"/> step this is the advance's receipt.
     /// </returns>
     /// <remarks>
     /// <para>
@@ -221,8 +240,9 @@ public interface IBackendLineageAuthority
     /// for any other operation that could land later. An uncontrolled rollback or failover that occurred before
     /// exclusion is a recovery discrepancy, not a qualifying operation. A witness mismatch alone never permits
     /// advancement, marker repair or reopening; absent that proof the shard keeps its closure, reservations and
-    /// outstanding barriers. SQL opens only after the confirmed <see cref="LineageRecoveryStep.Reopened"/>, the
-    /// witness, sealed evidence, the census and reconciliation approval (issue #139).
+    /// outstanding barriers. After a register recovery, SQL opens only after the confirmed
+    /// <see cref="LineageRecoveryStep.Reopened"/>, the witness, sealed evidence, the census and reconciliation approval
+    /// (issue #139).
     /// </para>
     /// <para>
     /// It refuses <see cref="LineageRecoveryStep.WitnessVerified"/> unless both hold: the witness's
@@ -264,7 +284,7 @@ public interface IBackendLineageAuthority
     /// other operation still outstanding.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
-    Task<RecordedRecovery> RecordAsync(LineageRecovery recovery, CancellationToken cancellationToken);
+    Task<RecoveryReceipt> RecordAsync(LineageRecovery recovery, CancellationToken cancellationToken);
 
     /// <summary>
     /// Durably binds <paramref name="operation"/> to <paramref name="recovery"/>, before the operation executes (issue

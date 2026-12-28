@@ -35,35 +35,69 @@ public sealed class LineageRegisterRecordTests
 
     [Theory]
     [MemberData(nameof(EveryStep))]
-    public void Recorded_RefusesAPositionThatCannotFollowEstablishmentAndTheEarlierSteps(LineageRecoveryStep step)
+    public void Receipt_RefusesAPositionThatCannotFollowEstablishmentAndTheEarlierSteps(LineageRecoveryStep step)
     {
         LineageRecovery recovery = AtStep(step);
 
-        Should.Throw<ArgumentException>(() => new RecordedRecovery(recovery, new RegisterPosition((long)step, Hash(1)), null, true));
-        new RecordedRecovery(recovery, new RegisterPosition((long)step + 1, Hash(1)), null, true).Position.Sequence.ShouldBe((long)step + 1);
+        Should.Throw<ArgumentException>(() => new RecoveryReceipt(recovery, new RegisterPosition((long)step, Hash(1))));
+        new RecoveryReceipt(recovery, new RegisterPosition((long)step + 1, Hash(1))).Position.Sequence.ShouldBe((long)step + 1);
+    }
+
+    [Fact]
+    public void Receipt_RefusesNulls()
+    {
+        Should.Throw<ArgumentNullException>(() => new RecoveryReceipt(null!, new RegisterPosition(2, Hash(1))));
+        Should.Throw<ArgumentNullException>(() => new RecoveryReceipt(AtStep(LineageRecoveryStep.Closed), null!));
+    }
+
+    [Fact]
+    public void Receipt_IsEqualOnlyForTheSameRecoveryAndPosition()
+    {
+        RecoveryReceipt receipt = new(AtStep(LineageRecoveryStep.Excluded), new RegisterPosition(3, Hash(1)));
+
+        new RecoveryReceipt(AtStep(LineageRecoveryStep.Excluded), new RegisterPosition(3, Hash(1))).ShouldBe(receipt);
+        new RecoveryReceipt(AtStep(LineageRecoveryStep.Excluded), new RegisterPosition(4, Hash(1))).ShouldNotBe(receipt);
+        new RecoveryReceipt(AtStep(LineageRecoveryStep.Excluded), new RegisterPosition(3, Hash(2))).ShouldNotBe(receipt);
+        new RecoveryReceipt(AtStep(LineageRecoveryStep.Closed), new RegisterPosition(3, Hash(1))).ShouldNotBe(receipt);
+    }
+
+    [Fact]
+    public void Receipt_ReplayedAfterSupersessionStaysEqualWhileTheReadStandingDiffers()
+    {
+        // The receipt CloseAsync or RecordAsync returned, and an identical replay's receipt after a later supersession.
+        RecoveryReceipt original = new(AtStep(LineageRecoveryStep.Excluded), new RegisterPosition(3, Hash(1)));
+        RecoveryReceipt replayed = new(AtStep(LineageRecoveryStep.Excluded), new RegisterPosition(3, Hash(1)));
+        RecordedRecovery before = new(original, null, true);
+        RecordedRecovery after = new(replayed, Guid.NewGuid(), false);
+
+        replayed.ShouldBe(original);
+        replayed.GetHashCode().ShouldBe(original.GetHashCode());
+        after.Receipt.ShouldBe(before.Receipt);
+        after.ShouldNotBe(before);
     }
 
     [Fact]
     public void Recorded_RefusesAnEmptyOrSelfSupersession()
     {
-        LineageRecovery recovery = AtStep(LineageRecoveryStep.Excluded);
-        RegisterPosition position = new(3, Hash(1));
+        RecoveryReceipt receipt = new(AtStep(LineageRecoveryStep.Excluded), new RegisterPosition(3, Hash(1)));
 
-        Should.Throw<ArgumentException>(() => new RecordedRecovery(recovery, position, Guid.Empty, false));
-        Should.Throw<ArgumentException>(() => new RecordedRecovery(recovery, position, RecoveryId, false));
-        Should.Throw<ArgumentNullException>(() => new RecordedRecovery(null!, position, null, true));
-        Should.Throw<ArgumentNullException>(() => new RecordedRecovery(recovery, null!, null, true));
+        Should.Throw<ArgumentException>(() => new RecordedRecovery(receipt, Guid.Empty, false));
+        Should.Throw<ArgumentException>(() => new RecordedRecovery(receipt, RecoveryId, false));
+        Should.Throw<ArgumentNullException>(() => new RecordedRecovery(null!, null, true));
     }
 
     [Fact]
     public void Recorded_RefusesASupersededRecoveryThatIsLatestOrReopened()
     {
         Guid successor = Guid.NewGuid();
+        RecoveryReceipt sealedReceipt = new(AtStep(LineageRecoveryStep.Sealed), new RegisterPosition(6, Hash(1)));
 
-        Should.Throw<ArgumentException>(() => new RecordedRecovery(AtStep(LineageRecoveryStep.Sealed), new RegisterPosition(6, Hash(1)), successor, true));
-        Should.Throw<ArgumentException>(() => new RecordedRecovery(AtStep(LineageRecoveryStep.Reopened), new RegisterPosition(7, Hash(1)), successor, false));
+        Should.Throw<ArgumentException>(() => new RecordedRecovery(sealedReceipt, successor, true));
+        Should.Throw<ArgumentException>(() => new RecordedRecovery(
+            new RecoveryReceipt(AtStep(LineageRecoveryStep.Reopened), new RegisterPosition(7, Hash(1))), successor, false));
 
-        RecordedRecovery superseded = new(AtStep(LineageRecoveryStep.Sealed), new RegisterPosition(6, Hash(1)), successor, false);
+        RecordedRecovery superseded = new(sealedReceipt, successor, false);
+        superseded.Receipt.ShouldBe(sealedReceipt);
         superseded.SupersededBy.ShouldBe(successor);
         superseded.IsLatest.ShouldBeFalse();
     }
@@ -114,6 +148,22 @@ public sealed class LineageRegisterRecordTests
     public void ClosureAuthority_MayUseTheRecoveryIdAsItsOwnId()
     {
         new LineageClosureAuthority(East, RecoveryId, RecoveryId, Hash(1)).AuthorityId.ShouldBe(RecoveryId);
+    }
+
+    [Fact]
+    public void ClosureAuthority_OneAuthorityIdMayCloseTheSameRecoveryOnEachShardItCovers()
+    {
+        // Single use is keyed by shard and authority id, so each shard gets its own value with the same id.
+        Guid authorityId = Guid.NewGuid();
+        LineageClosureAuthority east = new(East, RecoveryId, authorityId, Hash(1));
+        LineageClosureAuthority west = new(West, RecoveryId, authorityId, Hash(1));
+        LineageRecovery westClosure = LineageRecovery.Close(RecoveryId, new BackendLineage(West, Guid.NewGuid(), 2), Hash(1));
+
+        east.Names(AtStep(LineageRecoveryStep.Closed)).ShouldBeTrue();
+        west.Names(westClosure).ShouldBeTrue();
+        east.Names(westClosure).ShouldBeFalse();
+        west.Names(AtStep(LineageRecoveryStep.Closed)).ShouldBeFalse();
+        east.ShouldNotBe(west);
     }
 
     [Fact]
