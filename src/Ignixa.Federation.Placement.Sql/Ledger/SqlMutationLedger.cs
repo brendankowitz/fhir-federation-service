@@ -542,124 +542,171 @@ internal sealed class SqlMutationLedger : IMutationLedger
     private async Task<ClaimRow?> ReadRowAsync(string ledgerKey, PlacementLockKey ledgerLock, CancellationToken cancellationToken)
     {
         (SqlConnection connection, SqlTransaction transaction) = await _units.BeginReadAsync(cancellationToken).ConfigureAwait(false);
-        await using (connection.ConfigureAwait(false))
-        await using (transaction.ConfigureAwait(false))
+        bool failed = false;
+        try
         {
-            object? locked = await PlacementSqlBoundary.RunAsync(
-                    async () =>
-                    {
-                        await using SqlCommand take = Command(TakeSharedLedgerLock, connection, transaction);
-                        take.Parameters.Add(new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = ledgerLock.LockName });
-                        take.Parameters.Add(new SqlParameter("@timeout", SqlDbType.Int) { Value = _units.LockTimeoutMilliseconds });
-                        return await take.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-                    },
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            // 0 or 1 is held; a timeout (-1), a deadlock (-3), any other result or none at all is the payload-free 503.
-            if (AppLockResult.Read(locked) is not (0 or 1))
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            (StoredIntent? stored, List<(string Key, Guid AdmissionId)> identities) = await PlacementSqlBoundary.RunAsync(
-                    async () =>
-                    {
-                        await using SqlCommand read = Command(ReadIntent, connection, transaction);
-                        read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(ledgerKey) });
-                        await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                        StoredIntent? row = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-                            ? new StoredIntent(
-                                reader.GetString(0),
-                                reader.GetGuid(1),
-                                reader.GetString(2),
-                                reader.GetInt64(3),
-                                reader.GetInt64(4),
-                                reader.GetInt32(5),
-                                (byte[])reader.GetValue(6),
-                                BinaryPrimitives.ReadUInt64BigEndian((byte[])reader.GetValue(7)))
-                            : null;
-                        var keys = new List<(string Key, Guid AdmissionId)>();
-                        await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
-                        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                        {
-                            keys.Add((Convert.ToHexStringLower((byte[])reader.GetValue(0)), reader.GetGuid(1)));
-                        }
-
-                        return (row, keys);
-                    },
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            if (stored is null)
-            {
-                await PlacementSqlBoundary.RunAsync(() => transaction.CommitAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
-                return null;
-            }
-
-            (LedgerReplayFacts facts, Target target) = Open(_opener, ledgerKey, stored, identities);
-
-            // A record is returned only once its attempt is settled: while the latest attempt on the ledger key has no seal
-            // row, the committed row may never be sealed, so the read fails closed rather than return an unsealed record.
-            object? settled = await PlacementSqlBoundary.RunAsync(
-                    async () =>
-                    {
-                        await using SqlCommand latest = Command(LatestLedgerAttempt, connection, transaction);
-                        latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32)
-                        {
-                            Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)).Keyed),
-                        });
-                        return await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-                    },
-                    cancellationToken)
-                .ConfigureAwait(false);
-            if (settled is not 1)
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            // The receipts of both records, from one attempt: the claim's.
-            string claimedKey = LedgerRecordKey(facts);
-            string claimFactsKey = ClaimFactsRecordKey(facts);
-            List<(byte[] Key, Guid Attempt, byte[] Hash)> rows = await PlacementSqlBoundary.RunAsync(
-                    async () =>
-                    {
-                        await using SqlCommand read = Command(ReadClaimReceipts, connection, transaction);
-                        read.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)EvidenceStream.Ledger });
-                        read.Parameters.Add(new SqlParameter("@claimed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimedKey) });
-                        read.Parameters.Add(new SqlParameter("@claimFacts", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimFactsKey) });
-                        await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                        var found = new List<(byte[] Key, Guid Attempt, byte[] Hash)>();
-                        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                        {
-                            found.Add(((byte[])reader.GetValue(0), reader.GetGuid(1), (byte[])reader.GetValue(2)));
-                        }
-
-                        return found;
-                    },
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            var receipts = new Dictionary<string, EvidenceReceipt>(StringComparer.Ordinal);
-            foreach ((byte[] key, Guid attempt, byte[] hash) in rows)
-            {
-                if (!receipts.TryAdd(Convert.ToHexStringLower(key), EvidenceReceipt.ForRecord(attempt, EvidenceStream.Ledger, key, 1, Convert.ToHexStringLower(hash))))
-                {
-                    throw new PlacementUnavailableException();
-                }
-            }
-
-            if (!receipts.TryGetValue(claimedKey, out EvidenceReceipt? claimedReceipt)
-                || !receipts.TryGetValue(claimFactsKey, out EvidenceReceipt? claimFactsReceipt)
-                || claimedReceipt.AttemptId != claimFactsReceipt.AttemptId)
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            // Releases F and K; the connection then closes as this method returns, before either evidence read.
-            await PlacementSqlBoundary.RunAsync(() => transaction.CommitAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
-            return new ClaimRow(stored, identities, facts, target, claimedReceipt, claimFactsReceipt);
+            return await ReadUnderLocksAsync(ledgerKey, ledgerLock, connection, transaction, cancellationToken).ConfigureAwait(false);
         }
+        catch
+        {
+            failed = true;
+            throw;
+        }
+        finally
+        {
+            await ReleaseAsync(connection, transaction, failed, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    // Disposing the transaction (a rollback, unless it committed) and then the connection is SqlClient I/O too, so it runs
+    // inside the boundary: SqlClient's own failure there is the payload-free 503, never its InvalidOperationException. The
+    // connection is disposed even when the transaction's disposal fails. After a read that already failed, a failure here
+    // never replaces the read's own.
+    private static async Task ReleaseAsync(SqlConnection connection, SqlTransaction transaction, bool readFailed, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await PlacementSqlBoundary.RunAsync(
+                    async () =>
+                    {
+                        try
+                        {
+                            await transaction.DisposeAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            await connection.DisposeAsync().ConfigureAwait(false);
+                        }
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception failure) when (readFailed && failure is PlacementUnavailableException or OperationCanceledException or SqlException)
+        {
+            // The read's own failure stands. (What leaves the boundary is a 503, the caller's cancellation or a SQL error,
+            // which ReadAsync maps.)
+        }
+    }
+
+    // The read itself, on the fenced connection and transaction: K shared, the locked reads, then COMMIT, which releases F
+    // and K before ReadRowAsync disposes the transaction and the connection.
+    private async Task<ClaimRow?> ReadUnderLocksAsync(
+        string ledgerKey, PlacementLockKey ledgerLock, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        object? locked = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand take = Command(TakeSharedLedgerLock, connection, transaction);
+                    take.Parameters.Add(new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = ledgerLock.LockName });
+                    take.Parameters.Add(new SqlParameter("@timeout", SqlDbType.Int) { Value = _units.LockTimeoutMilliseconds });
+                    return await take.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        // 0 or 1 is held; a timeout (-1), a deadlock (-3), any other result or none at all is the payload-free 503.
+        if (AppLockResult.Read(locked) is not (0 or 1))
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        (StoredIntent? stored, List<(string Key, Guid AdmissionId)> identities) = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand read = Command(ReadIntent, connection, transaction);
+                    read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(ledgerKey) });
+                    await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    StoredIntent? row = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                        ? new StoredIntent(
+                            reader.GetString(0),
+                            reader.GetGuid(1),
+                            reader.GetString(2),
+                            reader.GetInt64(3),
+                            reader.GetInt64(4),
+                            reader.GetInt32(5),
+                            (byte[])reader.GetValue(6),
+                            BinaryPrimitives.ReadUInt64BigEndian((byte[])reader.GetValue(7)))
+                        : null;
+                    var keys = new List<(string Key, Guid AdmissionId)>();
+                    await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        keys.Add((Convert.ToHexStringLower((byte[])reader.GetValue(0)), reader.GetGuid(1)));
+                    }
+
+                    return (row, keys);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (stored is null)
+        {
+            await PlacementSqlBoundary.RunAsync(() => transaction.CommitAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+
+        (LedgerReplayFacts facts, Target target) = Open(_opener, ledgerKey, stored, identities);
+
+        // A record is returned only once its attempt is settled: while the latest attempt on the ledger key has no seal
+        // row, the committed row may never be sealed, so the read fails closed rather than return an unsealed record.
+        object? settled = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand latest = Command(LatestLedgerAttempt, connection, transaction);
+                    latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32)
+                    {
+                        Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)).Keyed),
+                    });
+                    return await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (settled is not 1)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        // The receipts of both records, from one attempt: the claim's.
+        string claimedKey = LedgerRecordKey(facts);
+        string claimFactsKey = ClaimFactsRecordKey(facts);
+        List<(byte[] Key, Guid Attempt, byte[] Hash)> rows = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand read = Command(ReadClaimReceipts, connection, transaction);
+                    read.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)EvidenceStream.Ledger });
+                    read.Parameters.Add(new SqlParameter("@claimed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimedKey) });
+                    read.Parameters.Add(new SqlParameter("@claimFacts", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimFactsKey) });
+                    await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    var found = new List<(byte[] Key, Guid Attempt, byte[] Hash)>();
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        found.Add(((byte[])reader.GetValue(0), reader.GetGuid(1), (byte[])reader.GetValue(2)));
+                    }
+
+                    return found;
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        var receipts = new Dictionary<string, EvidenceReceipt>(StringComparer.Ordinal);
+        foreach ((byte[] key, Guid attempt, byte[] hash) in rows)
+        {
+            if (!receipts.TryAdd(Convert.ToHexStringLower(key), EvidenceReceipt.ForRecord(attempt, EvidenceStream.Ledger, key, 1, Convert.ToHexStringLower(hash))))
+            {
+                throw new PlacementUnavailableException();
+            }
+        }
+
+        if (!receipts.TryGetValue(claimedKey, out EvidenceReceipt? claimedReceipt)
+            || !receipts.TryGetValue(claimFactsKey, out EvidenceReceipt? claimFactsReceipt)
+            || claimedReceipt.AttemptId != claimFactsReceipt.AttemptId)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        // Releases F and K; the connection then closes as this method returns, before either evidence read.
+        await PlacementSqlBoundary.RunAsync(() => transaction.CommitAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+        return new ClaimRow(stored, identities, facts, target, claimedReceipt, claimFactsReceipt);
     }
 
     // Every ledger statement runs with the units' command timeout: above their server-side lock wait, and never infinite.
