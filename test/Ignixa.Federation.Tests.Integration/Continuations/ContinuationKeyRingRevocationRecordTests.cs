@@ -1107,7 +1107,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
 
         RevocationEntry unreadable = RevocationEntry.ForKey(first, DateTimeOffset.UtcNow);
         string path = Path.Combine(ring.Record.Path, unreadable.FileName);
-        Action giveBack = WriteUnreadable(path, unreadable.Content.ToArray());
+        UnreadableFile entryFile = WriteUnreadable(path, unreadable.Content.ToArray());
         try
         {
             WriteEntry(ring.Record, RevocationEntry.ForKey(second, DateTimeOffset.UtcNow));
@@ -1123,7 +1123,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         }
         finally
         {
-            giveBack();
+            entryFile.Remove();
         }
     }
 

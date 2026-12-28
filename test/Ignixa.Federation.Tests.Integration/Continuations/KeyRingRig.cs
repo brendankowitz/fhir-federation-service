@@ -73,16 +73,41 @@ internal static class KeyRingRig
     /// <summary>
     /// Creates a file whose content this process can't read, unreadable from the moment it has its name: it is written and
     /// restricted under a temporary name no reader lists, then renamed into place, so a replica checking meanwhile never
-    /// reads its content. Returns how to give reading back.
+    /// reads its content. The only way to end it is <see cref="UnreadableFile.Remove"/>, which takes the name away first.
     /// </summary>
-    public static Action WriteUnreadable(string path, byte[] content)
+    public static UnreadableFile WriteUnreadable(string path, byte[] content)
     {
         string temporary = Path.Combine(Path.GetDirectoryName(path)!, $"{Guid.NewGuid():N}.tmp");
         SharedFiles.WriteAllBytes(temporary, content);
         DenyReading(temporary);
         File.Move(temporary, path);
         Should.Throw<UnauthorizedAccessException>(() => File.ReadAllBytes(path), "reading stays denied once the file has its name");
-        return () => GiveBackReading(path);
+        return new UnreadableFile(path);
+    }
+
+    /// <summary>
+    /// A file made by <see cref="WriteUnreadable"/>. It is never readable under its name: <see cref="Remove"/> renames it out
+    /// of every listed name while it is still unreadable, and only then gives reading back and deletes it, so a replica
+    /// checking meanwhile never reads its content.
+    /// </summary>
+    public sealed class UnreadableFile(string path)
+    {
+        private bool _removed;
+
+        /// <summary>Takes the file's name away, then gives reading back and deletes it.</summary>
+        public void Remove()
+        {
+            if (_removed)
+            {
+                return;
+            }
+
+            _removed = true;
+            string temporary = Path.Combine(Path.GetDirectoryName(path)!, $"{Guid.NewGuid():N}.tmp");
+            File.Move(path, temporary);
+            GiveBackReading(temporary);
+            SharedFiles.Delete(temporary);
+        }
     }
 
     /// <summary>Takes away this process's right to read a file's content (its name stays listed); returns how to give it back.</summary>
