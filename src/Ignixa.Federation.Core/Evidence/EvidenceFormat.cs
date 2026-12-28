@@ -39,22 +39,25 @@ namespace Ignixa.Federation.Core.Evidence;
 /// scope, key ID, key version and ciphertext.
 /// </para>
 /// <para>
-/// Version 1 is NOT FROZEN. The owner's pending decision on erasure of protected claim facts (crypto-shredding of key
-/// segments only; evidence blobs are WORM, so deleting them is not an erasure mechanism) may change this envelope's
-/// shape before version 1 is frozen. Until then no production evidence is written (dispatch is disabled and no shard is
-/// write-activated), so a change to version 1's shape breaks no stored document. After the freeze, any shape change
-/// ships as version 2.
+/// Evidence format v1 has two stabilization milestones and one compatibility freeze (Astra Addendum 13). Part 1
+/// establishes the stable outer-format candidate. Part 2 completes the protected ClaimFacts plaintext layouts and their
+/// recovery semantics. Neither milestone alone establishes an immutable compatibility promise. Until both have passed and
+/// the final freeze is explicitly recorded, v1 may change only by an explicit design ruling accompanied by an impact
+/// assessment, updated canonical vectors and passing compatibility and recovery tests. No production evidence may be
+/// written before the final freeze. After the final freeze, an incompatible change requires a new format version.
 /// </para>
 /// <para>
-/// The format completes in two parts (#169). The outer format (envelope, record, manifest, seal and the closed
-/// transition set of <see cref="EvidenceTransitions"/>, <see cref="EvidenceTransitions.Registered"/> and
-/// <see cref="EvidenceTransitions.Administered"/> included) becomes a stable candidate after #164 PR1 (#172), #169
-/// and the evidence-only unit rebuild (PR2). The protected claim-facts plaintext layout, its census and import
-/// placement tags 2 and 3 included, has its own version discriminator and completes only once those codecs exist and
-/// the unit rebuild rebuilds them. The two parts harden together in one final freeze, before any production evidence
-/// may be written. Until both parts have passed and the final freeze is explicitly recorded, version 1 may change
-/// only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors and passing
-/// compatibility and recovery tests.
+/// Part 1 covers the canonical segmented protected envelope, evidence records, manifests, commit seals, receipt grammar,
+/// hash domains, adoption rules, supported transition vocabulary (<see cref="EvidenceTransitions"/>), structural
+/// sequence rules and encoded size and count limits. The manifest binds ordered members, receipts, predecessors,
+/// dependencies and affected keys; only the post-COMMIT seal binds the committed catalog range and ordered mutation
+/// mapping. No precommit document carries a final catalog watermark. The full contract text, Part 2's requirements
+/// (census and import placement tags 2 and 3 included) and the final freeze are in docs/vnext/write-placement.md.
+/// </para>
+/// <para>
+/// The owner's pending decision on erasure of protected claim facts (crypto-shredding of key segments only; evidence
+/// blobs are WORM, so deleting them is not an erasure mechanism) is outside the freeze: the payload is segmented so it
+/// fits without a shape change, and an unsupported payload profile, scope or version fails closed.
 /// </para>
 /// </remarks>
 public static class EvidenceFormat

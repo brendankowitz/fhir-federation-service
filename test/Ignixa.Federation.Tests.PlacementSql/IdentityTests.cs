@@ -120,11 +120,12 @@ public sealed class IdentityTests(SqlServerContainer sql)
     }
 
     /// <summary>A contained database migrated with the <c>exact</c> case, holding a runtime user with no grants yet.</summary>
-    private async Task<TestDatabase> MigratedWithRuntimeUserAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync(contained: true);
-        await PlacementSchema.MigrateAsync(Catalogs.For("exact"), db.ConnectionString, Options, Ct);
-        await db.ExecuteAsync($"CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';");
-        return db;
-    }
+    private Task<TestDatabase> MigratedWithRuntimeUserAsync() =>
+        sql.PreparedDatabaseAsync(
+            async db =>
+            {
+                await PlacementSchema.MigrateAsync(Catalogs.For("exact"), db.ConnectionString, Options, Ct);
+                await db.ExecuteAsync($"CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';");
+            },
+            contained: true);
 }

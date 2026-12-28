@@ -306,6 +306,18 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   still reports its key, a missing, extra or duplicate row, a row written twice in one unit (so reserve-then-transition
   is refused), or an unrecorded write rolls the unit back with a payload-free 503 and nothing appended. No migration and
   no grant change. See [write placement](docs/vnext/write-placement.md#a33c-2b-implementation-freeze-time-catalog-read-back-refusal-kept).
+- **Placement SQL: index seeks on the multi-key reads (#178; catalog commits still refused).** The settlement barrier,
+  the catalog's owner probe and identity read, the chain head read's `Receipt` join, the latest-attempt reads (a unit
+  opening, a ledger read), the ledger's claim-receipt read, the ledger's identity reads (a claim's read-back and a replay
+  read) and settlement's membership, receipt and position reads now read `WITH (READCOMMITTEDLOCK, FORCESEEK)`. Unhinted, CI showed the barrier, the `Receipt` join and the
+  claim-receipt read scanning nearly empty tables and waiting on another unit's uncommitted, unrelated rows, which can
+  block or deadlock two units with disjoint keys. A seek by key does not scan unrelated rows; SQL Server still chooses
+  the lock granularity, so page or table locks, or lock escalation, can still make a read wait, up to the command
+  timeout, which is then a 503; nor does an unnamed `FORCESEEK` rule out a seek on a shorter key prefix. Reads of one row
+  by primary key stay unhinted (the catalog's enlisted branches share one hint), and so do standalone catalog reads,
+  which read a snapshot. A unit test requires every statement naming a `[unit]`, `[placement]` or `[ledger]` table to be
+  classified as sought or exempt. No migration and no grant change. See
+  [write placement](docs/vnext/write-placement.md#178-implementation-index-seeks-on-the-multi-key-reads).
 - **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
   `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
   row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same
@@ -343,6 +355,53 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   it; no create claim could be won then, so a unit with a reservation was refused at that match (since #164 a single
   standalone create can be claimed, and its own pair passes the match). A ledger claim in a unit of another key lineage is documented as what it is since #154,
   a foreign unit (`ArgumentException`, not doomed).
+  - **Placement SQL: tests for the remaining create reservation rules (#190; tests only).** Five rules that were
+    implemented but had no tests now do:
+    - a reserve whose K misses either identity or either chain head asks to widen and dooms the unit before any write;
+    - a complete pair with a retired target is a `Retired` conflict and writes nothing;
+    - a stored retired sentinel reads as unavailable, never as retired;
+    - a stored sentinel at `sentinel.For(target)` whose resource key names another id is a `503` at reserve, never
+      `Occupied`;
+    - a sentinel transition is refused as an argument error naming the expected row, for every next state and both key
+      kinds, even when the offered row exactly matches the stored sentinel and its chain head.
+
+    No product code changes.
+- **Placement.Sql: bootstrap and close the activation gate (vNext A3.4a-2).** `unit/0005_bootstrap_activation` and
+  `unit/0006_close_activation` add `[unit].[BootstrapActivation]`, which creates the activation row `Closed` at
+  `GateVersion` 1 with the platform incarnation, and `[unit].[CloseActivation]`, which closes the gate under a new
+  recovery by compare-and-set on `GateVersion` and clears the approval. Both take exclusive F first, run only inside the
+  caller's transaction, record a `GateTransition` keyed by a caller-chosen `TransitionId`, and resolve a lost reply only
+  by an exact match of that transition. A recorded `RecoveryId` never closes again. Only the recovery identity holds
+  `EXECUTE` on them; the runtime and the publisher get nothing. Neither opens the gate.
+- **Placement SQL: freeze-time placement coverage, genesis-only settlement and the reservation's epoch pin (vNext
+  A3.3c-2c-1; catalog commits still refused).**
+  - **Coverage at freeze.** A unit's placement geneses must be exactly what the pairs its winning claims owe derive,
+    by the rule `RebuildUnit` applies (`PlacementCoverage.Match`, now public). The check runs at freeze, after the pair
+    match and before any append or attempt insert. Otherwise the unit is a payload-free 503 with
+    `RefusedAt = PlacementCoverage`, so a standalone assignment claim is now refused there instead of at R2.
+  - **Settlement.** An attempt with a placement member after its chain's genesis is `Uncertain`: settlement neither verifies,
+    adopts nor writes an evidence-store seal for it, and inserts no SQL seal row.
+  - **Registering a later `Assigned`** dooms the unit and throws `ArgumentException`.
+  - **Epoch pin.** `IPlacementCatalog.ReserveCreateAsync` takes the placement epoch the create's claim pinned (a public
+    Core interface change). A reservation whose key's assignment is at another epoch is a 503 before anything is
+    recorded, ahead of `ShardMismatch`.
+  - **Plumbing.** `SqlPlacementUnits` takes the key protector in place of its key id.
+  - **Protector calls.** The coverage derives 2P + K + A record keys under F and K (P owed pairs, K distinct keys among
+    them, A `Assigned` geneses): 4 for a standalone create of a new key, none for a unit that owes no pair (#159).
+
+  No migration and no grant change; R2 stays.
+- **Placement.Sql: re-key, re-pin and raise the seal key floor (vNext A3.4a-3).** `unit/0008_rekey_activation`,
+  `unit/0009_repin_activation` and `unit/0010_raise_seal_key_floor` add `[unit].[RekeyActivation]`, which moves a
+  restored copy, `Open` or `Closed`, to a fresh activation under its fresh database name from an exactly matched source
+  pair and leaves it `Closed`, `[unit].[RepinActivation]`, which sets the R4 pins, and `[unit].[RaiseSealKeyFloor]`,
+  which raises the floor. Each takes exclusive F first, refuses forced delayed durability and the wrong database before
+  a retry, compares the expected `GateVersion`, clears the approval, and records a `GateTransition` whose
+  `EvidenceDigest` binds the request: re-key's caller-supplied authorization digest, or a SHA-256 the procedure computes
+  over a versioned tag and the big-endian values. A lost reply resolves only on an exact match. Re-pin and the floor act
+  for the active recovery only and never lower a value; re-key may replace the active recovery only with a fresh id.
+  `unit/0007_gate_transition_predecessor` adds `[unit].[GateTransition].[PredecessorActivationId]`, set exactly on a
+  `Rekey` transition, so the history keeps the whole lineage and re-key never reuses an activation id, the first one of
+  an upgraded pre-gate row included. Only the recovery identity holds `EXECUTE` on them. None opens the gate.
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
   `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,
@@ -443,6 +502,20 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   final freeze before any production evidence. Until both parts have passed and the final freeze is explicitly recorded,
   v1 may change only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors
   and passing compatibility and recovery tests.
+- **A whole committed unit rebuilds from sealed evidence with no SQL (#164).** `ClaimEvidence.RebuildUnit` (Core) takes
+  a unit's stored manifest, its receipt, its stored seal and every member as stored (`StoredMember`), and returns a
+  `RebuiltUnit`: every claim at version 0, single creates included, the assignments and reserved pairs the creates
+  derive, each catalog member's version from the seal's range, and the counter floor that range sets. The unit's
+  placement geneses must be exactly the ones its `CreatePair` entries explain, each once, and its affected keys must
+  cover their locks. Unsupported operations fail closed with the payload-free `PlacementUnavailableException`: any
+  `Registered` member, the census chain (any `Administered`, any `census` claim), any ledger or placement record after
+  genesis, an `Assigned` after sequence 1, and a transaction or batch claim. So do a unit binding other than the one its
+  members compute in manifest order, and two claims sharing an admission id, which `[ledger].[Intent]` cannot hold.
+  `ClaimEvidence.Rebuild` now refuses any unit with a catalog member. write-placement.md and `EvidenceFormat` carry
+  Astra Addendum 13: evidence format v1 has two stabilization milestones (Part 1, the outer-format candidate; Part 2,
+  the claim-facts plaintext layouts and their recovery) and one final compatibility freeze, the structural sequence
+  rules (`Assigned` structurally legal at any positive sequence, accepted only at 1), and the open producer that must
+  fit or be excluded before the final freeze (#181); control evidence (#187) is mandatory for that freeze.
 
 - **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
   `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
@@ -456,6 +529,32 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   unit test and the writer's test project guard that. The production erasure profile (#157) still blocks production
   evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race, oversized-blob and
   missing-container tests against Azurite, and its stub-transport tests.
+
+- **Control-bearing units are excluded from the Part 1 candidate; control evidence is a prerequisite of the final v1
+  freeze (Addendum 14, #180, #187).** A ruling and its contract text, no behaviour change and no golden vector changed.
+  Evidence format v1 stays NOT FROZEN: the Part 1 candidate excludes control-bearing units, so it carries no control
+  keys, the pending-membership `CHECK` stays at key classes 1-4 and `SqlPlacementCatalog` still refuses control stages M
+  and E (the message now names the ruling). The manifest reserves an optional `controlKeys` member, after `affectedKeys`
+  and before `dependencies`, omitted when empty, for classes 5 and 6; the Part 1 decoder refuses it wherever it occurs,
+  an empty array included, and now has tests pinning that and the refusal of a class 5 or 6 lock key. Control evidence
+  (#187), with the `CHECK`-widening migration, is mandatory before the final v1 freeze and before any provider takes
+  stages M or E. Production dispatch stays off until then, and Joined is required for every backend send, a
+  single-replica preview included. See
+  [the ruling](docs/vnext/decisions.md#v4-ruling-control-evidence-and-the-final-v1-freeze-addendum-14-180).
+
+- **Manifest dependency accounting closed, bound retained at 64 (vNext
+  [#181](https://github.com/brendankowitz/fhir-federation-service/issues/181), Astra Addendum 15; docs and tests
+  only).** `docs/vnext/write-placement.md` now states the accounting: a manifest's dependencies are one canonical set
+  in which an attempt counts once however many references reach it, an external predecessor attempt is mandatory but
+  does not count against `MaxReliedOnDependencies` (64), and a producer checks the bound before its first append and
+  refuses an over-bound unit without appending. The catalog reliance exemption is conditional on recovery proving
+  completeness independently ([#193](https://github.com/brendankowitz/fhir-federation-service/issues/193), required
+  before production writes), recovery must not exclude a named dependency, and the control producers' capacity proof
+  is tracked by [#187](https://github.com/brendankowitz/fhir-federation-service/issues/187) before the final freeze.
+  No constant, vector or source change. New tests pin that references to one attempt count once, that predecessor
+  attempts consume no allowance (70 predecessors plus 64 others is accepted, 65 refused, through the constructor and
+  the decoder), that a dependency on the manifest's own attempt is refused, and that recovery refuses to exclude an
+  attempt a sealed unit names as a relied-on dependency.
 
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled

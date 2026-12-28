@@ -160,9 +160,10 @@ public sealed class EvidenceManifest
 
     /// <summary>
     /// Gets the complete frozen lock set K: keyed lock identifiers only, including absent keys, every transaction
-    /// entry and every evidence head. It holds no reversible bytes. Pending-seal obligations persist the same set
-    /// (plus, for a control change, the control keys the manifest records beside it, which are never locked), and
-    /// recovery reacquires exactly this set.
+    /// entry and every evidence head. It holds no reversible bytes. Pending-seal obligations persist the same set, and
+    /// recovery reacquires exactly this set. Control keys (classes 5 and 6) are never in it: the Part 1 candidate
+    /// excludes control-bearing units and reserves the optional <c>controlKeys</c> member for them (decisions, Addendum 14, #180;
+    /// control evidence is tracked in #187).
     /// </summary>
     public PlacementLockSet AffectedKeys { get; }
 
@@ -380,7 +381,13 @@ public sealed class EvidenceManifest
     /// <c>members</c> (each <c>blobName</c>, <c>contentHash</c>, then <c>predecessor</c> with its own <c>blobName</c> and
     /// <c>contentHash</c>, omitted at genesis), <c>affectedKeys</c> in canonical lock order (each <c>class</c> as its
     /// number, <c>keyed</c>, <c>keyId</c> and <c>keyFormatVersion</c>) and <c>dependencies</c> (each <c>attemptId</c>
-    /// and <c>contentHash</c>). The text rules are <see cref="EvidenceFormat"/>'s; version 1 is NOT FROZEN.
+    /// and <c>contentHash</c>). The text rules are <see cref="EvidenceFormat"/>'s; version 1 is a stable candidate,
+    /// changed only by an explicit design ruling with updated vectors and an impact assessment.
+    /// </para>
+    /// <para>
+    /// The Part 1 candidate emits no <c>controlKeys</c> member and its decoder refuses one wherever it occurs, an empty
+    /// array included. The member is reserved immediately after <c>affectedKeys</c> and before <c>dependencies</c>, omitted
+    /// when empty, for the control evidence that must exist before the final v1 freeze (decisions, Addendum 14, #180; #187).
     /// </para>
     /// <para>Every manifest the constructor accepts encodes within <see cref="MaxManifestBytes"/>.</para>
     /// </remarks>

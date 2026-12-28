@@ -40,12 +40,16 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// </remarks>
 internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitContext
 {
+    // Every unit reads each chain's head. ChainHead and Attempt are read by their whole primary keys. Receipt is sought by
+    // position (FORCESEEK, #178): UQ_Receipt_Position is its only index a position can seek, and it covers AttemptId (the
+    // clustered key) but not ContentHash, so the plan is that seek and a key lookup. Unhinted, a nearly empty Receipt was
+    // scanned and waited on another unit's uncommitted receipts (CI run 52293629350).
     private const string ReadHead =
         """
         SELECT h.[Sequence], h.[ContentHash], h.[AttemptId], a.[ManifestContentHash], r.[AttemptId], r.[ContentHash]
         FROM [unit].[ChainHead] h WITH (READCOMMITTEDLOCK)
         LEFT JOIN [unit].[Attempt] a WITH (READCOMMITTEDLOCK) ON a.[AttemptId] = h.[AttemptId]
-        LEFT JOIN [unit].[Receipt] r WITH (READCOMMITTEDLOCK) ON r.[Stream] = h.[Stream] AND r.[RecordKey] = h.[RecordKey] AND r.[Sequence] = h.[Sequence]
+        LEFT JOIN [unit].[Receipt] r WITH (READCOMMITTEDLOCK, FORCESEEK) ON r.[Stream] = h.[Stream] AND r.[RecordKey] = h.[RecordKey] AND r.[Sequence] = h.[Sequence]
         WHERE h.[Stream] = @stream AND h.[RecordKey] = @key;
         """;
 
@@ -272,7 +276,10 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// recording dooms the unit.
     /// </remarks>
     /// <param name="change">The change, with the facts and head lock the provider derived.</param>
-    /// <exception cref="ArgumentException">The change's head lock is not an evidence head lock.</exception>
+    /// <exception cref="ArgumentException">
+    /// The change's head lock is not an evidence head lock, or the change is a placement <c>Assigned</c> after its chain's
+    /// genesis (A3.3c-2c-1: no rebuild restores one); the unit is doomed.
+    /// </exception>
     /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold the head lock; the unit is doomed.</exception>
     /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
     internal void RecordChange(UnitChange change)
@@ -282,6 +289,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         {
             Doom();
             throw new ArgumentException("A change needs its chain's evidence head lock.", nameof(change));
+        }
+
+        // Every provider registers here, so this is the one place a later Assigned (a reassignment) is refused until a
+        // rebuild can restore one.
+        if (change.Stream == EvidenceStream.Placement && change.Transition == EvidenceTransitions.Assigned && change.Sequence != 1)
+        {
+            Doom();
+            throw new ArgumentException("A placement Assigned is only its chain's genesis.", nameof(change));
         }
 
         RequireLocks([change.HeadLock]);
@@ -400,6 +415,30 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         if (!CreatePairsMatched.Value)
         {
             RefusedAt = SqlUnitStage.PairMatch;
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        // At freeze, before any evidence append (A3.3c-2c-1): the unit's placement geneses are exactly what the pairs its
+        // winning claims owe derive, by the rule a rebuild applies (PlacementCoverage), so the unit can commit only what a
+        // rebuild restores. The match above alone checks owners and sentinels; this one refuses a standalone Assigned, an
+        // Assigned no owed pair accounts for, and creates under one key that disagree on its shard or epoch. It derives
+        // record keys under F and K (UnitChanges.PlacementCovered counts them); none for a unit that owes no pair. A protector
+        // that fails there (disposed, or a remote one, #159) is a store failure at freeze like its neighbours': rolled back,
+        // payload-free, nothing of its failure passed on.
+        bool covered;
+        try
+        {
+            covered = UnitChanges.PlacementCovered(_units.Keys, [.. _winningClaims.SelectMany(CreateEvidence.PairsOf)], _changes);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            covered = false;
+        }
+
+        if (!covered)
+        {
+            RefusedAt = SqlUnitStage.PlacementCoverage;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }

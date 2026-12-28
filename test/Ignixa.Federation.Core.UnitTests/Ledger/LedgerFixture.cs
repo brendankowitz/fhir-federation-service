@@ -19,20 +19,24 @@ internal sealed class LedgerFixture
     public const string InteractionKind = "update";
     public const string Alias = "k7q2";
 
-    public LedgerFixture(string suffix = "1", string interactionKind = InteractionKind)
+    // The identity's shard is the fixture's alias unless another is given, for a create placed on another shard. The
+    // admission, the resource and the sentinel are fresh (the resource by the suffix) unless given, for two claims of one
+    // unit that share one.
+    public LedgerFixture(
+        string suffix = "1", string interactionKind = InteractionKind, string alias = Alias, Guid? admissionId = null, string? resource = null, SentinelId? sentinel = null)
     {
         Interaction = interactionKind;
         RawIdempotencyKey = $"raw-idempotency-key-5d0c-{suffix}";
         StableCaller = $"caller-oid-8b14-{suffix}";
-        ResourceIdText = $"resource-id-3e71-{suffix}";
+        ResourceIdText = $"resource-id-3e71-{resource ?? suffix}";
         Body = $$"""{"resourceType":"Patient","id":"{{ResourceIdText}}","name":[{"family":"Body-Marker-{{suffix}}"}]}""";
-        Identities = [new QualifiedIdentity(ShardAlias.Parse(Alias), ResourceType.Parse("Patient"), ResourceId.Parse(ResourceIdText))];
+        Identities = [new QualifiedIdentity(ShardAlias.Parse(alias), ResourceType.Parse("Patient"), ResourceId.Parse(ResourceIdText))];
         Token = Keys.ProtectIdempotencyKey(Encoding.UTF8.GetBytes(RawIdempotencyKey));
         LedgerKey = Keys.ProtectLedgerLookup(PlacementFrame.Ledger(Federation, StableCaller, Interaction, Token));
         Fingerprint = Keys.ProtectFingerprint(Encoding.UTF8.GetBytes(Body));
-        AdmissionId = Guid.NewGuid();
+        AdmissionId = admissionId ?? Guid.NewGuid();
         Target = new Target(ShardAlias.Parse(Alias), 3, 7);
-        Sentinel = SentinelId.New();
+        Sentinel = sentinel ?? SentinelId.New();
         Key = PlacementKey.CreateResource(PlacementScope.Parse("fixture"), Identities[0].Type, Identities[0].Id);
     }
 

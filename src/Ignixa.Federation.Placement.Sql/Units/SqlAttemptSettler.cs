@@ -28,7 +28,9 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// so this settler never returns <see cref="AttemptOutcome.ProvenRolledBack"/>. Only fenced recovery exclusion sets
 /// such an attempt aside, and that is not a rollback (see "Single-attempt settlement" in
 /// <c>docs/vnext/write-placement.md</c>). An attempt whose committed range does not cover exactly its manifest's catalog
-/// members is <see cref="AttemptOutcome.Uncertain"/>; one that does seals with that range.
+/// members is <see cref="AttemptOutcome.Uncertain"/>; one that does seals with that range, unless a catalog member is
+/// after its chain's genesis (sequence above 1), which no rebuild restores yet: that attempt is
+/// <see cref="AttemptOutcome.Uncertain"/> too.
 /// </para>
 /// <para>
 /// Store failures are payload-free <see cref="PlacementUnavailableException"/>, and so is a deadlock: only
@@ -42,22 +44,26 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
     // [placement].[AdvanceCatalogCounter] cannot give the attempt a range between this read of its range and the seal
     // built from it. An advance waits on the row, and once the seal commits it refuses the sealed attempt. UPDLOCK reads
     // the latest committed row, as READCOMMITTEDLOCK did; it is the row settlement already reads, after F and K, so no
-    // new lock order.
+    // new lock order. The attempt and its seal are single rows read by primary key. Its membership (through
+    // IX_PendingMembership_AttemptId) and its receipts (the prefix of PK_Receipt) are several rows each, sought
+    // (FORCESEEK, #178) so they never scan past other units' uncommitted rows.
     private const string ReadAttempt =
         """
         SELECT [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]
         FROM [unit].[Attempt] WITH (UPDLOCK, ROWLOCK) WHERE [AttemptId] = @attempt;
         SELECT [KeyClass], [Keyed]
-        FROM [unit].[PendingMembership] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt ORDER BY [KeyClass], [Keyed];
+        FROM [unit].[PendingMembership] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [AttemptId] = @attempt ORDER BY [KeyClass], [Keyed];
         SELECT [Stream], [RecordKey], [Sequence], [ContentHash]
-        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt ORDER BY [Ordinal];
+        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [AttemptId] = @attempt ORDER BY [Ordinal];
         SELECT [ContentHash] FROM [unit].[Seal] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt;
         """;
 
+    // One row, but by UQ_Receipt_Position and a key lookup for ContentHash, not by the primary key: the shape the chain head
+    // read's receipt join had when it scanned unhinted (CI run 52293629350), so it is sought too (FORCESEEK, #178).
     private const string ReadPosition =
         """
         SELECT [AttemptId], [ContentHash]
-        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK) WHERE [Stream] = @stream AND [RecordKey] = @key AND [Sequence] = @sequence;
+        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [Stream] = @stream AND [RecordKey] = @key AND [Sequence] = @sequence;
         """;
 
     private const string ReadManifestHash =
@@ -137,6 +143,15 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
         // attempt row's, which must cover exactly the manifest's n catalog members (n derived from the verified manifest,
         // never from a caller); any other range writes no seal and leaves the attempt pending.
         if (CommitSeal.FromCommitted(manifest, manifestReceipt, catalogCount, catalogFirst) is not { } expected)
+        {
+            return AttemptOutcome.Uncertain;
+        }
+
+        // A3.3c-2c-1 (b): only placement geneses are sealed. A rebuild restores nothing after a chain's genesis, so an
+        // attempt with any placement member after sequence 1 stays unsealed, whatever its range, until #168 can rebuild
+        // it. From the verified manifest alone, no record read: it returns without verifying or adopting an evidence-store seal,
+        // without writing one, and without inserting a SQL seal row. (A SQL seal row already read above is left as it is.)
+        if (manifest.CatalogMutations.Any(member => member.Sequence != 1))
         {
             return AttemptOutcome.Uncertain;
         }

@@ -16,12 +16,13 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// The manifest's canonical bytes (<see cref="EvidenceManifest.Encode"/>), its strict decoder and the unit caps.
 /// </summary>
 /// <remarks>
-/// The known-answer vector is evidence format version 1, which is NOT FROZEN: it may change until v1 freeze, and is
+/// The known-answer vector is evidence format version 1, a stable candidate (see <see cref="EvidenceFormat"/>): until the
+/// final freeze it changes only by an explicit design ruling with an updated vector and an impact assessment, and it is
 /// immutable after it.
 /// </remarks>
 public sealed class EvidenceManifestCodecTests
 {
-    // KAT (may change until v1 freeze): a ledger genesis member, a placement member whose predecessor another attempt
+    // KAT (changes only by an explicit v1 ruling): a ledger genesis member, a placement member whose predecessor another attempt
     // wrote (so that attempt is a dependency) and the next placement member on the same chain.
     private const string Kat =
         """{"formatVersion":1,"attemptId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","activationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","unitBinding":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","members":[{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/ledger/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/0000000001.json","contentHash":"1111111111111111111111111111111111111111111111111111111111111111"},{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000003.json","contentHash":"3333333333333333333333333333333333333333333333333333333333333333","predecessor":{"blobName":"attempts/cccccccc-cccc-4ccc-8ccc-cccccccccccc/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000002.json","contentHash":"2222222222222222222222222222222222222222222222222222222222222222"}},{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000004.json","contentHash":"4444444444444444444444444444444444444444444444444444444444444444","predecessor":{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000003.json","contentHash":"3333333333333333333333333333333333333333333333333333333333333333"}}],"affectedKeys":[{"class":1,"keyed":"1111111111111111111111111111111111111111111111111111111111111111","keyId":"lineage-1","keyFormatVersion":1},{"class":2,"keyed":"2222222222222222222222222222222222222222222222222222222222222222","keyId":"lineage-1","keyFormatVersion":1},{"class":4,"keyed":"3333333333333333333333333333333333333333333333333333333333333333","keyId":"lineage-1","keyFormatVersion":1}],"dependencies":[{"attemptId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","contentHash":"5555555555555555555555555555555555555555555555555555555555555555"}]}""";
@@ -86,8 +87,18 @@ public sealed class EvidenceManifestCodecTests
         string dependency = "{\"attemptId\":\"cccccccc-cccc-4ccc-8ccc-cccccccccccc\",\"contentHash\":\"" + new string('5', 64) + "\"}";
         string externalPredecessor = ",\"predecessor\":{\"blobName\":\"attempts/cccccccc-cccc-4ccc-8ccc-cccccccccccc/placement/"
             + new string('e', 64) + "/0000000002.json\",\"contentHash\":\"" + new string('2', 64) + "\"}";
+
+        // Reserved control keys (#180, Addendum 14): a well-formed class-5 and class-6 entry, so that where each is placed,
+        // and not its shape, is all the decoder can refuse. Each case below changes the known-answer bytes in one place.
+        string control5 = "{\"class\":5,\"keyed\":\"" + new string('4', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
+        string control6 = "{\"class\":6,\"keyed\":\"" + new string('4', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
+        string lastAffected = "{\"class\":4,\"keyed\":\"" + new string('3', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
         return new()
         {
+            { "controlKeys after dependencies", Kat[..^1] + ",\"controlKeys\":[" + control5 + "]}" },
+            { "controlKeys at the reserved position, with a well-formed class 5 entry", Kat.Replace(",\"dependencies\"", ",\"controlKeys\":[" + control5 + "],\"dependencies\"", StringComparison.Ordinal) },
+            { "an empty controlKeys at the reserved position", Kat.Replace(",\"dependencies\"", ",\"controlKeys\":[],\"dependencies\"", StringComparison.Ordinal) },
+            { "a class 6 entry in affectedKeys", Kat.Replace(lastAffected + "]", lastAffected + "," + control6 + "]", StringComparison.Ordinal) },
             { "a raw 0xFF byte in a blob name", StoredDocumentTheoryData.WithRawByte(Kat, "/ledger/", 0xFF) },
             { "whitespace between tokens", Kat.Replace("\"members\":[", "\"members\": [", StringComparison.Ordinal) },
             { "a trailing newline", Kat + "\n" },
@@ -179,6 +190,7 @@ public sealed class EvidenceManifestCodecTests
     [InlineData("unsorted", "dependencies")]
     [InlineData("SQL Server uniqueidentifier order", "dependencies")]
     [InlineData("a duplicate", "dependencies")]
+    [InlineData("a self-reference", "dependencies")]
     [InlineData("a missing predecessor", "members")]
     [InlineData("a missing predecessor, replaced by a relied-on attempt", "members")]
     public void Dependencies_AreOneCanonicalSet_ThroughTheConstructorAndDecode(string dependencyCase, string? refusedParam)
@@ -202,6 +214,44 @@ public sealed class EvidenceManifestCodecTests
                 .ParamName.ShouldBe(refusedParam);
             ShouldBeMalformed(() => EvidenceManifest.Decode(bytes, receipt), dependencyCase);
         }
+    }
+
+    [Theory]
+    [InlineData(3, 4, 64, true)]
+    [InlineData(3, 4, 65, false)]
+    [InlineData(70, 1, 64, true)]
+    [InlineData(70, 1, 65, false)]
+    public void ReliedOnDependencies_CountEachAttemptOnce_AndPredecessorAttemptsConsumeNoAllowance(
+        int predecessorAttempts, int referencesPerAttempt, int reliedOn, bool accepted)
+    {
+        // Every chain's first member continues a chain a predecessor attempt wrote, and each predecessor attempt is
+        // reached by several chains, so references outnumber attempts. The bound counts distinct attempts, and only
+        // those that no member's predecessor names: 70 predecessor attempts plus 64 others is within it.
+        ManifestMember[] members = [.. Enumerable.Range(0, predecessorAttempts * referencesPerAttempt).Select(chain => new ManifestMember(
+            Receipt(Attempt, "placement", chain, 2), Receipt(AttemptOf((chain / referencesPerAttempt) + 1), "placement", chain, 1)))];
+        ManifestReceipt[] dependencies = EvidenceManifest.CanonicalDependencyOrder([
+            .. Enumerable.Range(1, predecessorAttempts).Select(i => Dependency(AttemptOf(i))),
+            .. Enumerable.Range(1, reliedOn).Select(i => Dependency(ReliedOn(i))),
+        ]);
+        PlacementLockKey[] keys = [Key(PlacementLockClass.EvidenceHead, 0)];
+
+        if (accepted)
+        {
+            var manifest = new EvidenceManifest(Attempt, Activation, Binding, members, keys, dependencies);
+            byte[] bytes = manifest.Encode();
+            EvidenceManifest.Decode(bytes, new ManifestReceipt(Attempt, Hash(bytes))).Dependencies.ShouldBe(dependencies);
+            return;
+        }
+
+        Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Binding, members, keys, dependencies))
+            .ParamName.ShouldBe("dependencies");
+
+        // The same set as stored bytes: the accepted manifest with its sixty-fifth relied-on attempt appended in order.
+        byte[] valid = new EvidenceManifest(Attempt, Activation, Binding, members, keys, dependencies[..^1]).Encode();
+        byte[] stored = Encoding.UTF8.GetBytes(
+            Encoding.UTF8.GetString(valid)[..^2]
+            + FormattableString.Invariant($",{{\"attemptId\":\"{dependencies[^1].AttemptId:D}\",\"contentHash\":\"{dependencies[^1].ContentHash}\"}}]}}"));
+        ShouldBeMalformed(() => EvidenceManifest.Decode(stored, new ManifestReceipt(Attempt, Hash(stored))), "65 relied-on");
     }
 
     [Fact]
@@ -382,6 +432,7 @@ public sealed class EvidenceManifestCodecTests
             "unsorted" => [first, .. reliedOn(1), second],
             "SQL Server uniqueidentifier order" => [.. new[] { first, second }.OrderBy(d => new SqlGuid(d.AttemptId))],
             "a duplicate" => [first, second, second],
+            "a self-reference" => [first, second, Dependency(Attempt)],
             "a missing predecessor" => [first],
             "a missing predecessor, replaced by a relied-on attempt" => [first, .. reliedOn(1)],
             _ => throw new ArgumentOutOfRangeException(nameof(dependencyCase), dependencyCase, null),

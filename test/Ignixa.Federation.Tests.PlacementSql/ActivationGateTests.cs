@@ -36,8 +36,12 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    // The unit scripts from the gate's on, which an upgrade from before the gate applies.
+    private static IEnumerable<string> FromTheGate =>
+        MigrationCatalog.Default.Sets.Single(set => set.Name == "unit").Scripts.Select(script => script.Id).SkipWhile(id => id != GateScript);
+
     // Every production script but the gate's: the database an upgrade to A3.4a starts from.
-    private static MigrationCatalog BeforeTheGate => new(
+    internal static MigrationCatalog BeforeTheGate => new(
         [
             .. MigrationCatalog.Default.Sets.Select(set => set.Name == "unit"
                 ? new MigrationSet(set.Name, [.. set.Scripts.TakeWhile(script => script.Id != GateScript)])
@@ -51,7 +55,7 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         await using TestDatabase db = await BeforeTheGateAsync();
         await OpenActivation.InsertBeforeTheGateAsync(db, Activation, LedgerFixture.KeyId);
 
-        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe(FromTheGate);
 
         (await ActivationAsync(db)).ShouldBe($"{Activation}|Closed|1|7|{LedgerFixture.KeyId}|True");
         (await TransitionsAsync(db)).ShouldBe([$"1|MigrationClose|{Activation}|NULL|NULL"]);
@@ -71,7 +75,7 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
             new SqlParameter("@activation", Activation),
             new SqlParameter("@keyId", LedgerFixture.KeyId));
 
-        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe(FromTheGate);
 
         (await ActivationAsync(db)).ShouldBe($"{Activation}|Closed|0|7|{LedgerFixture.KeyId}|True");
         (await TransitionsAsync(db)).ShouldBeEmpty();
@@ -83,11 +87,57 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
     {
         await using TestDatabase db = await BeforeTheGateAsync();
 
-        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe(FromTheGate);
 
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(0);
         (await TransitionsAsync(db)).ShouldBeEmpty();
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Publication];")).ShouldBe(0);
+    }
+
+    // [unit].[CloseActivation] on rows an upgrade leaves: a pre-gate Closed row stays at GateVersion 0, and a pre-gate Open
+    // row is closed by the migration at GateVersion 1. Neither has an incarnation, pins, floor, approval or predecessor;
+    // the close keeps every one of them NULL, sets the recovery, and records the Close after the history it finds.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Close_OnAnUpgradedPreGateRow_Succeeds_AndKeepsItsNullColumns(bool wasOpen)
+    {
+        await using TestDatabase db = await BeforeTheGateAsync();
+        if (wasOpen)
+        {
+            await OpenActivation.InsertBeforeTheGateAsync(db, Activation, LedgerFixture.KeyId);
+        }
+        else
+        {
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Closed', 7, @keyId);",
+                new SqlParameter("@activation", Activation),
+                new SqlParameter("@keyId", LedgerFixture.KeyId));
+        }
+
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        long version = wasOpen ? 1 : 0;
+        IReadOnlyList<string> upgraded = await TransitionsAsync(db);
+        upgraded.ShouldBe(wasOpen ? [$"1|MigrationClose|{Activation}|NULL|NULL"] : []);
+        (await ActivationAsync(db)).ShouldBe($"{Activation}|Closed|{version}|7|{LedgerFixture.KeyId}|True");
+
+        Guid recovery = Guid.NewGuid();
+        (await ActivationProcedures.InTransactionAsync(
+            db.ConnectionString,
+            (connection, transaction) => ActivationProcedures.CloseAsync(connection, transaction, Guid.NewGuid(), Activation, recovery, version, db.Name)))
+            .ShouldBe(version + 1);
+
+        (await db.ColumnAsync(
+            """
+            SELECT CONCAT(LOWER(CONVERT(varchar(36), [ActivationId])), '|', [GateState], '|', [GateVersion], '|', [PublishedWatermark], '|', [KeyId], '|',
+                LOWER(CONVERT(varchar(36), [ActiveRecoveryId])), '/', [RecoveryPhase], '|',
+                CASE WHEN [RegistryVersion] IS NULL AND [PolicyVersion] IS NULL AND [TopologyGeneration] IS NULL AND [SealKeyFloor] IS NULL
+                    AND [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL AND [PredecessorActivationId] IS NULL
+                    AND [IncarnationServer] IS NULL AND [IncarnationCreated] IS NULL
+                THEN 'NULLs kept' ELSE 'changed' END)
+            FROM [unit].[Activation];
+            """)).ShouldHaveSingleItem().ShouldBe($"{Activation}|Closed|{version + 1}|7|{LedgerFixture.KeyId}|{recovery}/1|NULLs kept");
+        (await TransitionsAsync(db)).ShouldBe([.. upgraded, $"{version + 1}|Close|{Activation}|{recovery}|NULL"]);
     }
 
     [Fact]
@@ -251,6 +301,42 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         }
     }
 
+    // unit/0007_gate_transition_predecessor: PredecessorActivationId is set exactly on a Rekey transition, the lineage that
+    // keeps an activation id from coming back. Both directions, for every A3.4a kind.
+    [Theory]
+    [InlineData("Rekey", true, true)]
+    [InlineData("Rekey", false, false)]
+    [InlineData("MigrationClose", false, true)]
+    [InlineData("MigrationClose", true, false)]
+    [InlineData("Bootstrap", false, true)]
+    [InlineData("Bootstrap", true, false)]
+    [InlineData("Close", false, true)]
+    [InlineData("Close", true, false)]
+    [InlineData("Repin", false, true)]
+    [InlineData("Repin", true, false)]
+    [InlineData("RaiseSealKeyFloor", false, true)]
+    [InlineData("RaiseSealKeyFloor", true, false)]
+    [InlineData("RaiseCatalogCounter", false, true)]
+    [InlineData("RaiseCatalogCounter", true, false)]
+    public async Task ATransitionCarriesAPredecessor_ExactlyWhenItIsARekey(string kind, bool withPredecessor, bool accepted)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        bool withRecovery = kind is not ("MigrationClose" or "Bootstrap");
+
+        if (accepted)
+        {
+            await InsertTransitionAsync(db, kind, withRecovery, withPredecessor);
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(1);
+        }
+        else
+        {
+            SqlException error = await Should.ThrowAsync<SqlException>(() => InsertTransitionAsync(db, kind, withRecovery, withPredecessor));
+            error.Number.ShouldBe(ConstraintViolation);
+            error.Message.ShouldContain("CK_GateTransition_Predecessor");
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(0);
+        }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(2)]
@@ -320,11 +406,18 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(0);
     }
 
-    private static Task InsertTransitionAsync(TestDatabase db, string kind, bool withRecovery) =>
+    // A transition row with the recovery its test chooses. The re-key predecessor (unit/0007_gate_transition_predecessor)
+    // defaults to what the kind requires, so only the CHECK under test can refuse the row; a test about that CHECK passes
+    // it explicitly.
+    private static Task InsertTransitionAsync(TestDatabase db, string kind, bool withRecovery, bool? withPredecessor = null) =>
         db.ExecuteAsync(
-            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 1, @kind, @recovery, NEWID(), NULL);",
+            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest], [PredecessorActivationId]) VALUES (NEWID(), 1, @kind, @recovery, NEWID(), NULL, @predecessor);",
             new SqlParameter("@kind", kind),
-            new SqlParameter("@recovery", System.Data.SqlDbType.UniqueIdentifier) { Value = withRecovery ? Guid.NewGuid() : DBNull.Value });
+            new SqlParameter("@recovery", System.Data.SqlDbType.UniqueIdentifier) { Value = withRecovery ? Guid.NewGuid() : DBNull.Value },
+            new SqlParameter("@predecessor", System.Data.SqlDbType.UniqueIdentifier)
+            {
+                Value = (withPredecessor ?? string.Equals(kind, "Rekey", StringComparison.Ordinal)) ? Guid.NewGuid() : DBNull.Value,
+            });
 
     private static async Task RefusedByTheGateCheckAsync(Func<Task> write)
     {
@@ -355,18 +448,13 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
             ORDER BY [GateVersion];
             """);
 
-    private async Task<TestDatabase> BeforeTheGateAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(BeforeTheGate, db.ConnectionString, new PlacementMigrationOptions(), Ct);
-        (await db.ExistsAsync("[unit].[GateTransition]")).ShouldBeFalse();
-        return db;
-    }
+    private Task<TestDatabase> BeforeTheGateAsync() =>
+        sql.PreparedDatabaseAsync(async db =>
+        {
+            await PlacementSchema.MigrateAsync(BeforeTheGate, db.ConnectionString, new PlacementMigrationOptions(), Ct);
+            (await db.ExistsAsync("[unit].[GateTransition]")).ShouldBeFalse();
+        });
 
-    private async Task<TestDatabase> MigratedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        return db;
-    }
+    private Task<TestDatabase> MigratedAsync() =>
+        sql.PreparedDatabaseAsync(db => PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct));
 }

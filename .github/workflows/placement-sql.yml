@@ -15,7 +15,20 @@ on:
       - test/Ignixa.Federation.Tests.PlacementSql/**
       - src/Ignixa.Federation.Core/Placement/**
       - src/Ignixa.Federation.Core/Evidence/**
+      # Every other Core folder the provider compiles against: its own usings (Identity, Ledger, Shards) and what those
+      # folders use in turn (Configuration, Diagnostics, Search). Execution is the only Core folder outside that closure.
+      - src/Ignixa.Federation.Core/Identity/**
+      - src/Ignixa.Federation.Core/Ledger/**
+      - src/Ignixa.Federation.Core/Shards/**
+      - src/Ignixa.Federation.Core/Configuration/**
+      - src/Ignixa.Federation.Core/Diagnostics/**
+      - src/Ignixa.Federation.Core/Search/**
       - src/Ignixa.Federation.Core/*.csproj
+      - src/Ignixa.Federation.Core/packages.lock.json
+      # Core test fixtures the container tests compile in (Ignixa.Federation.Tests.PlacementSql.csproj links them).
+      - test/Ignixa.Federation.Core.UnitTests/Ledger/LedgerFixture.cs
+      - test/Ignixa.Federation.Core.UnitTests/Ledger/TestReplayFactProtector.cs
+      - test/Ignixa.Federation.Core.UnitTests/Evidence/DurableEvidenceStore.cs
       - .github/workflows/placement-sql.yml
       - Directory.Packages.props
       - Directory.Build.props
@@ -64,7 +77,7 @@ jobs:
         run: >-
           dotnet test --project test/Ignixa.Federation.Placement.Sql.UnitTests/Ignixa.Federation.Placement.Sql.UnitTests.csproj
           --configuration Release --no-build --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 740
+          --minimum-expected-tests 808
 
       # When the embedded schema manifest differs from a clean install, the freshness test writes the regenerated one
       # here and still fails; the next step publishes it for review, so it can be committed without a local Docker run.
@@ -77,7 +90,7 @@ jobs:
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 520
+          --minimum-expected-tests 824
 
       - name: Upload the regenerated schema manifest
         if: failure()

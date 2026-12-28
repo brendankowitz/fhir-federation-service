@@ -12,12 +12,20 @@ namespace Ignixa.Federation.Core.Placement;
 /// supersedes this one (see <see cref="IBackendLineageAuthority"/>).
 /// </summary>
 /// <remarks>
+/// <para>
 /// Immutable: each step returns the next recovery and leaves this one unchanged. The value only orders steps and
 /// checks their shape; trust comes from <see cref="IBackendLineageAuthority"/>, which verifies each step's sealed
 /// evidence and records it durably. A step takes effect only when the register records it: a value built here or by
 /// <see cref="Restore"/> authorizes nothing, including reopening.
+/// </para>
+/// <para>
+/// Two recoveries are equal when their id, <see cref="From"/>, step and every step evidence hash are equal. That is the
+/// identity of a replay: the register replays an identical re-record of any step and returns its original receipt,
+/// superseded recoveries included, and refuses any other request that reuses a recorded (shard, id, step). A replayed
+/// receipt is history only and never restores authority.
+/// </para>
 /// </remarks>
-public sealed class LineageRecovery
+public sealed class LineageRecovery : IEquatable<LineageRecovery>
 {
     private LineageRecovery(Guid recoveryId, BackendLineage from, LineageRecoveryStep step, string[] stepEvidence)
     {
@@ -48,11 +56,12 @@ public sealed class LineageRecovery
 
     /// <summary>
     /// Builds the first step request, <see cref="LineageRecoveryStep.Closed"/>, for closing the shard's write
-    /// activation.
+    /// activation. The register records it only through <see cref="IBackendLineageAuthority.CloseAsync"/>, with the
+    /// single-use <see cref="LineageClosureAuthority"/> for this shard and recovery.
     /// </summary>
     /// <param name="recoveryId">
-    /// The recovery's identifier, one the register has never recorded for the shard; a request with a recorded id is
-    /// only an idempotent retry.
+    /// The recovery's identifier, SQL's active recovery id, one the register has never recorded for the shard; a
+    /// request with a recorded id is only an idempotent retry. One recovery may cover several shards.
     /// </param>
     /// <param name="from">
     /// The shard's current lineage; while a recovery being superseded is open, its <see cref="From"/> before the
@@ -190,6 +199,23 @@ public sealed class LineageRecovery
             step,
             [.. stepEvidence.Select(hash => EvidenceGuard.Sha256Hex(hash, nameof(stepEvidence)))]);
     }
+
+    /// <summary>
+    /// Returns whether <paramref name="other"/> is the same recovery request: the same id, <see cref="From"/>, step and
+    /// step evidence, compared ordinally. Equality grants nothing.
+    /// </summary>
+    /// <param name="other">The recovery to compare with.</param>
+    /// <returns><see langword="true"/> when the two are identical requests.</returns>
+    public bool Equals(LineageRecovery? other) =>
+        other is not null
+        && (ReferenceEquals(this, other)
+            || (RecoveryId == other.RecoveryId && From == other.From && Step == other.Step && StepEvidence.SequenceEqual(other.StepEvidence, StringComparer.Ordinal)));
+
+    /// <inheritdoc/>
+    public override bool Equals(object? obj) => Equals(obj as LineageRecovery);
+
+    /// <inheritdoc/>
+    public override int GetHashCode() => HashCode.Combine(RecoveryId, From, Step, StepEvidence[^1]);
 
     private LineageRecovery Advance(LineageRecoveryStep next, string evidenceHash, string name)
     {

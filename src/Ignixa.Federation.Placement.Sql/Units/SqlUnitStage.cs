@@ -21,6 +21,13 @@ internal enum SqlUnitStage
     /// </summary>
     PairMatch,
 
+    /// <summary>
+    /// Freeze: the unit's placement geneses are not exactly what the pairs its winning claims owe derive (A3.3c-2c-1,
+    /// <c>PlacementCoverage.Match</c>): a standalone <c>Assigned</c>, an <c>Assigned</c> no owed pair accounts for or at an
+    /// epoch other than 1, or creates under one key that disagree on its shard or epoch. Nothing is appended.
+    /// </summary>
+    PlacementCoverage,
+
     /// <summary>Freeze: an effective change was registered with no evidence (the permanent freeze guard).</summary>
     EffectiveChangeWithoutEvidence,
 

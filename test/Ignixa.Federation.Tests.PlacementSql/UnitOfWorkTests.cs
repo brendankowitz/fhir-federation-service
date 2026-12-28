@@ -23,6 +23,7 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 public sealed class UnitOfWorkTests(SqlServerContainer sql)
 {
     private const string KeyId = "federation-key-1";
+    private static readonly HmacPlacementKeyProtector Keys = new(new byte[32], KeyId);
     private const string Runtime = "unit_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";
 
@@ -160,7 +161,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         int bodies = 0;
 
         // K would wait five minutes for the held key; a fence fault must fail long before, without ever asking for it.
-        Task<int> run = new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, KeyId, TimeSpan.FromMinutes(5), new DurableEvidenceStore())
+        Task<int> run = new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, Keys, TimeSpan.FromMinutes(5), new DurableEvidenceStore())
             .RunAsync(locks, (_, _) => Task.FromResult(++bodies), Ct);
         await Should.ThrowAsync<PlacementUnavailableException>(() => run.WaitAsync(TimeSpan.FromSeconds(30), Ct));
 
@@ -595,6 +596,104 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     }
 
     /// <summary>
+    /// <c>[unit].[CloseActivation]</c> takes exclusive F with its first statement: under an open unit's shared F it waits
+    /// there, requesting RangeX-X on the activation row's key behind the unit's shared lock, with nothing changed;
+    /// once the unit ends it closes the gate, and a unit that arrives while the close is uncommitted stays blocked behind
+    /// it and then gets 503, as does any later unit.
+    /// </summary>
+    [Fact]
+    public async Task CloseActivation_WaitsForAnOpenUnitAtItsFirstRead_AndLaterUnitsWaitUntilItCommits()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnits units = Units(db);
+        await using var closer = new SqlConnection(db.ConnectionString);
+        await closer.OpenAsync(Ct);
+        await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(Ct);
+        short session = await BootstrapCloseTests.SessionAsync(closer, closing);
+        using var cancel = new CancellationTokenSource();
+        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        Task<long?> close = Task.FromResult<long?>(null);
+        try
+        {
+            try
+            {
+#pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
+                close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 0, db.Name, cancel.Token);
+#pragma warning restore CA2025
+                await BootstrapCloseTests.ShouldWaitAtExclusiveFBehindAHolderAsync(db, session);
+                close.IsCompleted.ShouldBeFalse("the close's first read waits for the open unit's shared F");
+                (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
+
+                await open.CommitAsync([], Ct);
+            }
+            finally
+            {
+                await open.DisposeAsync();
+            }
+
+            (await close.WaitAsync(Long, Ct)).ShouldBe(1);
+
+            // The close now holds exclusive F, uncommitted. A unit opening now waits behind it until it commits.
+            Task<SqlPlacementUnitOfWork> waiting = units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '2')), Ct);
+            await WaitForRowLockWaitAsync(db);
+            waiting.IsCompleted.ShouldBeFalse("the opening unit waits behind exclusive F");
+
+            await closing.CommitAsync(Ct);
+            await Should.ThrowAsync<PlacementUnavailableException>(() => waiting.WaitAsync(Long, Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '3')), Ct));
+        }
+        finally
+        {
+            // A pending close must end before its transaction and connection are disposed, or the disposal fails and
+            // hides the first failure.
+            await ActivationProcedures.DrainAsync(close, cancel);
+        }
+    }
+
+    /// <summary>
+    /// A close whose compare-and-set fails never reaches its UPDATE, yet it still waits at its first read for an open
+    /// unit's shared F: the exclusive lock comes from the first statement, before any check.
+    /// </summary>
+    [Fact]
+    public async Task CloseActivation_WithAStaleGateVersion_StillWaitsAtItsFirstRead_ThenIsRefused()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnits units = Units(db);
+        await using var closer = new SqlConnection(db.ConnectionString);
+        await closer.OpenAsync(Ct);
+        await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(Ct);
+        short session = await BootstrapCloseTests.SessionAsync(closer, closing);
+        using var cancel = new CancellationTokenSource();
+        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        Task<long?> close = Task.FromResult<long?>(null);
+        try
+        {
+            try
+            {
+#pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
+                close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 5, db.Name, cancel.Token);
+#pragma warning restore CA2025
+                await BootstrapCloseTests.ShouldWaitAtExclusiveFBehindAHolderAsync(db, session);
+                close.IsCompleted.ShouldBeFalse("the stale close still waits at its first read");
+
+                await open.CommitAsync([], Ct);
+            }
+            finally
+            {
+                await open.DisposeAsync();
+            }
+
+            SqlException refused = await Should.ThrowAsync<SqlException>(() => close.WaitAsync(Long, Ct));
+            refused.Number.ShouldBe(51036);
+            (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
+        }
+        finally
+        {
+            await ActivationProcedures.DrainAsync(close, cancel);
+        }
+    }
+
+    /// <summary>
     /// Why exclusive F is XLOCK and never UPDLOCK: an update lock is compatible with the shared F an open unit holds, so
     /// an UPDLOCK read of the activation row completes at once instead of waiting for the unit.
     /// </summary>
@@ -831,7 +930,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
             """);
-        var units = new SqlPlacementUnits(db.ConnectionStringFor(Runtime, Password), db.Name, Activation, KeyId, Long, new DurableEvidenceStore());
+        var units = new SqlPlacementUnits(db.ConnectionStringFor(Runtime, Password), db.Name, Activation, Keys, Long, new DurableEvidenceStore());
         PlacementLockSet locks = Set(Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Identity, '1'));
 
         // A3.1's grants alone: F is refused.
@@ -866,7 +965,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         TestDatabase db, TdsCommitCutter.CutMode mode)
     {
         await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, mode);
-        var units = new SqlPlacementUnits(cutter.Through(db.ConnectionString), db.Name, Activation, KeyId, Long, new DurableEvidenceStore());
+        var units = new SqlPlacementUnits(cutter.Through(db.ConnectionString), db.Name, Activation, Keys, Long, new DurableEvidenceStore());
         int bodies = 0;
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
         PlacementUnitOutcome outcome = PlacementUnitOutcome.CommittedAndSealed;
@@ -901,7 +1000,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     private static PlacementLockSet Set(params PlacementLockKey[] keys) => PlacementLockSet.Create(keys);
 
     private static SqlPlacementUnits Units(TestDatabase db, TimeSpan? lockTimeout = null) =>
-        new(db.ConnectionString, db.Name, Activation, KeyId, lockTimeout ?? Long, new DurableEvidenceStore());
+        new(db.ConnectionString, db.Name, Activation, Keys, lockTimeout ?? Long, new DurableEvidenceStore());
 
     private static async Task ProbeAsync(ISqlUnitContext unit, int id, CancellationToken token)
     {
@@ -958,14 +1057,15 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         }
     }
 
-    private async Task<TestDatabase> ActivatedAsync(bool contained = false)
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync(contained: contained);
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await OpenActivation.InsertAsync(db, Activation, KeyId);
-        await db.ExecuteAsync("CREATE TABLE [dbo].[UnitProbe] ([Id] int NOT NULL PRIMARY KEY, [Attempt] int NOT NULL);");
-        return db;
-    }
+    private Task<TestDatabase> ActivatedAsync(bool contained = false) =>
+        sql.PreparedDatabaseAsync(
+            async db =>
+            {
+                await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+                await OpenActivation.InsertAsync(db, Activation, KeyId);
+                await db.ExecuteAsync("CREATE TABLE [dbo].[UnitProbe] ([Id] int NOT NULL PRIMARY KEY, [Attempt] int NOT NULL);");
+            },
+            contained: contained);
 
     /// <summary>A raw session that takes transaction-owned application locks outside any unit, to block or deadlock one.</summary>
     private sealed class AppLockSession : IAsyncDisposable

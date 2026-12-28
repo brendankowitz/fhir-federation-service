@@ -59,11 +59,14 @@ internal sealed class SqlPlacementUnits
         WHERE [Singleton] = 1;
         """;
 
+    // Run once per locked key when a unit opens. Sought by the (KeyClass, Keyed) prefix of PendingMembership's primary key
+    // and Seal's primary key (FORCESEEK, #178): PendingMembership is where other units' uncommitted rows are, and a unit can
+    // open with thousands of keys, so the plan must not depend on the key count or the statistics.
     private const string LatestAttempt =
         """
         SELECT TOP (1) p.[AttemptId],
-               CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
-        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK)
+               CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
+        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK, FORCESEEK)
         WHERE p.[KeyClass] = @class AND p.[Keyed] = @keyed
         ORDER BY p.[AttemptSeq] DESC;
         """;
@@ -89,7 +92,10 @@ internal sealed class SqlPlacementUnits
     /// <param name="connectionString">The runtime identity's connection string.</param>
     /// <param name="expectedDatabase">The configured database name; never read from the store.</param>
     /// <param name="expectedActivation">The configured activation; never read from the store.</param>
-    /// <param name="keyId">The configured identity-key lineage.</param>
+    /// <param name="keys">
+    /// The identity key protector, whose <see cref="IPlacementKeyProtector.KeyId"/> is the configured identity-key lineage; a
+    /// unit's freeze-time placement coverage derives record keys with it.
+    /// </param>
     /// <param name="lockTimeout">How long one lock request (F or a K lock) may wait; sub-millisecond parts round up.</param>
     /// <param name="writer">The evidence writer; required.</param>
     /// <param name="evidenceTimeout">
@@ -98,18 +104,20 @@ internal sealed class SqlPlacementUnits
     /// the task the store returns; a store that blocks before returning it breaks the <see cref="IEvidenceWriter"/>
     /// contract and is not bounded.
     /// </param>
+    /// <exception cref="ArgumentNullException"><paramref name="keys"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">An argument is empty, or the activation is <see cref="Guid.Empty"/>.</exception>
     /// <exception cref="InvalidOperationException">No evidence writer is configured (<see cref="NoEvidenceWriter"/>).</exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="lockTimeout"/> or <paramref name="evidenceTimeout"/> is not positive or is longer than ten minutes.
     /// </exception>
     public SqlPlacementUnits(
-        string connectionString, string expectedDatabase, Guid expectedActivation, string keyId, TimeSpan lockTimeout, IEvidenceWriter? writer,
+        string connectionString, string expectedDatabase, Guid expectedActivation, IPlacementKeyProtector keys, TimeSpan lockTimeout, IEvidenceWriter? writer,
         TimeSpan? evidenceTimeout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         ArgumentException.ThrowIfNullOrEmpty(expectedDatabase);
-        ArgumentException.ThrowIfNullOrEmpty(keyId);
+        ArgumentNullException.ThrowIfNull(keys);
+        ArgumentException.ThrowIfNullOrEmpty(keys.KeyId);
         if (expectedActivation == Guid.Empty)
         {
             throw new ArgumentException("The expected activation must not be empty.", nameof(expectedActivation));
@@ -123,7 +131,8 @@ internal sealed class SqlPlacementUnits
         _connectionString = new SqlConnectionStringBuilder(connectionString) { Enlist = false, ApplicationName = "Ignixa placement unit" }.ConnectionString;
         _expectedDatabase = expectedDatabase;
         _expectedActivation = expectedActivation;
-        _keyId = keyId;
+        _keyId = keys.KeyId;
+        Keys = keys;
         // Whole milliseconds, rounded up: a sub-millisecond budget must never become 0, which fails every lock at once.
         _lockTimeoutMilliseconds = PlacementMigrationOptions.Milliseconds(lockTimeout);
         _commandTimeoutSeconds = (_lockTimeoutMilliseconds / 1000) + 30;
@@ -133,6 +142,9 @@ internal sealed class SqlPlacementUnits
 
     /// <summary>Gets the configured activation every unit is fenced to.</summary>
     internal Guid ExpectedActivation => _expectedActivation;
+
+    /// <summary>Gets the identity key protector of <see cref="KeyId"/>'s lineage.</summary>
+    internal IPlacementKeyProtector Keys { get; }
 
     /// <summary>Gets the configured identity-key lineage every unit's lock set and the fence must carry.</summary>
     internal string KeyId => _keyId;
@@ -461,7 +473,7 @@ internal sealed class SqlPlacementUnits
         public Task<Assignment> ClaimAsync(PlacementKey placementKey, ShardAlias proposedShard, long expectedVersion, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<ReservedCreate> ReserveCreateAsync(QualifiedIdentity target, SentinelId sentinel, PlacementKey placementKey, ReservationOwner reservationOwner, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default) =>
+        public Task<ReservedCreate> ReserveCreateAsync(QualifiedIdentity target, SentinelId sentinel, PlacementKey placementKey, long placementEpoch, ReservationOwner reservationOwner, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
         public Task<IdentityRecord> TransitionAsync(IdentityRecord expected, IdentityState nextState, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default) =>

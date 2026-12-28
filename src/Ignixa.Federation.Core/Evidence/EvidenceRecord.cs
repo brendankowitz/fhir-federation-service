@@ -134,7 +134,8 @@ public sealed record EvidenceRecord
     /// <c>activationId</c>, <c>prevHash</c>, <c>utc</c> and <c>facts</c> (keys in ordinal order), then
     /// <c>protectedPayload</c> on the ledger <see cref="EvidenceTransitions.ClaimFacts"/> record only, as
     /// <see cref="ProtectedPayload.WriteTo"/> writes it. UTF-8 JSON with no whitespace, no escapes and no nulls; see
-    /// <see cref="EvidenceFormat"/>. Version 1 is NOT FROZEN.
+    /// <see cref="EvidenceFormat"/>. Version 1 is a stable candidate, changed only by an explicit design ruling with
+    /// updated vectors and an impact assessment.
     /// </para>
     /// <para>The largest legal record encodes within <see cref="MaxRecordBytes"/>.</para>
     /// </remarks>

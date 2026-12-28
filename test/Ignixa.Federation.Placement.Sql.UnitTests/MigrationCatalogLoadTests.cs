@@ -22,7 +22,7 @@ public sealed class MigrationCatalogLoadTests
 
         catalog.Sets.Select(set => set.Name).ShouldBe(["control", "unit", "ledger", "placement"]);
         catalog.Sets[0].Scripts.Select(script => script.Id).ShouldBe(["control/0001_control_schema", "control/0002_schema_migration"]);
-        catalog.Sets[1].Scripts.Select(script => script.Id).ShouldBe(["unit/0001_unit_schema", "unit/0002_activation", "unit/0003_attempt_tables", "unit/0004_activation_gate"]);
+        catalog.Sets[1].Scripts.Select(script => script.Id).ShouldBe(["unit/0001_unit_schema", "unit/0002_activation", "unit/0003_attempt_tables", "unit/0004_activation_gate", "unit/0005_bootstrap_activation", "unit/0006_close_activation", "unit/0007_gate_transition_predecessor", "unit/0008_rekey_activation", "unit/0009_repin_activation", "unit/0010_raise_seal_key_floor"]);
         catalog.Sets[2].Scripts.Select(script => script.Id).ShouldBe(["ledger/0001_ledger_schema", "ledger/0002_intent", "ledger/0003_encryption_counter"]);
         catalog.Sets[3].Scripts.Select(script => script.Id).ShouldBe(["placement/0001_placement_schema", "placement/0002_catalog", "placement/0003_advance_catalog_counter", "placement/0004_insert_attempt"]);
     }

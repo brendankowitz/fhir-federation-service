@@ -58,29 +58,36 @@ internal sealed class SqlMutationLedger : IMutationLedger
         """;
 
     // What the claim actually wrote under L, as one aggregate row whatever the session's ROWCOUNT: the row count, the rows
-    // of this admission, and SHA-256 over the keys' uppercase hex in key order.
+    // of this admission, and SHA-256 over the keys' uppercase hex in key order. L is only the first column of
+    // PK_OperationIdentity (LedgerKey, IdentityKey), so the read is sought on that prefix (FORCESEEK, #178): a scan would
+    // wait on other units' uncommitted identity rows.
     private const string VerifyIdentities =
         """
         SELECT COUNT_BIG(*),
                COALESCE(SUM(CASE WHEN [AdmissionId] = @admissionId THEN 1 ELSE 0 END), 0),
                HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), [IdentityKey], 2)), '') WITHIN GROUP (ORDER BY [IdentityKey]))
-        FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
+        FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [LedgerKey] = @ledgerKey;
         """;
 
-    // The latest attempt on the ledger key's lock and whether it is settled (has a seal row).
-    private const string LatestLedgerAttempt =
+    // The latest attempt on the ledger key's lock and whether it is settled (has a seal row). Sought by the primary keys'
+    // prefix and key (FORCESEEK, #178), as the units' own latest-attempt read. Internal for its plan test: a read that
+    // finds no member, or no seal, is a 503 by design, as a statement that cannot be planned would be.
+    internal const string LatestLedgerAttempt =
         """
-        SELECT TOP (1) CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
-        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK)
+        SELECT TOP (1) CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
+        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK, FORCESEEK)
         WHERE p.[KeyClass] = 1 AND p.[Keyed] = @keyed
         ORDER BY p.[AttemptSeq] DESC;
         """;
 
-    // The receipts of the claim's two genesis records, ClaimFacts and Claimed, by their positions.
-    private const string ReadClaimReceipts =
+    // The receipts of the claim's two genesis records, ClaimFacts and Claimed, by their positions: two seeks on
+    // UQ_Receipt_Position, each with a key lookup for ContentHash (FORCESEEK, #178). Unhinted, a nearly empty Receipt was
+    // scanned and waited on another unit's uncommitted receipts (CI run 52293629350). Internal for its plan test: a read
+    // that finds no receipt is a 503 by design, as a statement that cannot be planned would be.
+    internal const string ReadClaimReceipts =
         """
         SELECT [RecordKey], [AttemptId], [ContentHash]
-        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK)
+        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK, FORCESEEK)
         WHERE [Stream] = @stream AND [Sequence] = 1 AND [RecordKey] IN (@claimed, @claimFacts);
         """;
 
@@ -96,12 +103,15 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // Every read that feeds a replay decision is a locking read (READCOMMITTEDLOCK), never a row version: under
     // READ_COMMITTED_SNAPSHOT a row-versioned read would see a first claim still in flight as absent, and the replay would
     // report an operation in flight as absent. (It could not claim again: the claim takes UPDLOCK, HOLDLOCK.) A locking
-    // read waits for that claim to commit or roll back, bounded by the command timeout (503).
+    // read waits for that claim to commit or roll back, bounded by the command timeout (503). The intent is one row by its
+    // primary key; its identities are several rows on the prefix of PK_OperationIdentity, sought (FORCESEEK, #178) so the
+    // access path touches only its own L's rows, never another unit's uncommitted identity rows. That is the access path
+    // only: SQL Server still chooses the lock granularity, so a page or table lock, or a schema lock, can still wait.
     private const string ReadIntent =
         """
         SELECT [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]
         FROM [ledger].[Intent] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
-        SELECT [IdentityKey], [AdmissionId] FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
+        SELECT [IdentityKey], [AdmissionId] FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [LedgerKey] = @ledgerKey;
         """;
 
     private readonly string _federation;
