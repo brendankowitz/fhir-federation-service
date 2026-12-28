@@ -564,6 +564,48 @@ public sealed class ReplayFactSealingTests
         }
     }
 
+    // #151 (Copilot Jagj1): the refill's deadline runs from before the counter is called, so a counter that blocks before
+    // returning its task (breaking IEncryptionCounter's contract) cannot outlive it unnoticed. A grant that completes after
+    // the deadline is refused: its block stays counted and nothing is credited, so a later taker refills afresh. Crediting
+    // it would be safe, since it is durably counted; refusing it bounds how long one refill can affect its takers.
+    [Fact]
+    public async Task AGrantThatArrivesAfterTheRefillDeadline_IsRefused_AndNotCredited()
+    {
+        const int Version = 7152;
+        var counter = new BlockingCounter(TimeSpan.FromMilliseconds(400));
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: PerRequest, refillTimeout: TimeSpan.FromMilliseconds(100));
+        using var refusals = new RefusalListener();
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        refusals.Of(Version, "unavailable").ShouldBe(1);
+
+        counter.Block = TimeSpan.Zero;
+        using (EncryptionAllotment fresh = await sealing.TakeAsync(1, Ct))
+        {
+            fresh.Remaining.ShouldBe(PerRequest);
+        }
+
+        counter.Calls.ShouldBe(2, "the late block was never credited, so the taker refilled afresh");
+    }
+
+    // A counter that blocks the calling thread for Block before returning a grant of the next block: a counter that breaks
+    // IEncryptionCounter's contract to return its task promptly.
+    private sealed class BlockingCounter(TimeSpan block) : IEncryptionCounter
+    {
+        private int _calls;
+
+        public TimeSpan Block { get; set; } = block;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public Task<EncryptionReservation> ReserveAsync(int keyVersion, int count, CancellationToken cancellationToken)
+        {
+            int call = Interlocked.Increment(ref _calls);
+            Thread.Sleep(Block);
+            return Task.FromResult(EncryptionReservation.Granted((long)call * count));
+        }
+    }
+
     // A counter whose first reservation never answers on its own (it ignores cancellation), and whose later ones return Next.
     private sealed class ScriptedCounter : IEncryptionCounter
     {
