@@ -266,8 +266,10 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   call through `[placement].[AdvanceCatalogCounter]`, so no committed attempt can be given a range. It returns the
   attempt's sequence and first version as `OUTPUT` parameters, reads the row back, and refuses 51011-51015 and every
   refusal of the advance. **Grant change:** the runtime gets `EXECUTE` on `[placement].[InsertAttempt]` and loses `INSERT`
-  on `[unit].[Attempt]` and `EXECUTE` on the advance, and must never hold `ALTER` on a `[unit]` or `[placement]` table.
-  Upgrade offline: drain writers, migrate, grant and revoke together, then start writers (see
+  on `[unit].[Attempt]` and `EXECUTE` on the advance, and must never hold `ALTER` or `CONTROL` on a `[unit]` or `[placement]` table.
+  Upgrade offline: drain writers, migrate, grant and revoke together, then start writers. An old build refuses the
+  migrated database (`Ahead`), so rolling back after migration needs a compatible forward fix or a planned database
+  restore and recovery, not a redeploy of the previous build (see
   [placement-sql](docs/vnext/placement-sql.md#permission-sets); #167 tracks the write-activation check). A unit now
   inserts its attempt through the procedure with n from its manifest, holding C from that insert through COMMIT, and the
   catalog commit refusal moves to just before COMMIT: a refused catalog unit leaves orphan evidence, noncanonical, and
