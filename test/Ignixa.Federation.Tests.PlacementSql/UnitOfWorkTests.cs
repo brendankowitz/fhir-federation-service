@@ -79,6 +79,9 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         int attempts = 0;
         bool commitStarted = false;
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
+        SqlUnitStage? refusedAt = null;
+        int attemptsBefore = await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];");
+        long counterBefore = await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;");
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
         {
@@ -93,6 +96,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             {
                 commitStarted = unit.CommitStarted;
                 commit = unit.Commit;
+                refusedAt = unit.RefusedAt;
             }
 
             return 1;
@@ -101,9 +105,10 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         attempts.ShouldBe(1);
         commitStarted.ShouldBeTrue();
         commit.ShouldBe(SqlUnitCommit.RolledBack);
+        refusedAt.ShouldBe(SqlUnitStage.EffectiveChangeWithoutEvidence, "the freeze guard, not R2");
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
-        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(attemptsBefore);
+        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(counterBefore);
     }
 
     internal const string LockSetFromAnotherLineage = "a lock set from another lineage";

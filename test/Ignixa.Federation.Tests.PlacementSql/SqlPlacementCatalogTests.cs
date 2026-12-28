@@ -64,6 +64,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await using TestDatabase db = await ActivatedAsync();
         SqlPlacementUnits units = Units(db);
         SqlPlacementCatalog catalog = Catalog(units);
+        string before = await SqlStateAsync(db);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyA), Ct))
         {
@@ -77,10 +78,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             // evidence and allocated its range: the rollback leaves no row and the counter unchanged, and the appended
             // evidence stays in the store as orphans (asserted in CommitSequenceTests.ACatalogChange_IsRefused_...).
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal);
         }
 
         (await CountAsync(db, "Assignment")).ShouldBe(0);
-        (await CounterValueAsync(db)).ShouldBe(0);
+        (await SqlStateAsync(db)).ShouldBe(before, "the rows and the counter as before the unit");
     }
 
     [Fact]
@@ -631,6 +633,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         SqlPlacementUnits units = Units(db);
         SqlPlacementCatalog catalog = Catalog(units);
         var expected = new IdentityRecord(Target, KeyA, 1, IdentityState.Committed, Owner);
+        string before = await SqlStateAsync(db);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(TransitionLocks(Target), Ct))
         {
@@ -642,10 +645,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             // Refused before any append: the seeded chain head has no receipt row, so the head read at freeze fails closed,
             // and R2 (now after the appends) is never reached. The state is unchanged and the counter too.
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
+            unit.RefusedAt.ShouldBe(SqlUnitStage.ChainHeadRead, "the head read, not R2");
         }
 
         (await catalog.FindIdentityAsync(Target, cancellationToken: Ct)).ShouldBe(expected);
-        (await CounterValueAsync(db)).ShouldBe(0);
+        (await SqlStateAsync(db)).ShouldBe(before, "the rows and the counter as before the unit");
     }
 
     [Fact]
@@ -1170,6 +1174,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             "reserve" => ReserveLocks(Target, Sentinel),
             _ => TransitionLocks(transitioned),
         };
+        string before = await SqlStateAsync(db);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
         {
@@ -1190,10 +1195,20 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
                     break;
             }
 
-            // The write succeeded and left the unit usable; its commit is refused at the freeze-time match (its reserved pair
-            // has no create claim), before any append, so nothing is appended and R2 is never reached.
+            // The write succeeded and left the unit usable, and its commit is refused, at a stage that depends on the write:
+            // the claim by R2 just before COMMIT (after its appends and attempt insert), the reservation at the freeze-time
+            // match (its pair has no create claim; nothing appended), and the transition at the head read (its seeded chain
+            // head has no receipt row; nothing appended). The rows and the counter are as the unit found them.
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
+            unit.RefusedAt.ShouldBe(write switch
+            {
+                "claim" => SqlUnitStage.CatalogCommitRefusal,
+                "reserve" => SqlUnitStage.PairMatch,
+                _ => SqlUnitStage.ChainHeadRead,
+            });
         }
+
+        (await SqlStateAsync(db)).ShouldBe(before);
     }
 
     [Fact]
@@ -1276,31 +1291,38 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         var committed = new IdentityRecord(Target, KeyA, 1, IdentityState.Committed, Owner);
         QualifiedIdentity created = new(East, Patient, ResourceId.Parse("p2"));
 
-        // Every operation runs; each mutating unit is refused at commit by the catalog refusal, not by a grant: the claim by
-        // R2 just before COMMIT, after its appends and its attempt insert (which these grants allow), the reservation at the
-        // freeze-time match, and the transition when it reads its seeded chain head, which has no receipt row. Each leaves
-        // no row and the counter unchanged.
+        // Every operation runs, and each mutating unit is refused at a named stage, never by a grant (a denied statement
+        // would fail at an earlier stage): the claim by R2 just before COMMIT, after its appends and its attempt insert
+        // (which these grants allow), the reservation at the freeze-time match, and the transition at the head read, its
+        // seeded chain head having no receipt row. Each leaves the rows and the counter as it found them.
         (await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), cancellationToken: Ct)).Identities.ShouldBe([committed]);
         (await catalog.FindIdentityAsync(Target, cancellationToken: Ct)).ShouldBe(committed);
+        string before = await SqlStateAsync(db);
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyB), Ct))
         {
             await catalog.ClaimAsync(KeyB, East, 0, unit, Ct);
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "the claim reaches R2 under exactly these grants");
+            unit.AllocatedCatalogFirst.ShouldBe(1L);
         }
 
+        (await SqlStateAsync(db)).ShouldBe(before);
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(created, Sid.For(created)), Ct))
         {
             await catalog.ReserveCreateAsync(created, Sid, KeyA, Owner, unit, Ct);
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch, "the match, not R2");
         }
 
+        (await SqlStateAsync(db)).ShouldBe(before);
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(TransitionLocks(Target), Ct))
         {
             await catalog.TransitionAsync(committed, IdentityState.Retired, unit, Ct);
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
+            unit.RefusedAt.ShouldBe(SqlUnitStage.ChainHeadRead, "the head read, not R2");
         }
 
-        (await CounterValueAsync(db)).ShouldBe(0);
+        (await SqlStateAsync(db)).ShouldBe(before);
         await using var connection = new SqlConnection(runtime);
         await connection.OpenAsync(Ct);
         await Should.NotThrowAsync(() => TestDatabase.ExecuteAsync(connection, "UPDATE [placement].[Identity] SET [State] = [State] WHERE 1 = 0;"));
@@ -1517,7 +1539,19 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             new SqlParameter("@hash", Manifest),
             new SqlParameter("@attempt", await SeedAttemptAsync(db, @sealed: true)));
 
-    private static Task<long> CounterValueAsync(TestDatabase db) => db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;");
+    // The SQL a refused unit must leave as it found it: every catalog row (identities with their state), every attempt row
+    // and the counter.
+    private static Task<string> SqlStateAsync(TestDatabase db) =>
+        db.ScalarAsync<string>(
+            """
+            SELECT CONCAT(
+                'assignments=', (SELECT COUNT(*) FROM [placement].[Assignment]),
+                ' identities=', (SELECT COUNT(*) FROM [placement].[Identity]),
+                ' states=', (SELECT STRING_AGG(CONVERT(varchar(3), [State]), ',') WITHIN GROUP (ORDER BY [IdentityKeyId]) FROM [placement].[Identity]),
+                ' pairs=', (SELECT COUNT(*) FROM [placement].[CreatePair]),
+                ' attempts=', (SELECT COUNT(*) FROM [unit].[Attempt]),
+                ' counter=', (SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1));
+            """);
 
     private static Task<int> CountAsync(TestDatabase db, string table) => db.ScalarAsync<int>($"SELECT COUNT(*) FROM [placement].[{table}];");
 

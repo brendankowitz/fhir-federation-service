@@ -457,14 +457,15 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             unit.CreatePairsMatched.ShouldBe(false, "the reserved pair has no create entry to match");
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
             unit.AllocatedCatalogFirst.ShouldBeNull("refused before the attempt insert");
+            unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch, "the match, not R2");
         }
 
         // A3.3c-2a: the match runs at freeze, before any append, so this refusal still appends nothing: unlike R2, which
         // now runs after the appends, it leaves no orphan evidence. No SQL row, and the counter is unchanged.
-        (await RowsAsync(db)).ShouldBe(NoRows);
+        (await RowsAsync(db)).ShouldBe(NoRows, "as before the unit");
         store.Count(Boundary.Record).ShouldBe(0);
         store.Count(Boundary.Manifest).ShouldBe(0);
-        (await CounterAsync(db)).ShouldBe(0);
+        (await CounterAsync(db)).ShouldBe(0, "as before the unit");
     }
 
     public static TheoryData<string> CatalogChangeKinds =>
@@ -492,6 +493,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }
 
         (int Attempts, int Assignments, string States) before = await CatalogRowsAsync(db);
+        long counterBefore = await CounterAsync(db);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct))
         {
@@ -515,13 +517,19 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
             bool reachesR2 = kind is "an assignment claim" or "an identity transition";
+            unit.RefusedAt.ShouldBe(kind switch
+            {
+                "a create reservation" => SqlUnitStage.PairMatch,
+                "an effective change with no evidence" => SqlUnitStage.EffectiveChangeWithoutEvidence,
+                _ => SqlUnitStage.CatalogCommitRefusal,
+            });
             unit.CreatePairsMatched.ShouldBe(kind != "a create reservation");
             unit.AllocatedCatalogFirst.ShouldBe(reachesR2 ? 1L : null, "a unit that reaches R2 allocated version 1 first");
             store.Count(Boundary.Record).ShouldBe(reachesR2 ? unit.Changes.Count : 0, "the orphan records R2 leaves behind");
         }
 
         (await CatalogRowsAsync(db)).ShouldBe(before);
-        (await CounterAsync(db)).ShouldBe(0);
+        (await CounterAsync(db)).ShouldBe(counterBefore);
     }
 
     // #161 (Copilot): settlement reads a ledger-only attempt's empty range and later inserts its seal, in one transaction.
@@ -1272,6 +1280,9 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
         Target target = new LedgerFixture().Target;
         long? allocated = null;
+        SqlUnitStage? refusedAt = null;
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        long counterBefore = await CounterAsync(db);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db, store).RunAsync(locks, async (unit, token) =>
         {
@@ -1285,14 +1296,16 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             finally
             {
                 allocated = unit.AllocatedCatalogFirst;
+                refusedAt = unit.RefusedAt;
             }
 
             return 0;
         }, Ct));
 
         allocated.ShouldBe(1L, "the attempt insert allocated the range before R2 refused it");
-        (await RowsAsync(db)).ShouldBe(NoRows);
-        (await CounterAsync(db)).ShouldBe(0);
+        refusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, after every earlier step passed");
+        (await RowsAsync(db)).ShouldBe(NoRows, "as before the unit");
+        (await CounterAsync(db)).ShouldBe(counterBefore);
         store.Count(Boundary.Record).ShouldBe(1, "the orphan record R2 leaves behind");
         store.Count(Boundary.Manifest).ShouldBe(1, "the orphan manifest R2 leaves behind");
     }
@@ -1315,6 +1328,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             new IdentityRecord(SentinelId.New().For(targetIdentity), key, 1, IdentityState.Reserved, owner));
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
         bool? matched = null;
+        SqlUnitStage? refusedAt = null;
 
         Task<int> run = Units(db, store).RunAsync(SyntheticChain().Locks, async (unit, token) =>
         {
@@ -1331,6 +1345,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             {
                 commit = unit.Commit;
                 matched = unit.CreatePairsMatched;
+                refusedAt = unit.RefusedAt;
             }
 
             return 0;
@@ -1341,11 +1356,13 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             await Should.ThrowAsync<PlacementUnavailableException>(() => run);
             commit.ShouldBe(SqlUnitCommit.RolledBack);
             matched.ShouldBe(false, "refused at the freeze-time match");
+            refusedAt.ShouldBe(SqlUnitStage.PairMatch, "the match, not R2");
         }
         else
         {
             await run;
             commit.ShouldBe(SqlUnitCommit.Committed);
+            refusedAt.ShouldBeNull();
         }
 
         // A3.3c-2a: the match runs at freeze, before any append, so the refused unit still appends nothing (R2, which now

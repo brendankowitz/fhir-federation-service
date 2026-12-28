@@ -168,6 +168,12 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// </summary>
     internal long? AllocatedCatalogFirst { get; private set; }
 
+    /// <summary>
+    /// Gets the step that refused the unit before COMMIT, or <see langword="null"/> while none has; see
+    /// <see cref="SqlUnitStage"/>.
+    /// </summary>
+    internal SqlUnitStage? RefusedAt { get; private set; }
+
     /// <summary>Gets what happened to COMMIT; <see cref="SqlUnitCommit.NotSent"/> until <see cref="CommitAsync"/> decides.</summary>
     internal SqlUnitCommit Commit { get; private set; }
 
