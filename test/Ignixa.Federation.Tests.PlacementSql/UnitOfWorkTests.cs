@@ -616,7 +616,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             try
             {
 #pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
-                close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 0, cancel.Token);
+                close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 0, db.Name, cancel.Token);
 #pragma warning restore CA2025
                 (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
                 close.IsCompleted.ShouldBeFalse("the close's first read waits for the open unit's shared F");
@@ -669,7 +669,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             try
             {
 #pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
-                close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 5, cancel.Token);
+                close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 5, db.Name, cancel.Token);
 #pragma warning restore CA2025
                 (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
                 close.IsCompleted.ShouldBeFalse("the stale close still waits at its first read");

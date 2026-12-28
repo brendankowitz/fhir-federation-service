@@ -10,30 +10,44 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// </summary>
 internal static class ActivationProcedures
 {
-    /// <summary>Runs <c>[unit].[BootstrapActivation]</c> and returns its <c>@gateVersion</c>.</summary>
+    /// <summary>Runs <c>[unit].[BootstrapActivation]</c> and returns its <c>@gateVersion</c>; a null argument is sent as a typed NULL.</summary>
     public static async Task<long?> BootstrapAsync(
-        SqlConnection connection, SqlTransaction? transaction, Guid transitionId, Guid activationId, string databaseName, string keyId, CancellationToken cancellationToken = default)
+        SqlConnection connection, SqlTransaction? transaction, Guid? transitionId, Guid? activationId, string? databaseName, string? keyId, CancellationToken cancellationToken = default)
     {
         await using var command = new SqlCommand("[unit].[BootstrapActivation]", connection, transaction) { CommandType = CommandType.StoredProcedure };
-        command.Parameters.Add(new SqlParameter("@transitionId", transitionId));
-        command.Parameters.Add(new SqlParameter("@activationId", activationId));
-        // Sizes are left to SqlClient, so a long argument reaches the procedure whole and is refused there, not cut here.
-        command.Parameters.Add(new SqlParameter("@databaseName", databaseName));
-        command.Parameters.Add(new SqlParameter("@keyId", keyId));
+        command.Parameters.Add(Id("@transitionId", transitionId));
+        command.Parameters.Add(Id("@activationId", activationId));
+        command.Parameters.Add(Text("@databaseName", databaseName));
+        command.Parameters.Add(Text("@keyId", keyId));
         return await RunAsync(command, cancellationToken);
     }
 
-    /// <summary>Runs <c>[unit].[CloseActivation]</c> and returns its <c>@gateVersion</c>.</summary>
+    /// <summary>Runs <c>[unit].[CloseActivation]</c> and returns its <c>@gateVersion</c>; a null argument is sent as a typed NULL.</summary>
     public static async Task<long?> CloseAsync(
-        SqlConnection connection, SqlTransaction? transaction, Guid transitionId, Guid activationId, Guid recoveryId, long expectedGateVersion, CancellationToken cancellationToken = default)
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        Guid? transitionId,
+        Guid? activationId,
+        Guid? recoveryId,
+        long? expectedGateVersion,
+        string? databaseName,
+        CancellationToken cancellationToken = default)
     {
         await using var command = new SqlCommand("[unit].[CloseActivation]", connection, transaction) { CommandType = CommandType.StoredProcedure };
-        command.Parameters.Add(new SqlParameter("@transitionId", transitionId));
-        command.Parameters.Add(new SqlParameter("@activationId", activationId));
-        command.Parameters.Add(new SqlParameter("@recoveryId", recoveryId));
-        command.Parameters.Add(new SqlParameter("@expectedGateVersion", expectedGateVersion));
+        command.Parameters.Add(Id("@transitionId", transitionId));
+        command.Parameters.Add(Id("@activationId", activationId));
+        command.Parameters.Add(Id("@recoveryId", recoveryId));
+        command.Parameters.Add(new SqlParameter("@expectedGateVersion", SqlDbType.BigInt) { Value = expectedGateVersion is { } version ? version : DBNull.Value });
+        command.Parameters.Add(Text("@databaseName", databaseName));
         return await RunAsync(command, cancellationToken);
     }
+
+    private static SqlParameter Id(string name, Guid? value) =>
+        new(name, SqlDbType.UniqueIdentifier) { Value = value is { } id ? id : DBNull.Value };
+
+    // nvarchar(max), so a long argument reaches the procedure whole and is refused there, never cut here.
+    private static SqlParameter Text(string name, string? value) =>
+        new(name, SqlDbType.NVarChar, -1) { Value = value is null ? DBNull.Value : value };
 
     /// <summary>Runs <paramref name="call"/> in its own committed transaction as the given connection string's identity.</summary>
     public static async Task<long?> InTransactionAsync(string connectionString, Func<SqlConnection, SqlTransaction, Task<long?>> call)

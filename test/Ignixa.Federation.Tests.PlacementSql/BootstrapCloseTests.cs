@@ -35,6 +35,8 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
     private const int VersionMismatch = 51036;
     private const int RecoveryRecorded = 51037;
     private const int CloseDurabilityForced = 51039;
+    private const int CloseNotThisDatabase = 51040;
+    private const int CloseNotTheRowsDatabase = 51041;
     private const string Password = "Recovery-Pa55word-For-Tests";
 
     private static readonly Guid Activation = Guid.Parse("2c4e6a80-1b3d-4f5a-8c7e-9d0b1a2c3e4f");
@@ -304,6 +306,95 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         (await CloseAsync(db, Guid.NewGuid(), recoveryC, expected: stale + 1)).ShouldBe(stale + 2);
     }
 
+    // Every parameter sent as a typed NULL is refused with the argument refusal, and nothing is written.
+    [Theory]
+    [InlineData("transitionId")]
+    [InlineData("activationId")]
+    [InlineData("databaseName")]
+    [InlineData("keyId")]
+    public async Task Bootstrap_WithANullArgument_IsRefused_AndWritesNothing(string parameter)
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        await RefusedAsync(BootstrapArguments, () => ActivationProcedures.InTransactionAsync(
+            db.ConnectionString,
+            (connection, transaction) => ActivationProcedures.BootstrapAsync(
+                connection,
+                transaction,
+                parameter == "transitionId" ? null : Guid.NewGuid(),
+                parameter == "activationId" ? null : Activation,
+                parameter == "databaseName" ? null : db.Name,
+                parameter == "keyId" ? null : LedgerFixture.KeyId)));
+
+        await NothingWrittenAsync(db);
+    }
+
+    [Theory]
+    [InlineData("transitionId")]
+    [InlineData("activationId")]
+    [InlineData("recoveryId")]
+    [InlineData("expectedGateVersion")]
+    [InlineData("databaseName")]
+    public async Task Close_WithANullArgument_IsRefused_AndChangesNothing(string parameter)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await BootstrapAsync(db, Guid.NewGuid());
+        string before = await ActivationAsync(db);
+
+        await RefusedAsync(CloseArguments, () => ActivationProcedures.InTransactionAsync(
+            db.ConnectionString,
+            (connection, transaction) => ActivationProcedures.CloseAsync(
+                connection,
+                transaction,
+                parameter == "transitionId" ? null : Guid.NewGuid(),
+                parameter == "activationId" ? null : Activation,
+                parameter == "recoveryId" ? null : RecoveryA,
+                parameter == "expectedGateVersion" ? null : 1,
+                parameter == "databaseName" ? null : db.Name)));
+
+        (await ActivationAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).Count.ShouldBe(1);
+    }
+
+    // Close names the database it means to close, compared byte for byte with DB_NAME() (51040) and with the activation
+    // row's DatabaseName (51041), before a retry is resolved: a restored copy under another name keeps the activation id,
+    // version and transitions, and is never closed before it is re-keyed.
+    [Fact]
+    public async Task Close_ForAnotherDatabaseName_IsRefused_AndChangesNothing()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await BootstrapAsync(db, Guid.NewGuid());
+        string before = await ActivationAsync(db);
+
+        await RefusedAsync(CloseNotThisDatabase, () => CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: 1, databaseName: db.Name + " "));
+        await RefusedAsync(CloseNotThisDatabase, () => CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: 1, databaseName: db.Name.ToUpperInvariant()));
+        await RefusedAsync(CloseNotThisDatabase, () => CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: 1, databaseName: db.Name + "\U0001F600"));
+
+        (await ActivationAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).Count.ShouldBe(1);
+        (await CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: 1)).ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task CloseAndItsRetry_OnARenamedCopy_AreRefused_AndChangeNothing()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await BootstrapAsync(db, Guid.NewGuid());
+        Guid transition = Guid.NewGuid();
+        await CloseAsync(db, transition, RecoveryA, expected: 1);
+
+        // The row still names the database it was activated in; this database is now a copy under another name.
+        await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = [DatabaseName] + N'_origin';");
+        string before = await ActivationAsync(db);
+
+        await RefusedAsync(CloseNotTheRowsDatabase, () => CloseAsync(db, Guid.NewGuid(), RecoveryB, expected: 2));
+        await RefusedAsync(CloseNotTheRowsDatabase, () => CloseAsync(db, transition, RecoveryA, expected: 1));
+        await RefusedAsync(CloseNotThisDatabase, () => CloseAsync(db, Guid.NewGuid(), RecoveryB, expected: 2, databaseName: db.Name + "_origin"));
+
+        (await ActivationAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).Count.ShouldBe(2);
+    }
+
     [Fact]
     public async Task ASecondBootstrap_IsRefused_AndChangesNothing()
     {
@@ -378,7 +469,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         short session = await SessionAsync(caller, calling);
         using var cancel = new CancellationTokenSource();
 #pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
-        Task<long?> close = ActivationProcedures.CloseAsync(caller, calling, Guid.NewGuid(), Activation, RecoveryA, 1, cancel.Token);
+        Task<long?> close = ActivationProcedures.CloseAsync(caller, calling, Guid.NewGuid(), Activation, RecoveryA, 1, db.Name, cancel.Token);
 #pragma warning restore CA2025
         try
         {
@@ -547,7 +638,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await using (var connection = new SqlConnection(db.ConnectionString))
         {
             await connection.OpenAsync(Ct);
-            await RefusedAsync(CloseOutsideTransaction, () => ActivationProcedures.CloseAsync(connection, null, Guid.NewGuid(), Activation, RecoveryA, 1));
+            await RefusedAsync(CloseOutsideTransaction, () => ActivationProcedures.CloseAsync(connection, null, Guid.NewGuid(), Activation, RecoveryA, 1, db.Name));
         }
 
         (await ActivationAsync(db)).ShouldBe(before);
@@ -668,7 +759,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
                 connectionString, (connection, transaction) => ActivationProcedures.BootstrapAsync(connection, transaction, Guid.NewGuid(), Activation, db.Name, LedgerFixture.KeyId)));
             bootstrap.Number.ShouldBe(PermissionDenied, denied);
             SqlException close = await Should.ThrowAsync<SqlException>(() => ActivationProcedures.InTransactionAsync(
-                connectionString, (connection, transaction) => ActivationProcedures.CloseAsync(connection, transaction, Guid.NewGuid(), Activation, RecoveryA, 0)));
+                connectionString, (connection, transaction) => ActivationProcedures.CloseAsync(connection, transaction, Guid.NewGuid(), Activation, RecoveryA, 0, db.Name)));
             close.Number.ShouldBe(PermissionDenied, denied);
         }
 
@@ -676,7 +767,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         (await ActivationProcedures.InTransactionAsync(
             recovery, (connection, transaction) => ActivationProcedures.BootstrapAsync(connection, transaction, Guid.NewGuid(), Activation, db.Name, LedgerFixture.KeyId))).ShouldBe(1);
         (await ActivationProcedures.InTransactionAsync(
-            recovery, (connection, transaction) => ActivationProcedures.CloseAsync(connection, transaction, Guid.NewGuid(), Activation, RecoveryA, 1))).ShouldBe(2);
+            recovery, (connection, transaction) => ActivationProcedures.CloseAsync(connection, transaction, Guid.NewGuid(), Activation, RecoveryA, 1, db.Name))).ShouldBe(2);
 
         await using var direct = new SqlConnection(recovery);
         await direct.OpenAsync(Ct);
@@ -713,10 +804,10 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
             (connection, transaction) => ActivationProcedures.BootstrapAsync(
                 connection, transaction, transitionId, activationId ?? Activation, databaseName ?? db.Name, keyId));
 
-    private static Task<long?> CloseAsync(TestDatabase db, Guid transitionId, Guid recoveryId, long expected, Guid? activationId = null) =>
+    private static Task<long?> CloseAsync(TestDatabase db, Guid transitionId, Guid recoveryId, long expected, Guid? activationId = null, string? databaseName = null) =>
         ActivationProcedures.InTransactionAsync(
             db.ConnectionString,
-            (connection, transaction) => ActivationProcedures.CloseAsync(connection, transaction, transitionId, activationId ?? Activation, recoveryId, expected));
+            (connection, transaction) => ActivationProcedures.CloseAsync(connection, transaction, transitionId, activationId ?? Activation, recoveryId, expected, databaseName ?? db.Name));
 
     private static async Task NothingWrittenAsync(TestDatabase db)
     {
