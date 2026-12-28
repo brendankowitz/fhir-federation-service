@@ -507,6 +507,16 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Fixed
 
+- **A hung key ring share no longer holds up the whole check (#176).** Every call a check makes to the ring (its marker,
+  the exposure scan, the write check, reading its keys, its lock, a key revoked or created, expiring Data Protection's
+  cached ring, each probe) waits at most 10 s, within 30 s for the check's ring work; reading the keys may use all of the
+  30 s left, so a slow but working share is still read. A call that overruns is left running and the check ends as in a
+  ring outage, naming the call: the loaded key and any lag stand (Degraded, then not ready once the key expires), and the
+  revocation record is still read and written every check, so a peer's recorded revocation is refused within a check and
+  a revocation seen before the hang is recorded. No other ring call is made while one is outstanding; one replacement after
+  10 minutes, never more than two outstanding. A ring read that hangs part-way still has every revocation it found refused
+  and recorded; nothing else of it is used. A write that hangs under the ring lock keeps the lock until it returns. A ring
+  read that revokes the key Data Protection serves makes the replica not ready before any write under the lock.
 - **Background loops end quietly when the host stops (#106).** Since .NET 10 a background service's loop runs on the
   thread pool, so a failure can reach it after shutdown has begun. Once stopping is requested, any failure now ends the
   capability publication worker, the shard capability refresher, the shard startup probes, the caller-signing worker and
