@@ -177,6 +177,10 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// </summary>
     /// <returns><see langword="true"/> when it inserted the claim; <see langword="false"/> when L already had a record and nothing was written.</returns>
     /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold one of the claim's locks; nothing is written and the unit is doomed.</exception>
+    /// <exception cref="PlacementSettlementRequiredException">
+    /// The unit found an unsettled attempt on one of its keys when it opened; nothing is written, and the unit is not
+    /// doomed: it keeps asking for the settlement, its commit included, so the runner settles and restarts.
+    /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// The unit is in another key lineage, or the claim failed or did not write what it should; the unit is doomed.
     /// </exception>
@@ -248,9 +252,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
             unit.MarkDeadlockVictim();
             throw new PlacementDeadlockVictimException();
         }
-        catch (Exception failure)
+        catch (Exception failure) when (failure is not PlacementSettlementRequiredException)
         {
-            // Every failure dooms the unit. A SQL error (it can quote key values) and a cancellation that is not the
+            // The unit's own settle-before-any-write signal (its only source here: the unit refuses its locks or its
+            // connection with it before any write) is the runner's control signal, not a failure: it propagates without
+            // dooming the unit, which keeps repeating it, its commit included. A widening request has already doomed the
+            // unit itself (RequireLocks); the runner disposes it and restarts under the wider set either way.
+            //
+            // Every other failure dooms the unit. A SQL error (it can quote key values) and a cancellation that is not the
             // caller's own (a seal or key provider cancelling itself, #151) are the payload-free 503, or the caller's
             // cancellation; SqlClient's other failures are already 503 at the boundary. Anything else, a doomed unit's
             // error or a widening request included, propagates as it is.

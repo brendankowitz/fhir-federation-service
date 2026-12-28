@@ -781,8 +781,15 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     // store failure reaches the caller as a 503 (a SqlException here, any other SqlClient failure from
     // PlacementSqlBoundary), the caller's own cancellation as itself, and the unit's own refusals (its "no longer usable"
     // InvalidOperationException among them) and the catalog's decisions pass through unchanged.
+    //
+    // The unit's own refusals of its connection come first, outside that scope, and leave the unit as it is: its "no longer
+    // usable", and its settle-before-any-write signal, which is the runner's control signal and which the unit keeps
+    // repeating, its commit included (#154). A settlement the barrier finds is different: the unit does not know it, so
+    // that read dooms the unit, and a body that caught the signal cannot commit past it.
     private async Task<T> EnlistedAsync<T>(SqlPlacementUnitOfWork unit, Func<Session, Task<T>> body, CancellationToken cancellationToken)
     {
+        ISqlUnitContext context = unit;
+        (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
         try
         {
             if (!string.Equals(unit.Locks.KeyId, _keys.KeyId, StringComparison.Ordinal))
@@ -790,8 +797,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
                 throw new PlacementUnavailableException();
             }
 
-            ISqlUnitContext context = unit;
-            return await body(new Session(context.Connection, context.Transaction, Enlisted: true)).ConfigureAwait(false);
+            return await body(new Session(connection, transaction, Enlisted: true)).ConfigureAwait(false);
         }
         catch (SqlException sql)
         {
