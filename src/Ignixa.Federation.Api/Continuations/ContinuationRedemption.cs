@@ -20,6 +20,9 @@ internal sealed class ContinuationRedemption
     /// <summary>The store unavailable (503) refusal.</summary>
     internal static readonly ContinuationRedemption StoreUnavailable = new(ContinuationRedemptionOutcome.StoreUnavailable, null);
 
+    /// <summary>The key ring unavailable (503) refusal.</summary>
+    internal static readonly ContinuationRedemption KeysUnavailable = new(ContinuationRedemptionOutcome.KeysUnavailable, null);
+
     private ContinuationRedemption(ContinuationRedemptionOutcome outcome, RedeemedContinuation? continuation)
     {
         Outcome = outcome;

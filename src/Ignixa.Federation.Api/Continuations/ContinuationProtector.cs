@@ -105,6 +105,7 @@ internal sealed class ContinuationProtector
     /// <param name="dependencies">Exactly the shards the streams read and the definitions the query resolved, with their planned revisions.</param>
     /// <param name="snapshot">Trusted internal plan and replay bytes (see remarks on the type).</param>
     /// <returns>An inline token, or <see cref="ContinuationIssue.NeedsCachedReference"/> when the snapshot does not fit.</returns>
+    /// <exception cref="ContinuationKeysUnavailableException">The continuation key ring can't protect a token right now.</exception>
     public ContinuationIssue Issue(ContinuationBinding caller, ContinuationDependencySet dependencies, ReadOnlySpan<byte> snapshot)
     {
         ArgumentNullException.ThrowIfNull(caller);
@@ -121,6 +122,7 @@ internal sealed class ContinuationProtector
     /// <param name="predecessor">The redeemed continuation the next page was produced from.</param>
     /// <param name="snapshot">Trusted internal plan and replay bytes for the next page.</param>
     /// <returns>An inline token, or <see cref="ContinuationIssue.NeedsCachedReference"/> when the snapshot does not fit.</returns>
+    /// <exception cref="ContinuationKeysUnavailableException">The continuation key ring can't protect a token right now.</exception>
     public ContinuationIssue IssueSuccessor(RedeemedContinuation predecessor, ReadOnlySpan<byte> snapshot)
     {
         ArgumentNullException.ThrowIfNull(predecessor);
@@ -159,6 +161,11 @@ internal sealed class ContinuationProtector
         try
         {
             contents = _protector.Unprotect(protectedBytes);
+        }
+        catch (ContinuationKeysUnavailableException)
+        {
+            // The key ring can't be used right now and the token's key isn't revoked: the same token may work later.
+            return ContinuationRedemption.KeysUnavailable;
         }
         catch (CryptographicException)
         {
