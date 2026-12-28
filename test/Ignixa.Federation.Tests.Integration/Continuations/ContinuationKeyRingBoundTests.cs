@@ -489,7 +489,10 @@ public sealed class ContinuationKeyRingBoundTests
         };
         try
         {
-            await using var held = new FileStream(Path.Combine(ring.Path, "lock-under-test.tmp"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            // Handed over: the release owns the stream and closes it; the test must not, or the two disposals race.
+#pragma warning disable CA2000 // Dispose objects before losing scope
+            var held = new FileStream(Path.Combine(ring.Path, "lock-under-test.tmp"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+#pragma warning restore CA2000
             typeof(ContinuationKeyRing).GetMethod("ReleaseWhenReturned", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
                 .Invoke(keyRing, [Task.CompletedTask, held]);
             Volatile.Write(ref calling, 0);
