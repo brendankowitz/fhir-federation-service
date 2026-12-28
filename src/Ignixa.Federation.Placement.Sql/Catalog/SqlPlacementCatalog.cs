@@ -15,10 +15,11 @@ namespace Ignixa.Federation.Placement.Sql.Catalog;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Reads.</b> Each read is one statement. Enlisted, it reads under <c>READCOMMITTEDLOCK</c>, so every row is
-/// latest-committed (plus the unit's own changes); the rows a mutation decides from are under the unit's K, so they
-/// cannot change under it. Standalone, it runs in a short read transaction holding shared F only, as one statement
-/// snapshot. Either way it then checks pending membership for every key it decided on (R6.1): each input key, whether or
+/// <b>Reads.</b> Each read is one data statement, then the settlement barrier. Enlisted, both read under
+/// <c>READCOMMITTEDLOCK</c>, so every row is latest-committed (plus the unit's own changes); the rows a mutation decides
+/// from are under the unit's K, so they cannot change under it. Standalone, it runs in a short read transaction holding
+/// shared F only, each statement one snapshot with no lock hint, so it never waits behind another unit's uncommitted
+/// rows. Either way the barrier checks pending membership for every key it decided on (R6.1): each input key, whether or
 /// not a row is there, and every row it consumed, inside K or not. It re-derives every keyed id from the row's own values
 /// before trusting it (<see cref="CatalogRules"/>). A name is read by a <c>PK_Identity</c> seek on the keyed id derived
 /// from it; there is no name index.
@@ -109,14 +110,15 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         "SELECT CAST(3 AS tinyint), h.[Sequence], " + NoAssignment + ", " + NoIdentity + ", " + NoAssignment + ", " + NoPair
         + " FROM [unit].[ChainHead] h{hint} WHERE h.[Stream] = 0 AND h.[RecordKey] = @head";
 
-    // The latest attempt on any consumed key that has no seal. {keys} is a VALUES list of (class, keyed) parameters.
+    // The latest attempt on any consumed key that has no seal. {keys} is a VALUES list of (class, keyed) parameters;
+    // {hint} is the read's lock hint, as for the data read.
     private const string Barrier =
         """
         SELECT TOP (1) p.[AttemptId]
         FROM (VALUES {keys}) d([KeyClass], [Keyed])
-        CROSS APPLY (SELECT TOP (1) m.[AttemptId] FROM [unit].[PendingMembership] m WITH (READCOMMITTEDLOCK)
+        CROSS APPLY (SELECT TOP (1) m.[AttemptId] FROM [unit].[PendingMembership] m{hint}
                      WHERE m.[KeyClass] = d.[KeyClass] AND m.[Keyed] = d.[Keyed] ORDER BY m.[AttemptSeq] DESC) p
-        WHERE NOT EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK) WHERE s.[AttemptId] = p.[AttemptId]);
+        WHERE NOT EXISTS (SELECT 1 FROM [unit].[Seal] s{hint} WHERE s.[AttemptId] = p.[AttemptId]);
         """;
 
     // Each write is decided by the key of every row its OUTPUT returns, never by a row count (#107): the caller requires
@@ -594,8 +596,9 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
         // A missing row is a valid answer here, so the read cannot detect truncation the way a write does by its OUTPUT:
         // pin ROWCOUNT inside the batch, so a nonzero session SET ROWCOUNT cannot silently drop a row it decides from.
-        string hint = session.Enlisted ? " WITH (READCOMMITTEDLOCK)" : string.Empty;
-        string text = "SET ROWCOUNT 0; " + string.Join(" UNION ALL ", branches).Replace("{hint}", hint, StringComparison.Ordinal) + ";";
+        // Every read binds a parameter, so SqlClient runs it through sp_executesql, and a SET there reverts when the batch
+        // returns: the session's own setting is left as it was.
+        string text = "SET ROWCOUNT 0; " + string.Join(" UNION ALL ", branches).Replace("{hint}", session.LockHint, StringComparison.Ordinal) + ";";
 
         long? counterValue = null;
         long? headSequence = null;
@@ -637,11 +640,14 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     /// </summary>
     /// <remarks>
     /// Sound as a second statement after the read: an attempt's membership rows commit atomically with its catalog rows,
-    /// on every key it locked, so a key the read decided on, whether it found a row there or not, has the membership of
-    /// every attempt committed before the read; this statement runs later and reads membership and seals
-    /// latest-committed; membership is never deleted; a newer attempt on a key cannot write before the older one is
-    /// settled; and the unit's own membership is written only at its commit. An attempt committed between the two
-    /// statements can only make the barrier ask for a settlement the read did not need.
+    /// on every key it locked (the unit stages them in its own transaction before it commits; the seal follows in another),
+    /// so a key the read decided on, whether it found a row there or not, has the membership of every attempt committed
+    /// before the read; this statement starts later and reads membership and seals committed by then; membership is never
+    /// deleted; a newer attempt on a key cannot write before the older one is settled; and the unit's own membership is
+    /// written only at its commit. An attempt committed between the two statements can only make the barrier ask for a
+    /// settlement the read did not need. Enlisted, both statements read latest-committed (<c>READCOMMITTEDLOCK</c>).
+    /// Standalone, each reads its own statement snapshot and takes no hint, so it never waits on another unit's
+    /// uncommitted membership: a unit whose catalog rows the read saw had committed, and its membership with them.
     /// </remarks>
     private async Task RequireSettledAsync(Session session, CatalogRead read, IReadOnlyList<BarrierKey> inputs, CancellationToken cancellationToken)
     {
@@ -654,7 +660,8 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         }
 
         string values = string.Join(", ", keys.Select((_, n) => string.Create(CultureInfo.InvariantCulture, $"(@c{n}, @k{n})")));
-        await using SqlCommand command = Command(session, Barrier.Replace("{keys}", values, StringComparison.Ordinal), parameters);
+        string text = Barrier.Replace("{keys}", values, StringComparison.Ordinal).Replace("{hint}", session.LockHint, StringComparison.Ordinal);
+        await using SqlCommand command = Command(session, text, parameters);
         if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is Guid attempt)
         {
             throw new PlacementSettlementRequiredException(attempt);
@@ -813,7 +820,12 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     private static SqlParameter Text(string name, string value, int size) => new(name, SqlDbType.VarChar, size) { Value = value };
 
-    private readonly record struct Session(SqlConnection Connection, SqlTransaction Transaction, bool Enlisted);
+    private readonly record struct Session(SqlConnection Connection, SqlTransaction Transaction, bool Enlisted)
+    {
+        // Enlisted, every row is latest-committed, so the rows under the unit's K cannot change under it. Standalone, no
+        // hint: each statement reads one READ_COMMITTED_SNAPSHOT snapshot and waits on no other transaction's locks.
+        public string LockHint => Enlisted ? " WITH (READCOMMITTEDLOCK)" : string.Empty;
+    }
 
     private sealed record CatalogRead(long? Counter, StoredAssignment? KeyAssignment, IReadOnlyList<StoredIdentity> Identities, long? HeadSequence);
 }

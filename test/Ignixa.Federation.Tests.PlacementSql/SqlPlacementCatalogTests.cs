@@ -409,6 +409,37 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         (await Should.ThrowAsync<PlacementSettlementRequiredException>(act)).PredecessorAttemptId.ShouldBe(attempt);
     }
 
+    // A standalone read takes no lock hint, so it never waits behind another unit's uncommitted membership: its statement
+    // snapshot sees the committed rows, and a unit's membership commits with its catalog rows, so there is nothing to
+    // settle yet. The holder keeps its transaction open until both reads return; a read that waited would only finish by
+    // its command timeout's 503. Enlisted, the barrier does wait (ATransitionWhoseRowChangedAfterItsRead_...).
+    [Fact]
+    public async Task AStandaloneRead_DoesNotWaitBehindAnotherUnitsUncommittedMembership()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        await SeedAssignmentAsync(db, KeyB, East);
+        await SeedIdentityAsync(db, Target, KeyB, IdentityState.Committed, Owner);
+        SqlPlacementCatalog catalog = Catalog(Units(db));
+
+        await using var holder = new SqlConnection(db.ConnectionString);
+        await holder.OpenAsync(Ct);
+        await using var held = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
+        Guid attempt = await SeedAttemptAsync(holder, held);
+        foreach (PlacementLockKey key in new[] { IdentityLock(Target), PlacementLock(KeyA), PlacementLock(KeyB) })
+        {
+            await SeedMembershipAsync(holder, held, attempt, key);
+        }
+
+        (await catalog.FindIdentityAsync(Target, cancellationToken: Ct).WaitAsync(Long, Ct))
+            .ShouldBe(new IdentityRecord(Target, KeyB, 1, IdentityState.Committed, Owner));
+        RoutingSnapshot snapshot = await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), cancellationToken: Ct).WaitAsync(Long, Ct);
+        snapshot.Identities.ShouldBe([new IdentityRecord(Target, KeyB, 1, IdentityState.Committed, Owner)]);
+        held.Connection.ShouldBeSameAs(holder, "the holder's membership must still be uncommitted when the reads return");
+
+        await held.RollbackAsync(Ct);
+    }
+
     // A miss is a decision too: an input key with no row is checked like a row the read consumed. In a unit, K holds an
     // unrelated key (or, for a reservation, the target and sentinel), so the barrier, not the unit's own settle-before-
     // any-write check on K, is what asks for the settlement.
