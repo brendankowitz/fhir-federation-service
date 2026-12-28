@@ -94,7 +94,10 @@ public sealed class CommitProtocolTests
     [Fact]
     public void Exclusion_IsRefusedForAnAttemptASealedUnitNamesAsAReliedOnDependency()
     {
-        // The dependent's own member continues nothing external, so the attempt is a relied-on dependency, not a predecessor.
+        // Not a duplicate of the [dependent] cut in Exclusion_NeedsEveryCutConditionAndIsNotRollback: there the dependent's
+        // member continues a chain the attempt wrote, so the attempt is its predecessor. Here the member has no predecessor,
+        // so the attempt is purely a relied-on dependency and only `!_dependencies.Contains` (AttemptSettlement.cs, CanExclude)
+        // can block exclusion; a RecoveryCut that considered only predecessors would fail this test.
         Guid next = Guid.NewGuid();
         var dependent = new EvidenceManifest(next, Activation, Hash, [new ManifestMember(Member("ledger", 1, next), null)], Locks, [Receipt]);
         dependent.Dependencies.Single().AttemptId.ShouldBe(Attempt);
