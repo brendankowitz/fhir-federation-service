@@ -39,7 +39,7 @@ internal static class EvidenceWriterFixtures
     /// attempt and to a predecessor receipt, or to <paramref name="predecessor"/> when given. <paramref name="change"/>
     /// names the one field that differs from the base record, or is null for the base record itself: <c>transition</c>,
     /// <c>activation</c>, <c>predecessor</c> (the predecessor's content hash), <c>alias</c>, <c>generation</c>,
-    /// <c>epoch</c>, <c>extraFact</c> (one more fact), or a fact name (that fact's value).
+    /// <c>epoch</c>, <c>extraFact</c> (one more fact), or a fact name (that fact replaced by another valid value of its shape).
     /// </summary>
     internal static EvidenceRecord LedgerSuccessor(DateTimeOffset utc, string? change = null, Guid? attempt = null)
     {
@@ -56,7 +56,8 @@ internal static class EvidenceWriterFixtures
         }
         else if (change is not (null or "transition" or "activation" or "predecessor" or "alias" or "generation" or "epoch"))
         {
-            facts[change] += "x";
+            // A different value of the same shape: a different 64-hex digest, or another interaction kind.
+            facts[change] = change == "interactionKind" ? "create" : new string('f', 64);
         }
 
         var draft = new EvidenceDraft(EvidenceStream.Ledger, RecordKey, transition, new Target(alias, generation, epoch), activation, 2, utc, facts);
@@ -140,7 +141,7 @@ internal static class EvidenceWriterFixtures
             []);
     }
 
-    private static PlacementLockKey LockKey =>
+    internal static PlacementLockKey LockKey =>
         PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Ledger, new string('4', 64), "federation-key-1");
 
     /// <summary>A lock key that sorts after the manifest fixtures' one, for a manifest that affects one more key.</summary>

@@ -235,34 +235,71 @@ public abstract class EvidenceWriterContract
         await AssertManifestUntouchedAsync(writer, manifest, receipt);
     }
 
-    // Adoption requires identical members, affected keys and dependencies, and activation, not just the same unit
-    // binding: with the binding kept, each of these is refused and the original reads back as it was.
+    // Adoption requires identical members (their order and predecessors), affected keys and dependencies, and activation,
+    // not just the same unit binding: with the binding kept, each of these is refused and the original reads back as it was.
     [Theory]
     [InlineData("members")]
+    [InlineData("memberOrder")]
+    [InlineData("memberPredecessor")]
     [InlineData("affectedKeys")]
     [InlineData("dependencies")]
     [InlineData("activation")]
     public async Task AManifestWithTheSameBindingButAnotherShape_IsRefused_AndTheOriginalSurvives(string change)
     {
         IEvidenceWriter writer = CreateWriter();
-        EvidenceManifest manifest = await ManifestAsync(writer, Ct);
-        ManifestReceipt receipt = await writer.AppendManifestAsync(manifest, Ct);
-        EvidenceReceipt placement = await writer.AppendAsync(PlacementRecord(DateTimeOffset.UnixEpoch), Ct);
-        EvidenceManifest other = change switch
-        {
-            "members" => new(Attempt, Activation, manifest.UnitBinding, [.. manifest.Members, new ManifestMember(placement, null)], manifest.AffectedKeys.Keys, []),
-            "affectedKeys" => new(Attempt, Activation, manifest.UnitBinding, manifest.Members, [.. manifest.AffectedKeys.Keys, OtherLockKey], []),
-            "dependencies" => new(Attempt, Activation, manifest.UnitBinding, manifest.Members, manifest.AffectedKeys.Keys, [new ManifestReceipt(OtherAttempt, new string('9', 64))]),
-            "activation" => new(Attempt, Guid.Parse("1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9"), manifest.UnitBinding, manifest.Members, manifest.AffectedKeys.Keys, []),
-            _ => throw new ArgumentOutOfRangeException(nameof(change), change, null),
-        };
+        (EvidenceManifest manifest, EvidenceManifest other) = await ShapedManifestsAsync(writer, change);
         other.UnitBinding.ShouldBe(manifest.UnitBinding);
         other.Encode().ShouldNotBe(manifest.Encode());
+        ManifestReceipt receipt = await writer.AppendManifestAsync(manifest, Ct);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendManifestAsync(other, Ct));
 
         await AssertManifestUntouchedAsync(writer, manifest, receipt);
         (await writer.AppendManifestAsync(manifest, Ct)).ShouldBe(receipt);
+    }
+
+    // A manifest and another with the same unit binding that differs in one part of its shape. The members they name are
+    // appended to the writer first.
+    private static async Task<(EvidenceManifest Manifest, EvidenceManifest Other)> ShapedManifestsAsync(IEvidenceWriter writer, string change)
+    {
+        Guid anotherActivation = Guid.Parse("1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9");
+        string binding = new('a', 64);
+        EvidenceReceipt ledger = await writer.AppendAsync(Record(DateTimeOffset.UnixEpoch), Ct);
+        EvidenceReceipt reserved = await writer.AppendAsync(PlacementRecord(DateTimeOffset.UnixEpoch), Ct);
+        var ledgerMember = new ManifestMember(ledger, null);
+        var reservedMember = new ManifestMember(reserved, null);
+        PlacementLockKey[] keys = [LockKey];
+        switch (change)
+        {
+            case "members":
+                return (new(Attempt, Activation, binding, [ledgerMember], keys, []),
+                    new(Attempt, Activation, binding, [ledgerMember, reservedMember], keys, []));
+            case "memberOrder":
+                return (new(Attempt, Activation, binding, [ledgerMember, reservedMember], keys, []),
+                    new(Attempt, Activation, binding, [reservedMember, ledgerMember], keys, []));
+            case "memberPredecessor":
+                // A member that follows a predecessor from another attempt (an external one, so that attempt is a dependency);
+                // the other names a different receipt on the same chain at the preceding sequence.
+                EvidenceReceipt external = await writer.AppendAsync(PlacementRecord(DateTimeOffset.UnixEpoch, attempt: OtherAttempt), Ct);
+                EvidenceReceipt committed = await writer.AppendAsync(PlacementRecord(DateTimeOffset.UnixEpoch, 2, external), Ct);
+                EvidenceReceipt otherPredecessor = EvidenceReceipt.ForRecord(
+                    OtherAttempt, EvidenceStream.Placement, Convert.FromHexString(EvidenceWriterFixtures.PlacementKey), 1, new string('f', 64));
+                otherPredecessor.ShouldNotBe(external);
+                ManifestReceipt[] dependencies = [new(OtherAttempt, new string('9', 64))];
+                return (new(Attempt, Activation, binding, [new ManifestMember(committed, external)], keys, dependencies),
+                    new(Attempt, Activation, binding, [new ManifestMember(committed, otherPredecessor)], keys, dependencies));
+            case "affectedKeys":
+                return (new(Attempt, Activation, binding, [ledgerMember], keys, []),
+                    new(Attempt, Activation, binding, [ledgerMember], [.. keys, OtherLockKey], []));
+            case "dependencies":
+                return (new(Attempt, Activation, binding, [ledgerMember], keys, []),
+                    new(Attempt, Activation, binding, [ledgerMember], keys, [new ManifestReceipt(OtherAttempt, new string('9', 64))]));
+            case "activation":
+                return (new(Attempt, Activation, binding, [ledgerMember], keys, []),
+                    new(Attempt, anotherActivation, binding, [ledgerMember], keys, []));
+            default:
+                throw new ArgumentOutOfRangeException(nameof(change), change, null);
+        }
     }
 
     // The manifest an attempt has reads back with the receipt it was appended under and the bytes it was appended with.
@@ -383,23 +420,22 @@ public abstract class EvidenceWriterContract
 
     // A seal of a different manifest of the same attempt (another unit binding) is a well-formed seal, yet not this one:
     // the append refuses it rather than adopting it. A seal of one manifest and one committed range encodes to one set of
-    // bytes, so a different valid seal at the path is for another manifest or another range. The test also asserts the
-    // stored seal survives: it names a manifest that was never appended, so verification fails closed before the append,
-    // and must fail closed the same way after it. A writer that replaced the stored seal with the right one (then threw)
-    // would make verification succeed.
+    // bytes, so a different valid seal at the path is for another manifest or another range. The right seal is stored
+    // first and verifies; the refusal must leave exactly that seal, so verification still returns the original receipt
+    // (a writer that replaced it with the other seal and then threw would fail the manifest check or change the receipt).
+    // AppendSealAsync does not re-read the manifest, so the other seal needs no manifest of its own.
     [Fact]
     public async Task ADifferentValidSealAtTheSealPath_IsRefused_AndTheStoredSealSurvives()
     {
         IEvidenceWriter writer = CreateWriter();
         (CommitSeal seal, _) = await SealedManifestAsync(writer);
+        SealReceipt original = await writer.AppendSealAsync(seal, Ct);
         CommitSeal otherSeal = await OtherSealAsync(writer, seal);
-        byte[] otherBytes = otherSeal.Encode();
-        await OverwriteAsync(new SealReceipt(otherSeal, HashOf(otherBytes)).BlobName, otherBytes);
-        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.VerifySealAsync(Attempt, Ct));
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(seal, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(otherSeal, Ct));
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.VerifySealAsync(Attempt, Ct));
+        (await writer.VerifySealAsync(Attempt, Ct)).ShouldNotBeNull().ShouldBe(original);
+        (await writer.AppendSealAsync(seal, Ct)).ShouldBe(original);
     }
 
     // A catalog manifest's seal maps its placement members, in order, to consecutive versions from the first one it
