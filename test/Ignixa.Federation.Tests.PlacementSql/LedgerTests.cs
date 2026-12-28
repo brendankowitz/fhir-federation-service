@@ -894,7 +894,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 #pragma warning restore CA2025
             sealer.Entered.Wait(Long, Ct).ShouldBeTrue("the claim reached its seal");
             Task<LedgerRecord?> replay = Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct);
-            await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+            await WaitForAppLockWaitAsync(db);
             replay.IsCompleted.ShouldBeFalse("the replay waits on the claim's ledger lock, with no Intent row written yet");
 
             sealer.Release();
@@ -976,7 +976,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
 
         Task<LedgerRecord?> read = Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct);
-        await Task.Delay(TimeSpan.FromMilliseconds(500), Ct);
+        await WaitForActivationRowLockWaitAsync(db);
         read.IsCompleted.ShouldBeFalse("the read waits at F");
 
         await using (var k = new SqlCommand(
@@ -1513,6 +1513,36 @@ public sealed class LedgerTests(SqlServerContainer sql)
         db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0), (2, 0);");
 
     private static bool Contains(byte[] value, byte[] needle) => value.AsSpan().IndexOf(needle) >= 0;
+
+    // Waits until some session in this database is blocked on an application lock (K): the observed state, not elapsed time.
+    private static async Task WaitForAppLockWaitAsync(TestDatabase db)
+    {
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
+        while (await db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE [resource_type] = 'APPLICATION' AND [request_status] = 'WAIT' AND [resource_database_id] = DB_ID();") == 0)
+        {
+            deadline.Elapsed.ShouldBeLessThan(Long, "a session should be waiting on an application lock");
+            await Task.Delay(50, Ct);
+        }
+    }
+
+    // Waits until some session in this database is blocked on the activation row's key lock (F): the observed state, not
+    // elapsed time.
+    private static async Task WaitForActivationRowLockWaitAsync(TestDatabase db)
+    {
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
+        while (await db.ScalarAsync<int>(
+            """
+            SELECT COUNT(*) FROM sys.dm_tran_locks l
+            JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+            WHERE l.[resource_type] = 'KEY' AND l.[request_status] IN ('WAIT', 'CONVERT') AND l.[resource_database_id] = DB_ID()
+              AND p.[object_id] = OBJECT_ID(N'[unit].[Activation]');
+            """) == 0)
+        {
+            deadline.Elapsed.ShouldBeLessThan(Long, "a session should be waiting on the activation row");
+            await Task.Delay(50, Ct);
+        }
+    }
 
     private static SqlMutationLedger Ledger(string connectionString, IReplayFactProtector? protector = null, SqlPlacementUnits? units = null) =>
         new SqlMutationLedger(units ?? ReaderUnits(connectionString), LedgerFixture.Federation, LedgerFixture.Keys, Sealing(connectionString, protector), StoreFor(connectionString));
