@@ -66,9 +66,10 @@ internal static class EvidenceWriterFixtures
 
     /// <summary>
     /// A placement-stream record of <see cref="PlacementKey"/>'s chain: Reserved at sequence 1, or Committed at sequence 2
-    /// after <paramref name="predecessor"/>.
+    /// after <paramref name="predecessor"/>. Its facts are <paramref name="facts"/> when given, otherwise only the unit binding.
     /// </summary>
-    internal static EvidenceRecord PlacementRecord(DateTimeOffset utc, long sequence = 1, EvidenceReceipt? predecessor = null, Guid? attempt = null) =>
+    internal static EvidenceRecord PlacementRecord(
+        DateTimeOffset utc, long sequence = 1, EvidenceReceipt? predecessor = null, Guid? attempt = null, IReadOnlyDictionary<string, string>? facts = null) =>
         new EvidenceDraft(
             EvidenceStream.Placement,
             PlacementKey,
@@ -77,7 +78,8 @@ internal static class EvidenceWriterFixtures
             Activation,
             sequence,
             utc,
-            new Dictionary<string, string>(StringComparer.Ordinal) { [EvidenceRecord.UnitBindingFact] = new string('a', 64) }).Bind(attempt ?? Attempt, predecessor);
+            facts ?? new Dictionary<string, string>(StringComparer.Ordinal) { [EvidenceRecord.UnitBindingFact] = new string('a', 64) })
+            .Bind(attempt ?? Attempt, predecessor);
 
     /// <summary>A ledger <see cref="EvidenceTransitions.ClaimFacts"/> record carrying <paramref name="payload"/>.</summary>
     internal static EvidenceRecord ClaimFactsRecord(DateTimeOffset utc, ProtectedPayload payload) =>

@@ -10,7 +10,7 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// <summary>
 /// The observable behaviour every <see cref="IEvidenceWriter"/> must have: create-only attempt paths, adoption of the
 /// same decision with the original bytes and receipt, refusal of a different one, and fail-closed reads of bytes that are
-/// not valid evidence. A subclass supplies the writer and a way to put raw bytes in its store, and runs these over its
+/// not valid evidence. A subclass supplies the writer and a way to put and read raw bytes in its store, and runs these over its
 /// implementation: the in-memory fake (<c>DurableEvidenceStoreContractTests</c>), and a real Blob store in its own test project.
 /// </summary>
 /// <remarks>
@@ -18,6 +18,12 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// A lost response needs no fault injection here. Its observable effect is that the bytes already exist, so these tests
 /// put them there with <see cref="OverwriteAsync"/> and then append, which must adopt. Tests that inject faults belong to
 /// the implementation that can inject them.
+/// </para>
+/// <para>
+/// A refused append or a failed read must leave the stored bytes exactly as they were. Another read through the writer
+/// cannot show that once the bytes are not valid evidence (it fails either way), and an append of the original can repair
+/// a deleted path, so these tests check survival with <see cref="ReadRawAsync"/>, the raw read beside
+/// <see cref="OverwriteAsync"/>, before anything that could repair it.
 /// </para>
 /// <para>
 /// The suite uses only Core's public API, xunit and Shouldly, so another test project can link this file and
@@ -40,6 +46,13 @@ public abstract class EvidenceWriterContract
     /// <c>BlobName</c> of a record, manifest or seal receipt. The bytes are not checked.
     /// </summary>
     protected abstract Task OverwriteAsync(string blobName, byte[] bytes);
+
+    /// <summary>
+    /// Reads the raw bytes stored under <paramref name="blobName"/> in the store behind <see cref="CreateWriter"/>, bypassing
+    /// the writer, or returns <see langword="null"/> when nothing is there: the read counterpart of <see cref="OverwriteAsync"/>,
+    /// taking the same names. The bytes are returned exactly as stored and are not checked.
+    /// </summary>
+    protected abstract Task<byte[]?> ReadRawAsync(string blobName);
 
     [Fact]
     public async Task ARecord_IsStoredUnderItsCanonicalName_AndReadsBackVerified()
@@ -97,6 +110,56 @@ public abstract class EvidenceWriterContract
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendAsync(Record(DateTimeOffset.UnixEpoch.AddMinutes(5), without: missing), Ct));
 
         await AssertRecordUntouchedAsync(writer, original, receipt);
+    }
+
+    // #162: every record adopts only when both carry a non-empty unit binding, placement-stream ones as well as ledger ones.
+    // A placement record's bytes are already durable (a lost response), and a retry of it at another time is appended: the
+    // complete record adopts the stored one, its receipt and time...
+    [Fact]
+    public async Task APlacementRecordWithItsUnitBinding_WhoseBytesAlreadyExist_IsAdopted()
+    {
+        IEvidenceWriter writer = CreateWriter();
+        Dictionary<string, string> facts = PlacementFacts(new string('a', 64));
+        (EvidenceReceipt stored, byte[] bytes) = await SeedPlacementRecordAsync(facts);
+
+        EvidenceReceipt adopted = await writer.AppendAsync(PlacementRecord(DateTimeOffset.UnixEpoch.AddMinutes(5), facts: facts), Ct);
+
+        adopted.ShouldBe(stored);
+        (await writer.ReadRecordAsync(adopted, Ct)).Utc.ShouldBe(DateTimeOffset.UnixEpoch);
+        (await ReadRawAsync(stored.BlobName)).ShouldBe(bytes);
+    }
+
+    // ...while the otherwise identical record without the binding, or with it empty, is refused, never adopted, and its
+    // bytes stay at the path.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task APlacementRecordWithoutAUnitBinding_IsNeverAdopted_AndItsBytesSurvive(string? binding)
+    {
+        IEvidenceWriter writer = CreateWriter();
+        Dictionary<string, string> facts = PlacementFacts(binding);
+        (EvidenceReceipt stored, byte[] bytes) = await SeedPlacementRecordAsync(facts);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => writer.AppendAsync(PlacementRecord(DateTimeOffset.UnixEpoch.AddMinutes(5), facts: facts), Ct));
+
+        (await ReadRawAsync(stored.BlobName)).ShouldBe(bytes);
+    }
+
+    // A placement record's facts: only the unit binding with this value, or no facts at all when it is null.
+    private static Dictionary<string, string> PlacementFacts(string? binding) =>
+        binding is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal) { [EvidenceRecord.UnitBindingFact] = binding };
+
+    // Puts the bytes of the placement record with these facts, at the epoch, at its own path, as a lost response leaves them.
+    private async Task<(EvidenceReceipt Stored, byte[] Bytes)> SeedPlacementRecordAsync(Dictionary<string, string> facts)
+    {
+        EvidenceRecord record = PlacementRecord(DateTimeOffset.UnixEpoch, facts: facts);
+        byte[] bytes = record.Encode();
+        EvidenceReceipt stored = PathOf(record, bytes);
+        await OverwriteAsync(stored.BlobName, bytes);
+        return (stored, bytes);
     }
 
     [Fact]
@@ -170,17 +233,21 @@ public abstract class EvidenceWriterContract
         (await writer.ReadRecordAsync(retried, Ct)).Utc.ShouldBe(DateTimeOffset.UnixEpoch);
     }
 
-    // Bytes at a record's path that are not valid evidence are never adopted, replaced or read as the record.
+    // Bytes at a record's path that are not valid evidence are never adopted, replaced or read as the record: each failure
+    // leaves exactly those bytes at the path.
     [Fact]
     public async Task ARecordWhoseStoredBytesAreCorrupt_FailsClosed()
     {
         IEvidenceWriter writer = CreateWriter();
         EvidenceRecord record = Record(DateTimeOffset.UnixEpoch);
         EvidenceReceipt receipt = await writer.AppendAsync(record, Ct);
-        await OverwriteAsync(receipt.BlobName, Encoding.UTF8.GetBytes("not a record"));
+        byte[] corrupt = Encoding.UTF8.GetBytes("not a record");
+        await OverwriteAsync(receipt.BlobName, corrupt);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.ReadRecordAsync(receipt, Ct));
+        (await ReadRawAsync(receipt.BlobName)).ShouldBe(corrupt);
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendAsync(record, Ct));
+        (await ReadRawAsync(receipt.BlobName)).ShouldBe(corrupt);
     }
 
     // #118: a ClaimFacts record adopts only the frozen bytes. A stored blob that is not the candidate's payload (a reseal
@@ -230,9 +297,10 @@ public abstract class EvidenceWriterContract
         EvidenceManifest other = new(Attempt, Activation, new string('b', 64), manifest.Members, manifest.AffectedKeys.Keys, []);
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendManifestAsync(other, Ct));
 
-        // The refusal leaves the original in place: same receipt, same content.
-        (await writer.AppendManifestAsync(manifest, Ct)).ShouldBe(receipt);
+        // The refusal leaves the original in place: same receipt, same content, same bytes. It is read before the original
+        // is appended again, since that append would write a deleted manifest back.
         await AssertManifestUntouchedAsync(writer, manifest, receipt);
+        (await writer.AppendManifestAsync(manifest, Ct)).ShouldBe(receipt);
     }
 
     // Adoption requires identical members (their order and predecessors), affected keys and dependencies, and activation,
@@ -302,16 +370,19 @@ public abstract class EvidenceWriterContract
         }
     }
 
-    // The manifest an attempt has reads back with the receipt it was appended under and the bytes it was appended with.
-    private static async Task AssertManifestUntouchedAsync(IEvidenceWriter writer, EvidenceManifest manifest, ManifestReceipt receipt)
+    // The manifest an attempt has reads back with the receipt it was appended under and the bytes it was appended with,
+    // and those are the bytes stored at its path.
+    private async Task AssertManifestUntouchedAsync(IEvidenceWriter writer, EvidenceManifest manifest, ManifestReceipt receipt)
     {
         var stored = (await writer.GetManifestAsync(Attempt, Ct)).ShouldNotBeNull();
         stored.Receipt.ShouldBe(receipt);
         stored.Manifest.Encode().ShouldBe(manifest.Encode());
+        (await ReadRawAsync(receipt.BlobName)).ShouldBe(manifest.Encode());
     }
 
     // Records a store holds at a path that is not theirs, with their own correct hash, are not that path's record: a read
-    // refuses them, and an append of the record the path belongs to neither adopts nor replaces them.
+    // refuses them, and an append of the record the path belongs to neither adopts nor replaces them, so each failure
+    // leaves exactly those bytes at the path.
     [Theory]
     [InlineData("otherAttemptAtTheSamePosition")]
     [InlineData("otherSequenceOfTheSameChain")]
@@ -328,8 +399,9 @@ public abstract class EvidenceWriterContract
         await OverwriteAsync(ownerPath.BlobName, bytes);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.ReadRecordAsync(ownerPath, Ct));
+        (await ReadRawAsync(ownerPath.BlobName)).ShouldBe(bytes);
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendAsync(owner, Ct));
-        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.ReadRecordAsync(ownerPath, Ct));
+        (await ReadRawAsync(ownerPath.BlobName)).ShouldBe(bytes);
     }
 
     // A record that was never written is unavailable evidence: the read throws, it never returns null or a default.
@@ -349,11 +421,13 @@ public abstract class EvidenceWriterContract
         EvidenceManifest misplaced = await ManifestAsync(writer, Ct, OtherAttempt);
         EvidenceManifest owner = await ManifestAsync(writer, Ct);
         byte[] bytes = misplaced.Encode();
-        await OverwriteAsync(new ManifestReceipt(Attempt, HashOf(bytes)).BlobName, bytes);
+        string path = new ManifestReceipt(Attempt, HashOf(bytes)).BlobName;
+        await OverwriteAsync(path, bytes);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.GetManifestAsync(Attempt, Ct));
+        (await ReadRawAsync(path)).ShouldBe(bytes);
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendManifestAsync(owner, Ct));
-        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.GetManifestAsync(Attempt, Ct));
+        (await ReadRawAsync(path)).ShouldBe(bytes);
     }
 
     // A lost manifest response leaves its bytes durable; the retry adopts them and returns their receipt.
@@ -372,17 +446,20 @@ public abstract class EvidenceWriterContract
     }
 
     // Bytes that are not a valid manifest are unavailable evidence: a read throws rather than reporting absence, and an
-    // append never adopts or replaces them.
+    // append never adopts or replaces them, so each failure leaves exactly those bytes at the path.
     [Fact]
     public async Task AManifestWhoseStoredBytesAreMalformed_Throws_AndIsNeverAbsence()
     {
         IEvidenceWriter writer = CreateWriter();
         EvidenceManifest manifest = await ManifestAsync(writer, Ct);
         ManifestReceipt receipt = await writer.AppendManifestAsync(manifest, Ct);
-        await OverwriteAsync(receipt.BlobName, Encoding.UTF8.GetBytes("not a manifest"));
+        byte[] malformed = Encoding.UTF8.GetBytes("not a manifest");
+        await OverwriteAsync(receipt.BlobName, malformed);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.GetManifestAsync(Attempt, Ct));
+        (await ReadRawAsync(receipt.BlobName)).ShouldBe(malformed);
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendManifestAsync(manifest, Ct));
+        (await ReadRawAsync(receipt.BlobName)).ShouldBe(malformed);
     }
 
     [Fact]
@@ -418,24 +495,24 @@ public abstract class EvidenceWriterContract
         (await writer.VerifySealAsync(Guid.NewGuid(), Ct)).ShouldBeNull();
     }
 
-    // A seal of a different manifest of the same attempt (another unit binding) is a well-formed seal, yet not this one:
-    // the append refuses it rather than adopting it. A seal of one manifest and one committed range encodes to one set of
-    // bytes, so a different valid seal at the path is for another manifest or another range. The right seal is stored
-    // first and verifies; the refusal must leave exactly that seal, so verification still returns the original receipt
-    // (a writer that replaced it with the other seal and then threw would fail the manifest check or change the receipt).
-    // AppendSealAsync does not re-read the manifest, so the other seal needs no manifest of its own.
+    // A seal of a different manifest of the same attempt (another unit binding) is a well-formed seal, yet not this one. A
+    // seal of one manifest and one committed range encodes to one set of bytes, so a different valid seal at the path is
+    // for another manifest or another range. Here that other seal's bytes are already durable at the seal path, and the
+    // append of the seal built from the manifest the caller read back and verified (the AppendSealAsync precondition) is
+    // refused rather than adopting them; the refusal leaves exactly those bytes at the path. (The other order, the right
+    // seal stored first, is ASealOfTheSameManifestWithAnotherFirstVersion.)
     [Fact]
-    public async Task ADifferentValidSealAtTheSealPath_IsRefused_AndTheStoredSealSurvives()
+    public async Task ADifferentValidSealAlreadyAtTheSealPath_IsRefused_AndItsBytesSurvive()
     {
         IEvidenceWriter writer = CreateWriter();
         (CommitSeal seal, _) = await SealedManifestAsync(writer);
-        SealReceipt original = await writer.AppendSealAsync(seal, Ct);
-        CommitSeal otherSeal = await OtherSealAsync(writer, seal);
+        byte[] foreign = (await OtherSealAsync(writer, seal)).Encode();
+        string path = new SealReceipt(seal, HashOf(seal.Encode())).BlobName;
+        await OverwriteAsync(path, foreign);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(otherSeal, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(seal, Ct));
 
-        (await writer.VerifySealAsync(Attempt, Ct)).ShouldNotBeNull().ShouldBe(original);
-        (await writer.AppendSealAsync(seal, Ct)).ShouldBe(original);
+        (await ReadRawAsync(path)).ShouldBe(foreign);
     }
 
     // A catalog manifest's seal maps its placement members, in order, to consecutive versions from the first one it
@@ -458,7 +535,7 @@ public abstract class EvidenceWriterContract
     }
 
     // The seal path is create-only: with the right seal stored, a seal of the same manifest that commits another first
-    // version is refused, and verification still returns the original range.
+    // version is refused, and the path still holds the original seal's bytes, which verify with the original range.
     [Fact]
     public async Task ASealOfTheSameManifestWithAnotherFirstVersion_IsRefused_AndTheOriginalSurvives()
     {
@@ -468,6 +545,7 @@ public abstract class EvidenceWriterContract
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(otherSeal, Ct));
 
+        (await ReadRawAsync(original.BlobName)).ShouldBe(seal.Encode());
         SealReceipt verified = (await writer.VerifySealAsync(Attempt, Ct)).ShouldNotBeNull();
         verified.ShouldBe(original);
         verified.Seal.Range.ShouldBe(new VersionRange(Activation, 10, 2));
@@ -482,27 +560,32 @@ public abstract class EvidenceWriterContract
         IEvidenceWriter writer = CreateWriter();
         (CommitSeal seal, CommitSeal otherSeal) = await CatalogSealsAsync(writer);
         byte[] otherBytes = otherSeal.Encode();
-        await OverwriteAsync(new SealReceipt(otherSeal, HashOf(otherBytes)).BlobName, otherBytes);
+        string path = new SealReceipt(otherSeal, HashOf(otherBytes)).BlobName;
+        await OverwriteAsync(path, otherBytes);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(seal, Ct));
 
+        (await ReadRawAsync(path)).ShouldBe(otherBytes);
         SealReceipt verified = (await writer.VerifySealAsync(Attempt, Ct)).ShouldNotBeNull();
         verified.ContentHash.ShouldBe(HashOf(otherBytes));
         verified.Seal.Range.ShouldBe(new VersionRange(Activation, 20, 2));
     }
 
     // Bytes that are not a valid seal are unavailable evidence: verification throws rather than reporting absence, and an
-    // append never adopts or replaces them.
+    // append never adopts or replaces them, so each failure leaves exactly those bytes at the path.
     [Fact]
     public async Task ASealWhoseStoredBytesAreCorrupt_FailsClosed()
     {
         IEvidenceWriter writer = CreateWriter();
         (CommitSeal seal, _) = await SealedManifestAsync(writer);
         SealReceipt receipt = await writer.AppendSealAsync(seal, Ct);
-        await OverwriteAsync(receipt.BlobName, Encoding.UTF8.GetBytes("not a seal"));
+        byte[] corrupt = Encoding.UTF8.GetBytes("not a seal");
+        await OverwriteAsync(receipt.BlobName, corrupt);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.VerifySealAsync(Attempt, Ct));
+        (await ReadRawAsync(receipt.BlobName)).ShouldBe(corrupt);
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(seal, Ct));
+        (await ReadRawAsync(receipt.BlobName)).ShouldBe(corrupt);
     }
 
     // A seal verifies against the manifest it names; once that manifest is not there or holds other bytes, the seal is
@@ -518,6 +601,7 @@ public abstract class EvidenceWriterContract
         string binding = (manifest.UnitBinding[0] == '0' ? "1" : "0") + manifest.UnitBinding[1..];
         CommitSeal seal;
         ManifestReceipt manifestReceipt;
+        byte[]? manifestBytes;
 
         if (damage == "missing")
         {
@@ -526,6 +610,7 @@ public abstract class EvidenceWriterContract
             seal = new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(Activation));
             byte[] sealBytes = seal.Encode();
             await OverwriteAsync(new SealReceipt(seal, HashOf(sealBytes)).BlobName, sealBytes);
+            manifestBytes = null;
         }
         else
         {
@@ -535,17 +620,20 @@ public abstract class EvidenceWriterContract
             await writer.AppendSealAsync(seal, Ct);
 
             // The replacement manifest still verifies under its own bytes, so only the seal's recorded manifest hash refuses it.
-            await OverwriteAsync(
-                manifestReceipt.BlobName,
-                new EvidenceManifest(Attempt, Activation, binding, manifest.Members, manifest.AffectedKeys.Keys, manifest.Dependencies).Encode());
+            manifestBytes = new EvidenceManifest(Attempt, Activation, binding, manifest.Members, manifest.AffectedKeys.Keys, manifest.Dependencies).Encode();
+            await OverwriteAsync(manifestReceipt.BlobName, manifestBytes);
             (await writer.GetManifestAsync(Attempt, Ct)).ShouldNotBeNull().Receipt.ShouldNotBe(manifestReceipt);
         }
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.VerifySealAsync(Attempt, Ct));
+
+        // The failed verification leaves both paths as they were.
+        (await ReadRawAsync(new SealReceipt(seal, HashOf(seal.Encode())).BlobName)).ShouldBe(seal.Encode());
+        (await ReadRawAsync(manifestReceipt.BlobName)).ShouldBe(manifestBytes);
     }
 
-    // A valid seal of another manifest of the same attempt (a different unit binding), for a test to put at the seal path
-    // as raw bytes; that manifest is never appended.
+    // A valid seal of another manifest of the same attempt (a different unit binding), used only as raw bytes put at the
+    // seal path; it is never appended through the writer, since that manifest is never appended or read back.
     private static async Task<CommitSeal> OtherSealAsync(IEvidenceWriter writer, CommitSeal seal)
     {
         EvidenceManifest manifest = await ManifestAsync(writer, Ct);
@@ -557,9 +645,13 @@ public abstract class EvidenceWriterContract
     }
 
     // A refused append leaves the original record as it was: it reads back under its receipt (the read verifies the stored
-    // bytes against the receipt's hash, identity and facts) equal to the original.
-    private static async Task AssertRecordUntouchedAsync(IEvidenceWriter writer, EvidenceRecord original, EvidenceReceipt receipt) =>
+    // bytes against the receipt's hash, identity and facts) equal to the original, and its canonical bytes are the ones
+    // stored at the path.
+    private async Task AssertRecordUntouchedAsync(IEvidenceWriter writer, EvidenceRecord original, EvidenceReceipt receipt)
+    {
         (await writer.ReadRecordAsync(receipt, Ct)).ShouldBe(original);
+        (await ReadRawAsync(receipt.BlobName)).ShouldBe(original.Encode());
+    }
 
     // The receipt the record would have at its own path, were its bytes these.
     private static EvidenceReceipt PathOf(EvidenceRecord record, byte[] bytes) =>

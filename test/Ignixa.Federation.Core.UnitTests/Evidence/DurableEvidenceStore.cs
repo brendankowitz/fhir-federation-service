@@ -242,6 +242,30 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         }
     }
 
+    /// <summary>
+    /// A copy of the raw bytes under a blob name, or <see langword="null"/> when there are none: the read counterpart of
+    /// <see cref="Overwrite"/>, bypassing the writer's checks, for the evidence writer contract suite to see exactly what a
+    /// refused or failed operation left in place. The names are the ones <see cref="Overwrite"/> takes. The bytes are not decoded.
+    /// </summary>
+    public byte[]? ReadRaw(string blobName)
+    {
+        ArgumentNullException.ThrowIfNull(blobName);
+        lock (_gate)
+        {
+            if (TryAttemptOf(blobName, "/manifest.json", out Guid manifestAttempt))
+            {
+                return _manifests.TryGetValue(manifestAttempt, out Stored<ManifestReceipt>? manifest) ? [.. manifest.Bytes] : null;
+            }
+
+            if (TryAttemptOf(blobName, "/seal.json", out Guid sealAttempt))
+            {
+                return _seals.TryGetValue(sealAttempt, out byte[]? seal) ? [.. seal] : null;
+            }
+
+            return _records.TryGetValue(blobName, out Stored<EvidenceReceipt>? record) ? [.. record.Bytes] : null;
+        }
+    }
+
     private static bool TryAttemptOf(string blobName, string suffix, out Guid attemptId)
     {
         const string Prefix = "attempts/";

@@ -16,4 +16,7 @@ public sealed class DurableEvidenceStoreContractTests : EvidenceWriterContract
         _store.Overwrite(blobName, bytes);
         return Task.CompletedTask;
     }
+
+    /// <inheritdoc/>
+    protected override Task<byte[]?> ReadRawAsync(string blobName) => Task.FromResult(_store.ReadRaw(blobName));
 }
