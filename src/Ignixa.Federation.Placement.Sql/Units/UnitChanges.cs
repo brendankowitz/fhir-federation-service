@@ -49,6 +49,39 @@ internal sealed record HeadStep(long PreviousSequence)
 /// <summary>The unit's pure commit rules, kept apart from SQL so they are tested on their own.</summary>
 internal static class UnitChanges
 {
+    /// <summary>
+    /// Checks, at freeze and before any append, that the unit's placement geneses (its <see cref="EvidenceStream.Placement"/>
+    /// changes at sequence 1) are exactly the ones the pairs its winning claims owe derive, by the rule a rebuild applies
+    /// (<see cref="PlacementCoverage.Match"/>). A standalone <c>Assigned</c>, an <c>Assigned</c> for a key no owed pair
+    /// places by or at an epoch other than 1, and creates under one key that disagree on its shard or epoch, all fail.
+    /// A genesis carrying any provider fact fails too: a rebuild accepts no fact on it but the unit binding, which binding
+    /// the drafts adds. Placement changes after sequence 1 are not geneses and are left to the catalog commit refusal.
+    /// </summary>
+    /// <remarks>
+    /// Each call derives record keys with <paramref name="keys"/>: two per owed pair, one per placement key the pairs
+    /// place by, and one per <c>Assigned</c> genesis whose key some pair places by at epoch 1. None for a unit that owes no
+    /// pair.
+    /// </remarks>
+    /// <param name="keys">The unit's key protector.</param>
+    /// <param name="owed">The pairs the unit's winning claims owe (<see cref="CreateEvidence.PairsOf"/>).</param>
+    /// <param name="changes">Every change the unit registered; only the placement geneses are compared.</param>
+    /// <returns><see langword="true"/> when the geneses match the owed pairs.</returns>
+    public static bool PlacementCovered(IPlacementKeyProtector keys, IReadOnlyList<ReservedCreate> owed, IReadOnlyList<UnitChange> changes)
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        UnitChange[] placementGeneses = [.. changes.Where(change => change.Stream == EvidenceStream.Placement && change.Sequence == 1)];
+
+        // A rebuild accepts a placement genesis with no fact but the unit binding, which binding the drafts adds; so a
+        // genesis registered with any provider fact is refused here, as RebuildUnit.PlacementGenesis would refuse it.
+        if (placementGeneses.Any(change => change.Facts.Count != 0))
+        {
+            return false;
+        }
+
+        GenesisChange[] geneses = [.. placementGeneses.Select(change => new GenesisChange(change.RecordKey, change.Transition, change.Target))];
+        return PlacementCoverage.Match(keys, owed, geneses) is not null;
+    }
+
     /// <summary>The fact every record of a unit carries: the unit binding (<see cref="EvidenceManifest.ComputeUnitBinding"/>).</summary>
     internal const string UnitBindingFact = EvidenceRecord.UnitBindingFact;
 

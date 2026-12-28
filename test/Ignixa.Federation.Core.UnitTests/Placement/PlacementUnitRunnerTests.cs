@@ -878,7 +878,7 @@ public sealed class PlacementUnitRunnerTests
         public Task<Assignment> ClaimAsync(PlacementKey placementKey, ShardAlias proposedShard, long expectedVersion, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<ReservedCreate> ReserveCreateAsync(QualifiedIdentity target, SentinelId sentinel, PlacementKey placementKey, ReservationOwner reservationOwner, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default) =>
+        public Task<ReservedCreate> ReserveCreateAsync(QualifiedIdentity target, SentinelId sentinel, PlacementKey placementKey, long placementEpoch, ReservationOwner reservationOwner, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
         public Task<IdentityRecord> TransitionAsync(IdentityRecord expected, IdentityState nextState, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default) =>

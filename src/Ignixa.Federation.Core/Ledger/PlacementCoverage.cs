@@ -7,9 +7,10 @@ namespace Ignixa.Federation.Core.Ledger;
 /// <summary>
 /// The coverage rule of a unit's placement geneses (#164, Addendum 13 Part 1): the placement members a unit commits must be
 /// exactly the ones its creates derive, so a rebuild restores nothing the claims do not account for and misses nothing
-/// they reserved.
+/// they reserved. It is used by <see cref="ClaimEvidence"/>'s unit rebuild and, at freeze before any evidence append, by a
+/// store's unit of work, so a unit can commit only what a rebuild restores.
 /// </summary>
-internal static class PlacementCoverage
+public static class PlacementCoverage
 {
     /// <summary>
     /// Matches a unit's placement geneses against the pairs its claims derive (<see cref="CreateEvidence.PairsOfClaim"/>).
@@ -28,8 +29,12 @@ internal static class PlacementCoverage
     /// <param name="pairs">The pairs the unit's claims derive.</param>
     /// <param name="geneses">The unit's placement geneses, in manifest order.</param>
     /// <returns>The assignments the unit created, in the order of their geneses; or <see langword="null"/> when the geneses do not match.</returns>
+    /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     public static IReadOnlyList<Assignment>? Match(IPlacementKeyProtector keys, IReadOnlyList<ReservedCreate> pairs, IReadOnlyList<GenesisChange> geneses)
     {
+        ArgumentNullException.ThrowIfNull(keys);
+        ArgumentNullException.ThrowIfNull(pairs);
+        ArgumentNullException.ThrowIfNull(geneses);
         var expected = new Dictionary<string, GenesisChange>(StringComparer.Ordinal);
         foreach (ReservedCreate pair in pairs)
         {
