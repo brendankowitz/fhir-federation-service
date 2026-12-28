@@ -176,14 +176,21 @@ Without the row, sealing under that version is refused (503) and `FederationLedg
 
 **Supported boundary: no DML triggers on any table in `[unit]` or `[placement]`.** The guarantees above (no version consumed by a refused or rolled-back unit, an allocated range that follows the counter) hold on that verified schema only. `ALTER` on a table is enough to create a DML trigger on it (held by its owner, `db_owner`, `db_ddladmin`, or any principal granted `ALTER` on the table or its schema), and it does not imply `ALTER` on the procedures, so the rule is enforced outside them: verification and the activation check below, and a runtime that never holds `ALTER` on any `[unit]` or `[placement]` table. The read-backs are defense in depth against some triggers, not a guarantee against all: a trigger that moves the counter during a ledger-only insert, or before the advance takes its baseline, goes undetected, because catching it would need every ledger-only insert to take C. If one ran, the counter would pass versions no sealed range covers, and the watermark and recovery would stay closed on that gap ([write placement](write-placement.md#watermarks-and-lossy-restore)). `VerifyAsync` reports any trigger in these schemas, enabled or disabled, as `SchemaShapeMismatch`, and the write-activation check in #167 is to refuse enabled DML triggers.
 
-Upgrade, with the migrator identity: grant before deploying the code that calls the procedure, and revoke after it is deployed everywhere.
+Upgrade offline, never with writers running:
 
-```sql
-GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [runtime];
--- deploy the new code, then:
-REVOKE INSERT ON OBJECT::[unit].[Attempt] FROM [runtime];
-REVOKE EXECUTE ON OBJECT::[placement].[AdvanceCatalogCounter] FROM [runtime];
-```
+1. Drain and stop every writer (no unit in flight).
+2. Migrate with the migrator identity (applies `placement/0004_insert_attempt`).
+3. With the migrator identity, grant the new procedure and revoke both old grants together:
+
+   ```sql
+   GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [runtime];
+   REVOKE INSERT ON OBJECT::[unit].[Attempt] FROM [runtime];
+   REVOKE EXECUTE ON OBJECT::[placement].[AdvanceCatalogCounter] FROM [runtime];
+   ```
+
+4. Only then start or activate writers on the new code.
+
+The old code cannot run under the new grants (its direct attempt insert is denied, so every commit is a 503), and the new code needs the new grant, so there is no mixed-version window to support.
 
 Nothing checks these grants at run time yet. A write activation (A3.4c) must refuse a runtime identity that still holds `INSERT`, `UPDATE` or `DELETE` on `[unit].[Attempt]`, `UPDATE` on `[placement].[CatalogCounter]`, `EXECUTE` on `[placement].[AdvanceCatalogCounter]`, or `ALTER` on any `[unit]` or `[placement]` table, and refuse any enabled DML trigger on those tables ([#167](https://github.com/brendankowitz/fhir-federation-service/issues/167), a write prerequisite). The runtime must never hold `ALTER` on any `[unit]` or `[placement]` table, directly or through its schema: `ALTER` on a table is enough to create a trigger on it. The grant script above gives none; nothing in the table lists it, because the table lists only what is granted.
 
