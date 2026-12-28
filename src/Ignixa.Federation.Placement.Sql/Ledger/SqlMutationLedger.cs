@@ -226,11 +226,11 @@ internal sealed class SqlMutationLedger : IMutationLedger
             throw new PlacementUnavailableException();
         }
 
-        // Before the dooming scope, with nothing encrypted or written yet: the unit's own settle-before-any-write signal is
-        // the runner's control signal, not a failure, so it propagates and leaves the unit undoomed; the unit keeps
-        // repeating it, its commit included. Past this check the unit has no unsettled predecessor, so nothing in the
-        // scope below can raise it.
-        unit.ThrowIfSettlementRequired();
+        // Before the dooming scope, with nothing encrypted or written yet, the unit's own refusals: "no longer usable", and
+        // for a usable unit its settle-before-any-write signal, which is the runner's control signal, not a failure. Both
+        // leave the unit as it is; the unit keeps repeating the signal, its commit included. Past this check the unit has
+        // no unsettled predecessor, so nothing in the scope below can raise it.
+        unit.RequireUsable();
 
         ISqlUnitContext context = unit;
         bool won;

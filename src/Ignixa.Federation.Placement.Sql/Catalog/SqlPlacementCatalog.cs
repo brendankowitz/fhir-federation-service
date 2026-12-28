@@ -782,13 +782,14 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     // PlacementSqlBoundary), the caller's own cancellation as itself, and the unit's own refusals (its "no longer usable"
     // InvalidOperationException among them) and the catalog's decisions pass through unchanged.
     //
-    // The unit's own settle-before-any-write signal comes first, outside that scope, with nothing read or written yet: it is
-    // the runner's control signal, not a failure, so it leaves the unit undoomed, and the unit keeps repeating it, its
-    // commit included (#154). A settlement the barrier finds is different: the unit does not know it, so that read dooms
-    // the unit, and a body that caught the signal cannot commit past it.
+    // The unit's own refusals come first, outside that scope, with nothing read or written yet: "no longer usable", and for
+    // a usable unit its settle-before-any-write signal, which is the runner's control signal, not a failure. Both leave the
+    // unit as it is; the unit keeps repeating the signal, its commit included (#154). A settlement the barrier finds is
+    // different: the unit does not know it, so that read dooms the unit, and a body that caught the signal cannot commit
+    // past it.
     private async Task<T> EnlistedAsync<T>(SqlPlacementUnitOfWork unit, Func<Session, Task<T>> body, CancellationToken cancellationToken)
     {
-        unit.ThrowIfSettlementRequired();
+        unit.RequireUsable();
         try
         {
             if (!string.Equals(unit.Locks.KeyId, _keys.KeyId, StringComparison.Ordinal))
