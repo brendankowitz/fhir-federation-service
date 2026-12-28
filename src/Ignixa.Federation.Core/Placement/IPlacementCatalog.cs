@@ -172,7 +172,9 @@ public interface IPlacementCatalog
     /// A unit that changes control state persists its pending-seal membership under control keys (membership control
     /// and dispatch-epoch control, key classes 5 and 6) in its own transaction, because the change is sealed later in a
     /// fresh unit. Control keys are never mutation locks, never in <paramref name="locks"/> and never in
-    /// <see cref="Evidence.EvidenceManifest.AffectedKeys"/>; the change's manifest records them beside it. A unit that
+    /// <see cref="Evidence.EvidenceManifest.AffectedKeys"/>. The Part 1 candidate excludes control-bearing units, so no
+    /// unit does this yet and its manifest has no <c>controlKeys</c> member; that member is reserved for control
+    /// evidence (#187), which will record the keys beside <c>AffectedKeys</c>. A unit that
     /// relies on control state, such as dispatch authorization, reads that membership latest committed only after this
     /// method has acquired the stages, and settles an unsealed control attempt it finds by raising
     /// <see cref="PlacementSettlementRequiredException"/>.
