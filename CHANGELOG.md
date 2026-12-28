@@ -425,6 +425,19 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   v1 may change only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors
   and passing compatibility and recovery tests.
 
+- **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
+  `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
+  (`If-None-Match: *`), a conflict (including an immutability-policy or legal-hold 409) adopts only what the evidence
+  writer contract allows and refuses everything else with the stored bytes untouched, nothing is deleted or
+  overwritten, and the container is never created. A stored blob over its document's size cap is refused without its
+  content being read, and every store failure leaves the writer as the payload-free
+  `PlacementUnavailableException`, a truncated body included; only the caller's own cancellation propagates, and a
+  token already cancelled sends nothing. Every call returns its task before doing any work. The container client must
+  read from the primary only. Every type is internal and no host references it, so nothing can register it; a Core
+  unit test and the writer's test project guard that. The production erasure profile (#157) still blocks production
+  evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race, oversized-blob and
+  missing-container tests against Azurite, and its stub-transport tests.
+
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled
   and its seal verified, and a resolution records that sealed attempt as an evidence dependency. Besides its own
