@@ -7,7 +7,9 @@ namespace Ignixa.Federation.Core.UnitTests;
 // exists (#157). The writer is reachable only from its Azurite test project, so these checks read the source tree
 // instead of referencing it: a reference from here would pull the Azure SDK into Core's tests and is exactly what the
 // first check forbids of production projects. They read build files as text, without evaluating MSBuild, so a reference
-// spelled through a property is out of their reach. That the writer exports no type and befriends only its test project
+// spelled through a property is out of their reach. The files are every project, .props and .targets file in the
+// repository outside test/ (RepositoryBuildFiles), so a root file any project could import is read too; only the
+// writer's own project file, at its exact path, is exempt. That the writer exports no type and befriends only its test project
 // is checked on the built assembly, by BlobEvidenceWriterAssemblyTests in the Blob test project, not here.
 public sealed class EvidenceBlobIsolationTests
 {
@@ -18,7 +20,7 @@ public sealed class EvidenceBlobIsolationTests
     {
         string root = RepositoryBuildFiles.RepositoryRoot();
         string[] referencing = RepositoryBuildFiles.Production(root)
-            .Where(path => Path.GetFileNameWithoutExtension(path) != BlobProject)
+            .Where(path => !string.Equals(Path.GetFullPath(path), RepositoryBuildFiles.ProjectPath(root, BlobProject), StringComparison.OrdinalIgnoreCase))
             .Where(path => File.ReadAllText(path).Contains(BlobProject, StringComparison.OrdinalIgnoreCase))
             .Select(path => Path.GetRelativePath(root, path))
             .ToArray();
