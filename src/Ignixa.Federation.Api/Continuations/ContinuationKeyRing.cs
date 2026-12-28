@@ -499,7 +499,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         if (!OperatingSystem.IsWindows())
         {
             (string? exposed, bool groupMayRead) = CallRing(
-                "scanning its keys for exposure", _settings.Directory!.FullName, static directory => ScanForExposure(directory), _timing.RingCallTimeout);
+                "scanning its keys for exposure", (Directory: _settings.Directory!.FullName, Ring: _repository!), static scan => ScanForExposure(scan.Directory, scan.Ring), _timing.RingCallTimeout);
             if (groupMayRead)
             {
                 LogExposedToGroup(_logger);
@@ -1268,9 +1268,24 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// A write under the ring lock overran: the lock is not released when the check moves on, but once that write returns,
     /// so no peer can take the lock and write while ours may still land.
     /// </summary>
-    private static void ReleaseWhenReturned(Task write, FileStream held) =>
+    private void ReleaseWhenReturned(Task write, FileStream held) =>
         _ = write.ContinueWith(
-            static (_, lockFile) => ((FileStream)lockFile!).Dispose(), held, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            static (_, state) =>
+            {
+                (FileStream lockFile, ContinuationKeyRingRepository ring) = ((FileStream, ContinuationKeyRingRepository))state!;
+                Release(lockFile, ring);
+            },
+            (held, _repository!),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+    /// <summary>Releases the ring lock: closes its file.</summary>
+    private static void Release(FileStream held, ContinuationKeyRingRepository ring)
+    {
+        ring.Releasing?.Invoke();
+        held.Dispose();
+    }
 
     /// <summary>
     /// Refuses whatever the ring reads given up on have found since: each later check takes a snapshot of each one's sink,
@@ -1366,7 +1381,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         {
             if (!handedOver)
             {
-                held.Dispose();
+                Release(held, _repository!);
             }
         }
 
@@ -1570,7 +1585,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         {
             if (!handedOver)
             {
-                gate.Dispose();
+                Release(gate, _repository!);
             }
         }
     }
@@ -1587,13 +1602,14 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             static path => TryLock(path),
             _timing.RingCallTimeout,
             overrun: late => _ = late.ContinueWith(
-                static taken =>
+                static (taken, ring) =>
                 {
-                    if (taken.IsCompletedSuccessfully)
+                    if (taken.IsCompletedSuccessfully && taken.Result.Held is { } held)
                     {
-                        taken.Result.Held?.Dispose();
+                        Release(held, (ContinuationKeyRingRepository)ring!);
                     }
                 },
+                _repository!,
                 CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default));
@@ -1662,7 +1678,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             {
                 ContinuationKeyRingRepository repository = _repository!;
                 string directory = _settings.Directory!.FullName;
-                (exposed, groupMayRead) = await ObserveIfAbandoned(Task.Run(() => repository.IsProvisioned ? ScanForExposure(directory) : (null, false), CancellationToken.None))
+                (exposed, groupMayRead) = await ObserveIfAbandoned(Task.Run(() => repository.IsProvisioned ? ScanForExposure(directory, repository) : (null, false), CancellationToken.None))
                     .WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -1691,9 +1707,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// cycle handles malformed elements.
     /// </summary>
     /// <param name="ring">The ring directory, as configured (the path the repository reads too).</param>
+    /// <param name="repository">The ring's repository, for its test hook.</param>
     /// <returns>The offending file's name, or <see langword="null"/>; and whether a plaintext key the group may read was found.</returns>
-    private static (string? Exposed, bool GroupMayRead) ScanForExposure(string ring)
+    private static (string? Exposed, bool GroupMayRead) ScanForExposure(string ring, ContinuationKeyRingRepository repository)
     {
+        repository.Scanning?.Invoke();
         // A fresh object, because FileSystemInfo caches its first stat and an operator's chmod must be seen on the next cycle.
         var directory = new DirectoryInfo(ring);
         bool groupMayRead = false;

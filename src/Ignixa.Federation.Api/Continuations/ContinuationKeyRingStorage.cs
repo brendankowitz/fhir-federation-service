@@ -32,6 +32,18 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     /// </summary>
     internal Action<FileInfo?>? Reading { get; set; }
 
+    /// <summary>
+    /// Gets or sets what is called just before the ring lock is released (its file closed). Production sets none; tests make
+    /// it wait, to stand in for a share whose close hangs.
+    /// </summary>
+    internal Action? Releasing { get; set; }
+
+    /// <summary>
+    /// Gets or sets what is called as a scan of the ring's keys for exposure starts (Linux). Production sets none; tests make
+    /// it wait, to stand in for a share that hangs.
+    /// </summary>
+    internal Action? Scanning { get; set; }
+
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
