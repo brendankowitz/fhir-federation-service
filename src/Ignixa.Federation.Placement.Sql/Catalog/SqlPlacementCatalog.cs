@@ -229,7 +229,11 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     /// <exception cref="PlacementUnavailableException">
     /// Also when a create's key is assigned to a shard the registry does not hold: the read probes the destination only
     /// under a registered owner, so it cannot answer for that one. Also when a returned identity row disagrees with its
-    /// own key's assignment (another shard, another epoch, or an unregistered shard), or its key has no assignment.
+    /// own key's assignment (another shard, another epoch, or an unregistered shard), or its key has no assignment. A row
+    /// naming an unregistered shard (after a deregistration, say) is persisted-data inconsistency, never the router's
+    /// <c>404</c> (<see cref="PlacementRejectReason.UnknownRequestedShard"/>): this relies on the host rejecting an unknown
+    /// route alias before any catalog access (write placement), so the only unregistered alias a read can meet is a
+    /// stored one.
     /// </exception>
     public async Task<RoutingSnapshot> ReadAsync(PlacementInput input, IPlacementUnitOfWork? unit = null, CancellationToken cancellationToken = default)
     {

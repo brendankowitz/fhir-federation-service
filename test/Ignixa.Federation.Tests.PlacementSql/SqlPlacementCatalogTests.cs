@@ -261,9 +261,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await held.RollbackAsync(Ct);
     }
 
-    // B3': the open-and-fence path standalone reads and units share. Killed while its fence read waits behind an exclusive
-    // F, or refused a pooled connection (SqlClient's own InvalidOperationException), opening is a payload-free 503;
-    // cancelled by its caller while it waits, it is the caller's cancellation. Nothing is held either way.
+    // B3': guards the outcomes of the open-and-fence path standalone reads and units share against regression. Killed
+    // while its fence read waits behind an exclusive F, or refused a pooled connection (SqlClient's own
+    // InvalidOperationException), opening is a payload-free 503; cancelled by its caller while it waits, it is the
+    // caller's cancellation. Nothing is held either way. A SqlClient cancellation while the caller's token is live cannot
+    // be produced on demand against a real server; PlacementSqlBoundaryTests proves that it is a 503.
     [Theory]
     [InlineData("killed", false)]
     [InlineData("killed", true)]
