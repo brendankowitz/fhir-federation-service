@@ -11,6 +11,12 @@
 -- table that read requests an exclusive key-range lock (RangeX-X) on the missing key, held until COMMIT, so it waits for
 -- any shared lock on that range and a concurrent bootstrap waits at its own first read and then finds the row; two
 -- bootstraps never both insert (the primary key would refuse the second anyway). Then, in order:
+--   * the database's delayed_durability, read from sys.databases for DB_ID() (visible to every user by metadata
+--     visibility), must be DISABLED or ALLOWED: FORCED, or a setting it cannot read, is refused (51029), before any
+--     retry is resolved and before any write. A forced delayed durability acknowledges a commit before its log is on
+--     disk, so a bootstrap, or a retry's report of one, could be lost after the caller acted on it (#141). Under ALLOWED
+--     a transaction can still opt in at its COMMIT; the caller must commit without DELAYED_DURABILITY = ON, which the C#
+--     entry points (A3.4a-4, A3.4a-6) enforce, since the procedure cannot see how its transaction will commit;
 --   * a NULL or all-zero id, or any other NULL argument, is refused (51022);
 --   * @databaseName must equal DB_NAME() exactly, byte for byte (51024): the caller names the database it means to
 --     bootstrap, and a database reached by mistake is refused rather than recorded. It is a routing check, so it comes
@@ -43,9 +49,9 @@
 -- Supported boundary, as for placement/0004: the verified schema has no DML trigger on any [unit] table (VerifyAsync
 -- reports one as drift; #167 is to refuse an enabled one at write activation). The read-backs are defense in depth,
 -- not a guarantee against a trigger.
--- The recovery identity holds EXECUTE on this procedure only, never INSERT on [unit].[Activation] or
--- [unit].[GateTransition]: it reaches both tables by ownership chaining, which holds while [unit] keeps its one owner
--- (dbo).
+-- The recovery identity holds EXECUTE on this procedure and SELECT on [unit].[Activation], never a write on
+-- [unit].[Activation] or [unit].[GateTransition]: it reaches both tables by ownership chaining, which holds while [unit]
+-- keeps its one owner (dbo).
 EXEC (N'
 CREATE PROCEDURE [unit].[BootstrapActivation]
     @transitionId uniqueidentifier,
@@ -68,6 +74,9 @@ BEGIN
     SELECT @existing = [ActivationId]
     FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK)
     WHERE [Singleton] = 1;
+
+    IF NOT EXISTS (SELECT 1 FROM [sys].[databases] WHERE [database_id] = DB_ID() AND [delayed_durability] IN (0, 1))
+        THROW 51029, N''The database forces delayed durability, or its setting cannot be read.'', 1;
 
     IF @transitionId IS NULL OR @activationId IS NULL OR @databaseName IS NULL OR @keyId IS NULL
        OR @transitionId = ''00000000-0000-0000-0000-000000000000''

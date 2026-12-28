@@ -8,6 +8,12 @@
 -- after that check takes exclusive F, a locking read of the singleton row WITH (XLOCK, HOLDLOCK, ROWLOCK): it requests an
 -- exclusive lock on the row, so it waits for every open unit's shared F, every later unit waits behind it, and it holds
 -- the row until COMMIT. It takes no K and no C. The same read keeps every column the close does not set. Then, in order:
+--   * the database's delayed_durability, read from sys.databases for DB_ID() (visible to every user by metadata
+--     visibility), must be DISABLED or ALLOWED: FORCED, or a setting it cannot read, is refused (51039), before any
+--     retry is resolved and before any write. A forced delayed durability acknowledges a commit before its log is on
+--     disk, so a close, or a retry's report of one, could be lost after the caller acted on it (#141). Under ALLOWED a
+--     transaction can still opt in at its COMMIT; the caller must commit without DELAYED_DURABILITY = ON, which the C#
+--     entry points (A3.4a-4, A3.4a-6) enforce, since the procedure cannot see how its transaction will commit;
 --   * a NULL or all-zero id, or a NULL expected version, is refused (51032);
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Close', RecoveryId @recoveryId, ActivationId
@@ -36,9 +42,12 @@
 -- Supported boundary, as for placement/0004: the verified schema has no DML trigger on any [unit] table (VerifyAsync
 -- reports one as drift; #167 is to refuse an enabled one at write activation). The OUTPUT check and read-backs are
 -- defense in depth, not a guarantee against a trigger.
--- The recovery identity holds EXECUTE on this procedure only, never UPDATE on [unit].[Activation] or INSERT on
--- [unit].[GateTransition]: it reaches both tables by ownership chaining, which holds while [unit] keeps its one owner
--- (dbo).
+-- The recovery identity holds EXECUTE on this procedure and SELECT on [unit].[Activation], never a write on
+-- [unit].[Activation] or [unit].[GateTransition]: it reaches both tables by ownership chaining, which holds while [unit]
+-- keeps its one owner (dbo). Its SELECT is for the expected version: it reads GateVersion from [unit].[Activation] as a
+-- hint, calls this procedure with it, and on 51036 reads again and decides again. It never retries blindly on the new
+-- version, because another recovery may have moved it; the read is a hint, and only this procedure's compare-and-set
+-- under exclusive F decides.
 -- The lookup of @recoveryId scans [unit].[GateTransition], which holds one row per gate transition; no index is needed.
 EXEC (N'
 CREATE PROCEDURE [unit].[CloseActivation]
@@ -68,6 +77,9 @@ BEGIN
         @predecessor = [PredecessorActivationId]
     FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK)
     WHERE [Singleton] = 1;
+
+    IF NOT EXISTS (SELECT 1 FROM [sys].[databases] WHERE [database_id] = DB_ID() AND [delayed_durability] IN (0, 1))
+        THROW 51039, N''The database forces delayed durability, or its setting cannot be read.'', 1;
 
     IF @transitionId IS NULL OR @activationId IS NULL OR @recoveryId IS NULL OR @expectedGateVersion IS NULL
        OR @transitionId = ''00000000-0000-0000-0000-000000000000''
