@@ -15,7 +15,9 @@ public interface IEvidenceRecovery
     /// recovery reacquires exactly the affected keys' locks. (A control change would also hold control keys its
     /// manifest records beside <see cref="EvidenceManifest.AffectedKeys"/>, never locked; the Part 1 candidate
     /// excludes control-bearing units, so none exist until control evidence lands, #180 and #187.) Require the matching
-    /// manifest even with a frozen set; absent, unreadable, unavailable or inconsistent means only Uncertain.
+    /// manifest even with a frozen set; an absent or inconsistent one means only Uncertain, while an unreadable,
+    /// undecodable or unavailable one makes settlement fail with <see cref="Placement.PlacementUnavailableException"/>
+    /// (the writer raises it before any membership comparison). Both block conflicting work.
     /// Fail closed before inferring absence. In a fresh transaction acquire shared F and the same transaction-owned
     /// exclusive K as the writer over every affected key, including absences, in canonical order. Never widen or
     /// recurse under held locks; a settlement that needs more locks restarts as <see cref="PlacementUnitRunner"/> does.
@@ -24,7 +26,8 @@ public interface IEvidenceRecovery
     /// restore never prove rollback. Only fenced recovery exclusion sets such an attempt aside, and that is not a
     /// rollback. Uncertainty blocks conflicts. Leave rolled-back bytes noncanonical.
     /// For committed SQL verify manifest, membership (exactly the affected keys; any other pending row, a class 5 or 6
-    /// row included, means Uncertain, and control keys join the check with #187), predecessor receipts, range and map; finish the original
+    /// row beside a decoded manifest included, means Uncertain, and control keys join the check with #187),
+    /// predecessor receipts, range and map; finish the original
     /// seal, persist its receipt and clear pending atomically. Concurrent settlers serialize on the full set:
     /// the second sees the cleared obligation or adopts the identical seal. Bound Blob I/O, abort SQL on timeout,
     /// never take C. No dispatch, even when settling a committed authorization.
