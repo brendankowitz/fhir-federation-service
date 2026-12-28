@@ -53,7 +53,7 @@ public sealed class ContinuationKeyRingBoundTests
             Guid seen = Guid.NewGuid();
             gate.WriteFault = () => new IOException("The record's storage is full.");
             ring.Revoke(seen);
-            await UntilAsync(() => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
             File.Exists(ring.Record.EntryFor(seen)).ShouldBeFalse();
 
             open.Reset();
@@ -63,14 +63,14 @@ public sealed class ContinuationKeyRingBoundTests
             stalled.Description.ShouldNotBeNull().ShouldNotContain(ring.Path);
 
             int checksAtTheHang = checks.Started;
-            await UntilAsync(() => Task.FromResult(checks.Started >= checksAtTheHang + 3), "later checks still read the record");
+            await UntilAsync(replica, () => Task.FromResult(checks.Started >= checksAtTheHang + 3), "later checks still read the record");
 
             Guid recordedByAPeer = Guid.NewGuid();
             WriteEntry(ring.Record, RevocationEntry.ForKey(recordedByAPeer, DateTimeOffset.UtcNow));
-            await UntilAsync(() => Task.FromResult(Refuses(replica, recordedByAPeer)), "a peer's recorded entry is refused within a check");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, recordedByAPeer)), "a peer's recorded entry is refused within a check");
 
             gate.WriteFault = null;
-            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the revocation seen before the hang is recorded while the ring hangs");
+            await UntilAsync(replica, () => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the revocation seen before the hang is recorded while the ring hangs");
 
             Volatile.Read(ref reads).ShouldBe(readsAtTheHang, "no other ring read starts while one is outstanding");
             (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Degraded);
@@ -101,7 +101,7 @@ public sealed class ContinuationKeyRingBoundTests
         {
             int before = Volatile.Read(ref reads);
             open.Reset();
-            await UntilAsync(() => Task.FromResult(Volatile.Read(ref reads) - before >= 2), "the stuck read is replaced after the ceiling", 60);
+            await UntilAsync(replica, () => Task.FromResult(Volatile.Read(ref reads) - before >= 2), "the stuck read is replaced after the ceiling", 60);
             await Task.Delay(TimeSpan.FromSeconds(7), TestContext.Current.CancellationToken);
             (Volatile.Read(ref reads) - before).ShouldBe(2);
             HealthCheckResult health = await KeyRingHealthAsync(replica);
@@ -147,10 +147,10 @@ public sealed class ContinuationKeyRingBoundTests
             // After the overrun: a peer revokes the current key and adds another. Only the held read can see either.
             ring.Revoke(current);
             Guid added = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
-            await UntilAsync(() => Task.FromResult(Volatile.Read(ref held) >= 2), "the stuck read is replaced, and the replacement is held too", 60);
+            await UntilAsync(replica, () => Task.FromResult(Volatile.Read(ref held) >= 2), "the stuck read is replaced, and the replacement is held too", 60);
 
             first.Set();
-            await UntilAsync(() => Task.FromResult(Refuses(replica, current)), "the late read's revocation is refused");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, current)), "the late read's revocation is refused");
             for (int sample = 0; sample < 20; sample++)
             {
                 gate.State.Outcome.ShouldNotBe(KeyRingOutcome.Checked, "nothing is decided from the late read's keys");
@@ -199,8 +199,8 @@ public sealed class ContinuationKeyRingBoundTests
             revokes.Set();
         }
 
-        await UntilAsync(() => Task.FromResult(LockIsFree(ring)), "the lock is released once the write returns");
-        await UntilAsync(() => Task.FromResult(ring.IsRevokedOnTheShare(old)), "the key is revoked on the share");
+        await UntilAsync(replica, () => Task.FromResult(LockIsFree(ring)), "the lock is released once the write returns");
+        await UntilAsync(replica, () => Task.FromResult(ring.IsRevokedOnTheShare(old)), "the key is revoked on the share");
     }
 
     // 5 (:728). A ring read revokes the key Data Protection serves while another usable key remains, and a revocation the
@@ -242,7 +242,7 @@ public sealed class ContinuationKeyRingBoundTests
         try
         {
             WriteEntry(ring.Record, RevocationEntry.ForKey(first, DateTimeOffset.UtcNow));
-            await UntilAsync(() => Task.FromResult(Refuses(replica, first)), "the recorded key is refused");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, first)), "the recorded key is refused");
             revokes.Reset();
             Volatile.Write(ref armed, 1);
 
@@ -331,8 +331,8 @@ public sealed class ContinuationKeyRingBoundTests
         {
             Guid revoked = Guid.NewGuid();
             ring.Revoke(revoked);
-            await UntilAsync(() => Task.FromResult(Refuses(replica, revoked)), "the revocation the stuck read found is refused");
-            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(revoked))), "and recorded");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, revoked)), "the revocation the stuck read found is refused");
+            await UntilAsync(replica, () => Task.FromResult(File.Exists(ring.Record.EntryFor(revoked))), "and recorded");
             Volatile.Read(ref stuck).ShouldBe(1);
             hung.IsSet.ShouldBeFalse("the read is still stuck");
             (await KeyRingHealthAsync(replica)).Description.ShouldNotBeNull().ShouldContain("reading its keys");
@@ -392,8 +392,8 @@ public sealed class ContinuationKeyRingBoundTests
 
         using var hang = new HangOnFirstInspection();
         using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast, configureServices: hang.Install(ring));
-        await UntilAsync(() => Task.FromResult(hang.Hung), "a record read hangs at a file");
-        await UntilAsync(() => Task.FromResult(keys.All(k => Refuses(replica, k))), "every entry's key is refused", seconds: 15);
+        await UntilAsync(replica, () => Task.FromResult(hang.Hung), "a record read hangs at a file");
+        await UntilAsync(replica, () => Task.FromResult(keys.All(k => Refuses(replica, k))), "every entry's key is refused", seconds: 15);
         hang.Released.ShouldBeFalse("the read is still stuck");
         replica.Services.GetRequiredService<ContinuationKeyGate>().State.Record.Status.ShouldNotBe(RevocationRecordStatus.Read, "a stuck read is never a clean one");
     }
@@ -408,12 +408,12 @@ public sealed class ContinuationKeyRingBoundTests
         TimeSpan ceiling = TimeSpan.FromSeconds(4);
         using var hang = new HangOnFirstInspection();
         using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast with { RecordStuckCeiling = ceiling }, configureServices: hang.Install(ring));
-        await UntilAsync(() => Task.FromResult(hang.Hung), "a record read hangs at a file");
+        await UntilAsync(replica, () => Task.FromResult(hang.Hung), "a record read hangs at a file");
         var stuck = System.Diagnostics.Stopwatch.StartNew();
 
         Guid peers = Guid.NewGuid();
         WriteEntry(ring.Record, RevocationEntry.ForKey(peers, DateTimeOffset.UtcNow));
-        await UntilAsync(() => Task.FromResult(Refuses(replica, peers)), "the peer's entry is refused", seconds: 30);
+        await UntilAsync(replica, () => Task.FromResult(Refuses(replica, peers)), "the peer's entry is refused", seconds: 30);
         stuck.Elapsed.ShouldBeGreaterThan(ceiling - TimeSpan.FromSeconds(1), "no read could start before the ceiling");
         hang.Released.ShouldBeFalse("the first read is still stuck; the replacement read it");
     }
@@ -432,12 +432,12 @@ public sealed class ContinuationKeyRingBoundTests
         // The first read hangs at the file; every later one can't inspect it, so only the late read ever reads its content.
         using var hang = new HangOnFirstInspection(thenFail: true);
         using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast, configureServices: hang.Install(ring));
-        await UntilAsync(() => Task.FromResult(hang.Hung), "a record read hangs at the file");
-        await UntilAsync(() => Task.FromResult(Refuses(replica, named)), "the key the entry's name gives is refused while stuck", seconds: 15);
+        await UntilAsync(replica, () => Task.FromResult(hang.Hung), "a record read hangs at the file");
+        await UntilAsync(replica, () => Task.FromResult(Refuses(replica, named)), "the key the entry's name gives is refused while stuck", seconds: 15);
         Refuses(replica, inContent).ShouldBeFalse("its content isn't read yet");
 
         hang.Release();
-        await UntilAsync(() => Task.FromResult(Refuses(replica, inContent)), "the key its content names is refused once the read returns", seconds: 15);
+        await UntilAsync(replica, () => Task.FromResult(Refuses(replica, inContent)), "the key its content names is refused once the read returns", seconds: 15);
         File.Exists(ring.Record.EntryFor(inContent)).ShouldBeFalse("a key read from a damaged entry's content is never recorded");
         for (int check = 0; check < 3; check++)
         {
@@ -464,7 +464,7 @@ public sealed class ContinuationKeyRingBoundTests
             Guid seen = Guid.NewGuid();
             gate.WriteFault = () => new IOException("The record's storage is full.");
             ring.Revoke(seen);
-            await UntilAsync(() => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
 
             // Reads under this replica's lock hang (the lock is free whenever no check holds it, and no peer takes it), as
             // does every release of the lock; then a key that expires within the lead makes the next check take the lock.
@@ -481,10 +481,10 @@ public sealed class ContinuationKeyRingBoundTests
 
             await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
             gate.WriteFault = null;
-            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the record is still written");
+            await UntilAsync(replica, () => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the record is still written");
             Guid peers = Guid.NewGuid();
             WriteEntry(ring.Record, RevocationEntry.ForKey(peers, DateTimeOffset.UtcNow));
-            await UntilAsync(() => Task.FromResult(Refuses(replica, peers)), "a peer's recorded entry is refused");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, peers)), "a peer's recorded entry is refused");
             LockIsFree(ring).ShouldBeFalse("the lock stays held while its release hangs: no peer can take it meanwhile");
         }
         finally
@@ -512,25 +512,25 @@ public sealed class ContinuationKeyRingBoundTests
             Guid seen = Guid.NewGuid();
             gate.WriteFault = () => new IOException("The record's storage is full.");
             ring.Revoke(seen);
-            await UntilAsync(() => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
 
             RingRepositoryOf(replica).Releasing = () => hold.Wait();
             Guid expiring = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(1)).KeyId;
             string[] before = ring.KeyFiles;
-            await UntilAsync(() => Task.FromResult(ring.KeyFiles.Length == before.Length + 1), "a successor is created");
+            await UntilAsync(replica, () => Task.FromResult(ring.KeyFiles.Length == before.Length + 1), "a successor is created");
             Guid created = KeyOf(ring.KeyFiles.Except(before).Single());
 
             await WaitForHealthAsync(replica, h => h.Description?.Contains("releasing its lock", StringComparison.Ordinal) == true);
             gate.WriteFault = null;
-            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the record is still written");
+            await UntilAsync(replica, () => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the record is still written");
             Guid peers = Guid.NewGuid();
             WriteEntry(ring.Record, RevocationEntry.ForKey(peers, DateTimeOffset.UtcNow));
-            await UntilAsync(() => Task.FromResult(Refuses(replica, peers)), "a peer's recorded entry is refused");
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, peers)), "a peer's recorded entry is refused");
             LockIsFree(ring).ShouldBeFalse("the lock stays held while its release hangs");
 
             RingRepositoryOf(replica).Releasing = null;
             hold.Set();
-            await UntilAsync(() => Task.FromResult(Learned(replica, created)), "the key it created is adopted once the release returns");
+            await UntilAsync(replica, () => Task.FromResult(Learned(replica, created)), "the key it created is adopted once the release returns");
             ring.KeyFiles.Length.ShouldBe(before.Length + 1, "no second key was created");
             Refuses(replica, expiring).ShouldBeFalse();
         }
@@ -631,13 +631,17 @@ public sealed class ContinuationKeyRingBoundTests
         }
     }
 
-    private static async Task UntilAsync(Func<Task<bool>> condition, string what, int seconds = 30)
+    // A failure names what was awaited and what the replica last reported and published, so it explains itself.
+    private static async Task UntilAsync(SearchHost replica, Func<Task<bool>> condition, string what, int seconds = 30)
     {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(seconds));
+        var waited = System.Diagnostics.Stopwatch.StartNew();
         while (!await condition())
         {
-            guard.IsCancellationRequested.ShouldBeFalse($"timed out waiting until {what}");
+            if (waited.Elapsed > TimeSpan.FromSeconds(seconds))
+            {
+                Assert.Fail($"Timed out after {seconds} s waiting until {what}. {Describe(replica, await KeyRingHealthAsync(replica))}");
+            }
+
             await Task.Delay(50, TestContext.Current.CancellationToken);
         }
     }

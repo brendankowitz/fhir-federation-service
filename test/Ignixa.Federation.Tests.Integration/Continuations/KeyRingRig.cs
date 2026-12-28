@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Security.AccessControl;
@@ -319,17 +320,39 @@ internal static class KeyRingRig
     public static Task<HealthCheckResult> WaitForCheckedHealthAsync(SearchHost host) =>
         WaitForHealthAsync(host, h => h.Status != HealthStatus.Unhealthy);
 
-    public static async Task<HealthCheckResult> WaitForHealthAsync(SearchHost host, Func<HealthCheckResult, bool> until, int seconds = 30)
+    public static async Task<HealthCheckResult> WaitForHealthAsync(
+        SearchHost host,
+        Func<HealthCheckResult, bool> until,
+        int seconds = 30,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(until))] string? what = null)
     {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(seconds));
+        var waited = Stopwatch.StartNew();
         HealthCheckResult health;
         while (!until(health = await KeyRingHealthAsync(host)))
         {
-            await Task.Delay(50, guard.Token);
+            if (waited.Elapsed > TimeSpan.FromSeconds(seconds))
+            {
+                Assert.Fail($"Timed out after {seconds} s waiting until {what}. {Describe(host, health)}");
+            }
+
+            await Task.Delay(50, TestContext.Current.CancellationToken);
         }
 
         return health;
+    }
+
+    /// <summary>
+    /// What a replica last reported and published, for a wait's failure message: the health it last answered, and the state
+    /// its key ring cycle published to the gate, so a wait that times out explains itself.
+    /// </summary>
+    public static string Describe(SearchHost host, HealthCheckResult? health = null)
+    {
+        string reported = health is { } h ? $"Last health: {h.Status}: {h.Description ?? "(no description)"}." : string.Empty;
+        string published = host.Services.GetService<ContinuationKeyGate>()?.State is { } state
+            ? $" Published: outcome {state.Outcome}, loaded until {state.LoadedUntil?.ToString("O", CultureInfo.InvariantCulture) ?? "none"}, behind {state.Behind ?? "none"}, problem {state.Problem ?? "none"}, record {state.Record.Status}, warnings [{string.Join(" | ", state.Warnings)}]."
+            : " No shared key ring state.";
+        string checks = host.Services.GetService<CheckCounter>() is { } counter ? $" Checks started: {counter.Started}." : string.Empty;
+        return reported + published + checks;
     }
 
     /// <summary>
