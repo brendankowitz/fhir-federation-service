@@ -67,7 +67,8 @@ public static class EvidenceTransitions
     /// <see cref="Claimed"/> in the same unit, with nothing after it in that unit. Across units nothing refuses a later
     /// record at append yet: no provider can continue the chain, since <see cref="Ledger.LedgerRecord.Restore"/> restores
     /// a <see cref="Claimed"/> head only and <see cref="Placement.DispatchState.Restore"/> refuses this one, and the unit
-    /// rebuild (PR2) must refuse any record after it. It is not a dispatch state.
+    /// rebuild (<see cref="Ledger.ClaimEvidence.RebuildUnit"/>) refuses every Administered, so it never accepts one
+    /// whatever its predecessor, nor any record after one, until census rebuilds (Part 2). It is not a dispatch state.
     /// </summary>
     public const string Administered = "Administered";
 
