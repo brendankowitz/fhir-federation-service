@@ -24,6 +24,8 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
     private const int CountBelowOne = 51002;
     private const int NoCounterRow = 51003;
     private const int NoOneShotRange = 51004;
+    private const int CounterNotAdvanced = 51005;
+    private const int RangeNotSet = 51006;
     private const string Runtime = "counter_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";
     private const string Advance = "EXEC [placement].[AdvanceCatalogCounter] @attemptId = @a, @catalogCount = @n;";
@@ -61,7 +63,7 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
         (await AdvanceAsync(one, holding, first, 2)).ShouldBe(1);
 
         Task<long> waiting = AdvanceCommittedAsync(db, second, 3);
-        await Task.Delay(TimeSpan.FromMilliseconds(500), Ct);
+        await WaitForCounterLockWaitAsync(db);
         waiting.IsCompleted.ShouldBeFalse("the second advance waits on C");
         await holding.CommitAsync(Ct);
 
@@ -148,6 +150,37 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
         {
             (await CounterAsync(db)).ShouldBe(before);
         }
+    }
+
+    public static TheoryData<string, int> SwallowedUpdates => new()
+    {
+        { "counter", CounterNotAdvanced },
+        { "range", RangeNotSet },
+    };
+
+    // OUTPUT is not proof of a write: an INSTEAD OF UPDATE trigger that swallows the update still lets OUTPUT report the
+    // row as if it were updated. So the procedure reads back, with a locking read in the same batch, the counter's new
+    // value and the attempt's range, and THROWs on any difference: the transaction rolls back and no version is consumed.
+    [Theory]
+    [MemberData(nameof(SwallowedUpdates))]
+    public async Task AnUpdateATriggerSwallows_IsCaughtByTheReadBack_AndConsumesNoVersion(string swallowed, int number)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Guid attempt = await InsertAttemptAsync(db);
+        await db.ExecuteAsync(swallowed == "counter"
+            ? "CREATE TRIGGER [placement].[SwallowCounterUpdate] ON [placement].[CatalogCounter] INSTEAD OF UPDATE AS BEGIN SET NOCOUNT ON; END;"
+            : "CREATE TRIGGER [unit].[SwallowAttemptUpdate] ON [unit].[Attempt] INSTEAD OF UPDATE AS BEGIN SET NOCOUNT ON; END;");
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+
+        await using (SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        {
+            (await Should.ThrowAsync<SqlException>(() => AdvanceAsync(connection, transaction, attempt, 2))).Number.ShouldBe(number);
+            (await TrancountAsync(connection)).ShouldBe(0, "the refusal rolled the transaction back");
+        }
+
+        (await CounterAsync(db)).ShouldBe(0);
+        (await RangeAsync(db, attempt)).ShouldBe((0, (long?)null));
     }
 
     // The runtime holds EXECUTE on the procedure and no UPDATE on the counter or on the attempt's range columns: the
@@ -242,6 +275,23 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
         long first = await AdvanceAsync(connection, transaction, attempt, count);
         await transaction.CommitAsync(Ct);
         return first;
+    }
+
+    // Waits until some session is blocked on the counter row (C): the observed lock wait, not elapsed time.
+    private static async Task WaitForCounterLockWaitAsync(TestDatabase db)
+    {
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (await db.ScalarAsync<int>(
+            """
+            SELECT COUNT(*) FROM sys.dm_tran_locks l
+            JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+            WHERE l.[resource_type] = 'KEY' AND l.[request_status] IN ('WAIT', 'CONVERT') AND l.[resource_database_id] = DB_ID()
+              AND p.[object_id] = OBJECT_ID(N'[placement].[CatalogCounter]');
+            """) == 0)
+        {
+            waited.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(30), "a session should be waiting on the counter row");
+            await Task.Delay(50, Ct);
+        }
     }
 
     private static async Task<int> TrancountAsync(SqlConnection connection)
