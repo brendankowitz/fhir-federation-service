@@ -211,6 +211,15 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _changes.Add(change);
     }
 
+    /// <summary>
+    /// Checks that the unit can still run a provider's operation: open, with its transaction not ended underneath it, and
+    /// then with no unsettled predecessor on its keys. A provider calls it first, outside the scope in which its own
+    /// failures doom the unit, so these refusals leave the unit as it is.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The unit is no longer usable: doomed, committing, finished or disposed.</exception>
+    /// <exception cref="PlacementSettlementRequiredException">The unit is usable, and a predecessor attempt on a locked key is unsettled.</exception>
+    internal void RequireUsable() => _ = Usable();
+
     /// <summary>Asks for the settlement of the unsettled attempt the unit found on one of its keys when it opened, if any.</summary>
     /// <exception cref="PlacementSettlementRequiredException">A predecessor attempt on a locked key is unsettled.</exception>
     internal void ThrowIfSettlementRequired()
@@ -651,7 +660,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
         try
         {
-            await using var state = new SqlCommand("SELECT XACT_STATE();", _connection, _transaction);
+            await using var state = new SqlCommand("SELECT XACT_STATE();", _connection, _transaction) { CommandTimeout = _units.CommandTimeoutSeconds };
             return Convert.ToInt32(await state.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) == 1;
         }
         catch (Exception failure) when (failure is SqlException or InvalidOperationException)

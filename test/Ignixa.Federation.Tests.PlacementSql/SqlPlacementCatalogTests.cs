@@ -91,7 +91,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyA), Ct);
         (await catalog.ClaimAsync(KeyA, East, 0, unit, Ct)).ShouldBe(new Assignment(KeyA, West, 2, 3));
 
-        // JR41B: a loss is decided from the locked read, so it is no effective change and no false 503.
+        // A loss is decided from the locked read, so it is no effective change and no false 503.
         await unit.CommitAsync([], Ct);
         unit.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
         unit.Commit.ShouldBe(SqlUnitCommit.Committed);
@@ -138,6 +138,58 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         foreign.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
         (await CountAsync(home, "Assignment")).ShouldBe(0);
         (await CountAsync(elsewhere, "Assignment")).ShouldBe(0);
+    }
+
+    public static TheoryData<string, string> EnlistedOperationsByUnitState => new()
+    {
+        { "claim", "live" }, { "claim", "doomed" }, { "claim", "disposed" },
+        { "lookup", "live" }, { "lookup", "doomed" }, { "lookup", "disposed" },
+    };
+
+    // #154: an enlisted operation first asks the unit whether it can run, outside the scope in which the operation's own
+    // failures doom it: usability, then the unit's own settle-before-any-write signal. A doomed or disposed unit is "no
+    // longer usable" even with an unsettled predecessor on its keys. A live one asks for the settlement, which is the
+    // runner's control signal, not a failure, so the unit is not doomed and keeps asking, its commit included, before
+    // commit starts. (A settlement the barrier finds is different: the unit does not know it, so that read dooms it; see
+    // ARead_RequiresSettlementOfEveryInputKey_WhenItFindsNoRowThere.)
+    [Theory]
+    [MemberData(nameof(EnlistedOperationsByUnitState))]
+    public async Task AnEnlistedOperation_InAUnitWithAnUnsettledPredecessor_IsRefusedByTheUnit_UsabilityFirst(string operation, string state)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        Guid attempt = await SeedAttemptAsync(db, @sealed: false);
+        await SeedMembershipAsync(db, attempt, PlacementLock(KeyA));
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyA), Ct))
+        {
+            if (state == "doomed")
+            {
+                unit.Doom();
+            }
+            else if (state == "disposed")
+            {
+                await unit.DisposeAsync();
+            }
+
+            Func<Task> act = operation == "claim"
+                ? () => catalog.ClaimAsync(KeyA, East, 0, unit, Ct)
+                : () => catalog.FindIdentityAsync(Target, unit, Ct);
+            if (state == "live")
+            {
+                (await Should.ThrowAsync<PlacementSettlementRequiredException>(act)).PredecessorAttemptId.ShouldBe(attempt);
+                Should.Throw<PlacementSettlementRequiredException>(() => ((ISqlUnitContext)unit).Connection);
+                (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => unit.CommitAsync([], Ct))).PredecessorAttemptId.ShouldBe(attempt);
+                unit.CommitStarted.ShouldBeFalse();
+            }
+            else
+            {
+                (await Should.ThrowAsync<InvalidOperationException>(act)).Message.ShouldBe("The placement unit is no longer usable.");
+            }
+        }
+
+        (await CountAsync(db, "Assignment")).ShouldBe(0);
     }
 
     [Fact]

@@ -424,7 +424,7 @@ public sealed class ReplayFactSealingTests
             () => new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), blockSize));
     }
 
-    // #151 (Copilot Jagjr): a refill timeout outside the placement timeout bound (above zero, at most ten minutes) is refused
+    // #151: a refill timeout outside the placement timeout bound (above zero, at most ten minutes) is refused
     // at construction, never when a refill first uses it, where TimeSpan.MaxValue would escape as ArgumentOutOfRangeException
     // instead of the 503.
     [Theory]
@@ -564,7 +564,7 @@ public sealed class ReplayFactSealingTests
         }
     }
 
-    // #151 (Copilot Jagj1): the refill's deadline runs from before the counter is called, so a counter that blocks before
+    // #151: the refill's deadline runs from before the counter is called, so a counter that blocks before
     // returning its task (breaking IEncryptionCounter's contract) cannot outlive it unnoticed. A grant that completes after
     // the deadline has fired is refused: its block stays counted and nothing is credited, so a later taker refills afresh.
     // Deterministic: the counter blocks until it sees the refill's own deadline token cancelled, so the deadline has fired

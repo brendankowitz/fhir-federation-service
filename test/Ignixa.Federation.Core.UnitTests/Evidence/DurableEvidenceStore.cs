@@ -182,6 +182,12 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
 
     private static Task HookAsync(Func<Boundary, Task>? hook, Boundary boundary) => hook is null ? Task.CompletedTask : hook(boundary);
 
+    // The facts every ledger record must carry for a 412 to adopt it (IEvidenceWriter's adoption rule for the ledger stream).
+    private static readonly string[] CommonLedgerFacts = ["fingerprint", "callerScopeHash", "grantDigest", "interactionKind"];
+
+    private static bool HasFact(EvidenceRecord record, string name) =>
+        record.Facts.TryGetValue(name, out string? value) && !string.IsNullOrEmpty(value);
+
     private Task<EvidenceReceipt> AppendRecord(EvidenceRecord record, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -202,7 +208,11 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
                     ({ } stored, { } frozen) => ProtectedPayload.CanAdoptClaimFacts(stored, frozen, frozen.ComputeCiphertextHash()),
                     _ => false,
                 };
-                return existing.Decision == decision && payloadAdopts
+                // As production's writer does, a ledger record adopts only when both carry every common ledger fact; the
+                // equal decision then makes them identical. A missing one never adopts (IEvidenceWriter).
+                bool ledgerFactsAdopt = record.Stream != EvidenceStream.Ledger
+                    || CommonLedgerFacts.All(name => HasFact(existing.Record, name) && HasFact(record, name));
+                return existing.Decision == decision && payloadAdopts && ledgerFactsAdopt
                     ? Task.FromResult(existing.Receipt)
                     : throw new PlacementUnavailableException();
             }

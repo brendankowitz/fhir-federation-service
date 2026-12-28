@@ -246,13 +246,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   lists are read-only. The identity map is capped at 1,000 elements in total, references included; dispatch must refuse
   a larger request with a client error. Replay-fact sealing and opening clear the final encoded buffer, the opened
   buffer and the canonical check's re-encoding; the per-field arrays and the decoded values are not cleared.
-  `PlacementTimeouts` (Core, public) is the one bound on every placement timeout (more than zero, at most ten minutes),
-  checked at construction: the units' lock and evidence timeouts, the ledger's evidence timeout and the refill timeout.
-  The refill's deadline runs from before the counter call, and a grant completing after it is refused with its block
-  counted. `PlacementSqlFailures.Translate` is the one failure mapping of the placement SQL paths (ledger claim and
-  read, encryption counter): the caller's cancellation propagates, any other cancellation and SqlClient's failures are
-  503, anything else passes through. A decoded claim-facts list count above 1,000 is refused before its items are
-  parsed.
+  `PlacementTimeouts` (Core, public) is the one bound on the lock, evidence and refill timeouts (more than zero, at most
+  ten minutes), checked at construction: the units' lock and evidence timeouts, the ledger's evidence timeout and the
+  refill timeout. The refill's deadline runs from before the counter call, and a grant completing after it is refused
+  with its block counted. The ledger's claim and read and the encryption counter map their failures alike: the caller's
+  cancellation propagates, any other cancellation and SqlClient's failures are 503 (SqlClient's at
+  `PlacementSqlBoundary`), anything else passes through. A decoded claim-facts list count above 1,000 is refused before
+  its items are parsed.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
@@ -393,6 +393,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Changed
 
+- **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
+  caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
+  own configured federation and key protector, as a claim does. `SqlMutationLedger` now takes the `SqlPlacementUnits` it
+  reads through (instead of a connection string): a read opens through their one open-and-fence path, so it holds F with
+  every check F makes (a wrong activation or database, a closed gate or a missing activation row is 503 with nothing
+  read), then takes that lock shared, in a short read transaction released before any evidence read, so a replay waits
+  for a claim in flight instead of reading it as absent. Each wait is bounded by the units' lock timeout and ends in
+  503. The standalone read never decides an admission, which happens under F and K.
 - **A continuation store outage keeps the replica ready (#132).** With stock Redis paging configured, a Redis outage now
   makes `continuation-redis` Degraded instead of Unhealthy, so `/health/ready` stays 200: reads and searches whose
   links fit inline keep working, and only creating or following a cached link answers 503 `transient`. There is no
@@ -412,7 +420,19 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   while running is unchanged. The caller-signing worker also treats a backchannel the container has already disposed as
   a failed refresh rather than a fault, and no longer disposes a backchannel the host supplied when its loop ends, and
   the key ring records a failed cycle even once the container is disposed.
-
+- **Placement SQL: foreign units, command timeouts and read cleanup (#154).** A ledger claim refuses a unit its own
+  placement units did not open (`ArgumentException`, unit not doomed). The units' session-settings and `XACT_STATE`
+  commands and the encryption counter's reserve now set their own command timeouts, so `Command Timeout=0` in a
+  connection string never applies to them. The ledger read's transaction and connection cleanup runs inside
+  `PlacementSqlBoundary`, and the read derives every key from its frame before any SQL and opens the sealed facts only
+  after releasing F and K, so no protector call runs under them. A unit's own settle-before-any-write signal no longer
+  dooms the unit when a ledger claim or an enlisted catalog operation meets it, so the unit keeps repeating it, its
+  commit included.
+- **Ledger claim-facts follow-ups (#118).** The ClaimFacts record carries the common ledger facts (fingerprint,
+  caller-scope hash, grant digest, interaction kind), so a writer can adopt it on 412. `ClaimExpectation` no longer
+  prints its version id. A unit's K lock refuses a missing `sp_getapplock` result instead of reading it as acquired. A
+  claim derives its locks inside the scope that dooms the unit and maps failures, so a key provider cancelling itself is
+  503. `PlacementTimeouts` is described as bounding the lock, evidence and refill timeouts.
 - **The caller-signing worker never touches a disposed container.** Its refresh loop runs on the thread pool and read
   its backchannel settings, and since #133 its meter, from the service container, so a loop that first ran after the host
   had been disposed failed with "Cannot access a disposed object" and was logged as a failed background service. It now
