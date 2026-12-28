@@ -18,8 +18,9 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// <see cref="SqlMutationLedger"/> in a unit that commits and seals, every row the claim inserted then deleted (the
 /// encryption counter it advances and the activation it reads remain), and <see cref="ClaimEvidence.Rebuild"/> given
 /// only the evidence store's bytes and the replay fact protector rebuilds the same replay facts, claim facts, ledger key
-/// L, operation identity keys and locks that SQL held. The Core rebuild tests build their own evidence; this one catches
-/// the writer and the rebuild drifting apart.
+/// L, operation identity keys and locks that SQL held, as does <see cref="ClaimEvidence.RebuildUnit"/> given the whole
+/// ledger-only unit's stored bytes (#164), with no catalog row. The Core rebuild tests build their own evidence; this
+/// one catches the writer and the rebuild drifting apart.
 /// </summary>
 public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
 {
@@ -147,6 +148,27 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
         PlacementLockKey[] rebuiltLocks = ClaimEvidence.ClaimLocks(LedgerFixture.Federation, LedgerFixture.Keys, rebuilt.Facts);
         rebuiltLocks.ShouldBe(expectedLocks);
         rebuiltLocks.Select(Held).ShouldBe(sqlLocks, ignoreOrder: true);
+
+        // 6. The whole unit through RebuildUnit (#164), from the same stored bytes: the manifest and seal as stored, and
+        // every member's bytes in manifest order. This ledger-only unit rebuilds the one claim SQL held, the same as the
+        // single-claim Rebuild, and no catalog row, so the writer and RebuildUnit cannot drift apart unseen either.
+        StoredMember[] members = [.. manifest.Members.Select(member => new StoredMember(member.Receipt, store.RecordBytes(member.Receipt).ShouldNotBeNull()))];
+        RebuiltUnit unit = ClaimEvidence.RebuildUnit(
+            LedgerFixture.Federation, LedgerFixture.Keys, ledger.Sealing.Opener, manifestBytes, manifestReceipt, sealBytes, members);
+
+        LedgerRecord unitClaim = unit.Claims.ShouldHaveSingleItem();
+        Encoded(unitClaim.Facts).ShouldBe(Encoded(original.Facts));
+        ShouldBeTheSame(unitClaim.ClaimFacts, original.ClaimFacts);
+        unitClaim.Binding.LedgerKey.ShouldBe(sqlLedgerKey);
+        unitClaim.Binding.AdmissionId.ShouldBe(original.Binding.AdmissionId);
+        unitClaim.Binding.Target.ShouldBe(original.Binding.Target);
+        unitClaim.State.Transition.ShouldBe(original.State.Transition);
+        unitClaim.IdentityKeys.ShouldBe(sqlIdentityKeys);
+        ClaimEvidence.ClaimLocks(LedgerFixture.Federation, LedgerFixture.Keys, unitClaim.Facts).ShouldBe(expectedLocks);
+        unit.Assignments.ShouldBeEmpty();
+        unit.Pairs.ShouldBeEmpty();
+        unit.CatalogVersions.ShouldBeEmpty();
+        unit.MinimumCatalogCounter.ShouldBe(0);
     }
 
     // A lock as a pending membership row holds it: its class number and its keyed digest.
