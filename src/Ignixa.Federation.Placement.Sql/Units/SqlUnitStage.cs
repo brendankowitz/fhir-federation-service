@@ -9,6 +9,13 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 internal enum SqlUnitStage
 {
     /// <summary>
+    /// Freeze: a catalog row the unit wrote did not read back exactly as the catalog recorded it (a differing field, or a
+    /// missing, extra or duplicate row), a row was written twice in the unit, or the recorded writes are not exactly what
+    /// the unit's Placement-stream changes say it wrote (A3.3c-2b). Also a failure of the read itself.
+    /// </summary>
+    CatalogReadBack,
+
+    /// <summary>
     /// Freeze: the newly reserved create pairs did not equal, as whole pairs, the pairs the unit's winning claims owe: a
     /// reserved pair no claim names, or a create claim whose pair was not reserved (Addendum 9 R3).
     /// </summary>

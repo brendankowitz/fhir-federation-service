@@ -84,6 +84,7 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
                 Describe(sentinel, reserveLocks.SentinelHead),
             ]);
             await ShouldHoldRowsAsync(unit, pair, East);
+            ShouldHaveRecordedTheCoreRows(unit, pair);
 
             await RefusedAsync(unit);
         }
@@ -123,6 +124,7 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
             target.Target.ShouldBe(new Target(East, 1, epoch));
             Describe(unit.Changes).ShouldBe([Describe(target, reserveLocks.TargetHead), Describe(sentinel, reserveLocks.SentinelHead)]);
             await ShouldHoldRowsAsync(unit, pair, East, assignmentEpoch: epoch);
+            ShouldHaveRecordedTheCoreRows(unit, pair);
 
             await RefusedAsync(unit);
         }
@@ -162,10 +164,22 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
         ids.SentinelKeyId.ShouldBe(CreateEvidence.IdentityKeyId(Keys, pair.Sentinel.Identity));
     }
 
-    // No winning claim in the unit accounts for the pair, so the freeze-time match refuses its commit and it rolls back.
+    // A3.3c-2b parity: the rows the unit recorded for its freeze-time read-back, from the keyed ids the reservation already
+    // held, are exactly the rows of the Core's KeyIds for the recorded pair, so the read-back checks the pair the match sees.
+    private static void ShouldHaveRecordedTheCoreRows(SqlPlacementUnitOfWork unit, ReservedCreate pair)
+    {
+        CatalogRowSet expected = CatalogWrite.Reserve(pair, CreateEvidence.KeyIds(Keys, pair)).Rows;
+        CatalogRowSet recorded = unit.CatalogWrites.Single(write => write.Rows.Pairs.Count != 0).Rows;
+        recorded.Identities.ShouldBe(expected.Identities);
+        recorded.Pairs.ShouldBe(expected.Pairs);
+    }
+
+    // No winning claim in the unit accounts for the pair, so the freeze-time match refuses its commit and it rolls back,
+    // after the read-back found every row as recorded.
     private static async Task RefusedAsync(SqlPlacementUnitOfWork unit)
     {
         await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+        unit.CatalogRowsVerified.ShouldBe(true);
         unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch);
         unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
     }
