@@ -473,7 +473,7 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
             }
         }
 
-        // The same attempt, manifest and mapping encode to the same bytes, whose hash is the original receipt's: adopt them.
+        // The same attempt, manifest, range and mapping encode to the same bytes, whose hash is the original receipt's: adopt them.
         return existing.AsSpan().SequenceEqual(bytes) ? Task.FromResult(receipt) : throw new PlacementUnavailableException();
     }
 
