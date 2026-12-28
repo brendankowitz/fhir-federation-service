@@ -12,8 +12,12 @@
 -- a range or is sealed, and either read-back that differs.
 -- Limit: "one-shot" means a range of 0 and NULL on an attempt with no Seal row. A committed but not yet sealed ledger-only
 -- attempt has exactly that state, and cannot be told apart from a fresh one without more state, so a wrong attempt id
--- could still give one a range before it is sealed (its settlement then finds a range that does not cover its manifest
--- and leaves it Uncertain).
+-- could still give one a range before its settlement reads it (that settlement then finds a range that does not cover
+-- its manifest and leaves it Uncertain). The procedure is serialized against settlement: settlement holds an update
+-- lock on the attempt row from its read of the range through its seal insert, so an advance waits for it, and the seal
+-- check after the update, which runs only once the row is granted, then refuses the sealed attempt (51004). The check in
+-- the update's WHERE clause alone is not enough: it does not depend on the row, so it may be evaluated before the
+-- update waits.
 -- The runtime is granted EXECUTE only, never UPDATE on the counter or on the attempt's range: the procedure reaches both
 -- by ownership chaining, which holds only while [placement] and [unit] keep one owner (dbo, as their first scripts create
 -- them). Never change either schema's owner. The runtime's INSERT on [unit].[Attempt] can still insert an attempt with a
@@ -54,6 +58,9 @@ BEGIN
       AND NOT EXISTS (SELECT 1 FROM [unit].[Seal] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attemptId);
 
     IF (SELECT COUNT(*) FROM @range) <> 1
+        THROW 51004, N''The attempt is missing, sealed, or its catalog range is already set.'', 1;
+
+    IF EXISTS (SELECT 1 FROM [unit].[Seal] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attemptId)
         THROW 51004, N''The attempt is missing, sealed, or its catalog range is already set.'', 1;
 
     IF NOT EXISTS (

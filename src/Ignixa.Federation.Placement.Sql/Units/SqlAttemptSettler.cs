@@ -37,10 +37,15 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// </remarks>
 internal sealed class SqlAttemptSettler : IEvidenceRecovery
 {
+    // The attempt row is read with an update lock held to the end of the settlement transaction, through the seal insert:
+    // [placement].[AdvanceCatalogCounter] cannot give the attempt a range between this read of its range and the seal
+    // built from it. An advance waits on the row, and once the seal commits it refuses the sealed attempt. UPDLOCK reads
+    // the latest committed row, as READCOMMITTEDLOCK did; it is the row settlement already reads, after F and K, so no
+    // new lock order.
     private const string ReadAttempt =
         """
         SELECT [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]
-        FROM [unit].[Attempt] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt;
+        FROM [unit].[Attempt] WITH (UPDLOCK, ROWLOCK) WHERE [AttemptId] = @attempt;
         SELECT [KeyClass], [Keyed]
         FROM [unit].[PendingMembership] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt ORDER BY [KeyClass], [Keyed];
         SELECT [Stream], [RecordKey], [Sequence], [ContentHash]

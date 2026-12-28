@@ -269,7 +269,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   counter and the range after both writes, with locking reads, before it trusts its `OUTPUT` (an `INSTEAD OF` trigger can
   make `OUTPUT` report an update that never happened, and a trigger on the attempt could move the counter); any refusal
   or difference rolls the whole transaction back. A committed but unsealed ledger-only attempt cannot be told apart from
-  a fresh one, so it is not refused. **New grant:** the runtime needs `EXECUTE` on the procedure, and still no `UPDATE` on the
+  a fresh one, so it is not refused; the procedure is serialized against settlement, which now reads the attempt's range
+  with an update lock held through its seal insert, so an advance waits and then refuses the sealed attempt. **New grant:** the runtime needs `EXECUTE` on the procedure, and still no `UPDATE` on the
   counter or the attempt's range; `[placement]` and `[unit]` must keep one owner (`dbo`). No unit calls it until A3.3c-2.
   The embedded schema manifest is regenerated for it. A unit's evidence call abandoned at its bound is now observed, so
   a late fault never surfaces as an unobserved task exception; the unit and the ledger's evidence reads share one
