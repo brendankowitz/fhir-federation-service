@@ -392,7 +392,8 @@ public interface IPlacementCatalog
     /// child key, and both provisional rows and any pair index the provider keeps are verified against that owner and
     /// the frozen sentinel map. A missing, ambiguous or differing binding aborts the unit. An existing admission reuses
     /// its frozen reservations and never reserves again. Census-owned identities are owned by
-    /// <c>ReservationOwners.OfLedgerEntry(L)</c> of their chunk's ledger entry (Addendum 12, #169) and do not establish create pairs. No provider implements this yet, and create commits may not be
+    /// <c>ReservationOwners.OfLedgerEntry(L)</c> of their chunk's ledger entry (Addendum 12, #169) and do not
+    /// establish create pairs. No provider implements this yet, and create commits may not be
     /// enabled until one does (see the Expected owner obligation in the write-placement design).
     /// </para>
     /// <para>

@@ -203,12 +203,17 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         await _units.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
 
     /// <inheritdoc/>
-    /// <remarks>M and E take nothing yet, so a staged unit is refused rather than opened without the stages it declares. Control-bearing units are excluded from the Part 1 candidate; control evidence is a prerequisite of the final v1 freeze (#180, #187).</remarks>
+    /// <remarks>
+    /// M and E take nothing yet, so a staged unit is refused rather than opened without the stages it declares.
+    /// Control-bearing units are excluded from the Part 1 candidate; control evidence is a prerequisite of the final v1
+    /// freeze (#180, #187).
+    /// </remarks>
     public Task<IPlacementUnitOfWork> BeginAsync(PlacementControlStages stages, PlacementLockSet locks, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stages);
         ArgumentNullException.ThrowIfNull(locks);
-        throw new NotSupportedException("Control stages M and E are not implemented; control evidence is excluded from the Part 1 candidate (#180, #187).");
+        throw new NotSupportedException(
+            "Control stages M and E are not implemented; control evidence is excluded from the Part 1 candidate (#180, #187).");
     }
 
     /// <inheritdoc/>
