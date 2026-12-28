@@ -25,7 +25,8 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// </para>
 /// <para>
 /// <see cref="FailNext"/> injects one fault at a boundary: a failure before the write (nothing durable), a lost response
-/// (durable, but the caller sees a failure) or an unavailable read. Thread-safe. Linked into the SQL placement tests,
+/// (durable, but the caller sees a failure) or an unavailable read. An append fault applies to the next append even when
+/// that append finds its path taken and would adopt: it fails and rewrites nothing. Thread-safe. Linked into the SQL placement tests,
 /// so it uses only Core's public API.
 /// </para>
 /// <para>
@@ -60,10 +61,10 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
     /// <summary>A fault to inject once.</summary>
     public enum Fault
     {
-        /// <summary>The next append at the boundary fails before anything is written.</summary>
+        /// <summary>The next append at the boundary fails before anything is written (or adopted).</summary>
         FailBeforeWrite,
 
-        /// <summary>The next append at the boundary is written durably, then reports failure.</summary>
+        /// <summary>The next append at the boundary is written durably (or adopts an existing path), then reports failure.</summary>
         LoseResponse,
 
         /// <summary>The next read at the boundary fails as unavailable: a get, verify or read (a seal verification reads its manifest).</summary>
@@ -331,6 +332,12 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
                 Wrote(Boundary.Record);
                 return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
             }
+
+            // The path is taken, so this append would adopt. The fault still applies: it fails the append and rewrites nothing.
+            if (fault is not null)
+            {
+                throw new PlacementUnavailableException();
+            }
         }
 
         EvidenceRecord stored = Decoded(() => EvidenceRecord.Decode(existing.Bytes, existing.Receipt));
@@ -357,6 +364,12 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
                 Wrote(Boundary.Manifest);
                 return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
             }
+
+            // The path is taken, so this append would adopt. The fault still applies: it fails the append and rewrites nothing.
+            if (fault is not null)
+            {
+                throw new PlacementUnavailableException();
+            }
         }
 
         return existing.Bytes.AsSpan().SequenceEqual(bytes) ? Task.FromResult(existing.Receipt) : throw new PlacementUnavailableException();
@@ -382,6 +395,12 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
                 _seals[attempt] = bytes;
                 Wrote(Boundary.Seal);
                 return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(receipt);
+            }
+
+            // The path is taken, so this append would adopt. The fault still applies: it fails the append and rewrites nothing.
+            if (fault is not null)
+            {
+                throw new PlacementUnavailableException();
             }
         }
 

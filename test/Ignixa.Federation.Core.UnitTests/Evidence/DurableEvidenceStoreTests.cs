@@ -186,6 +186,45 @@ public sealed class DurableEvidenceStoreTests
         await Should.ThrowAsync<PlacementUnavailableException>(() => store.VerifySealAsync(Attempt, Ct));
     }
 
+    // An injected append fault applies to the next append whether it would write or adopt: a retry that finds its path
+    // taken fails with the fault and rewrites nothing, and the fault is consumed, so a later retry adopts the original.
+    [Theory]
+    [InlineData(nameof(DurableEvidenceStore.Boundary.Record), nameof(DurableEvidenceStore.Fault.FailBeforeWrite))]
+    [InlineData(nameof(DurableEvidenceStore.Boundary.Record), nameof(DurableEvidenceStore.Fault.LoseResponse))]
+    [InlineData(nameof(DurableEvidenceStore.Boundary.Manifest), nameof(DurableEvidenceStore.Fault.FailBeforeWrite))]
+    [InlineData(nameof(DurableEvidenceStore.Boundary.Manifest), nameof(DurableEvidenceStore.Fault.LoseResponse))]
+    [InlineData(nameof(DurableEvidenceStore.Boundary.Seal), nameof(DurableEvidenceStore.Fault.FailBeforeWrite))]
+    [InlineData(nameof(DurableEvidenceStore.Boundary.Seal), nameof(DurableEvidenceStore.Fault.LoseResponse))]
+    public async Task AnAppendFault_FailsARetryThatWouldAdopt_ThenALaterRetryAdopts(string boundaryName, string faultName)
+    {
+        var boundary = Enum.Parse<DurableEvidenceStore.Boundary>(boundaryName);
+        var store = new DurableEvidenceStore();
+        EvidenceManifest manifest = await ManifestAsync(store);
+        ManifestReceipt manifestReceipt = await store.AppendManifestAsync(manifest, Ct);
+        var seal = new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(Activation));
+        SealReceipt sealReceipt = await store.AppendSealAsync(seal, Ct);
+        object original = boundary switch
+        {
+            DurableEvidenceStore.Boundary.Record => manifest.Members[0].Receipt,
+            DurableEvidenceStore.Boundary.Manifest => manifestReceipt,
+            _ => sealReceipt,
+        };
+        Func<Task<object>> retry = boundary switch
+        {
+            DurableEvidenceStore.Boundary.Record => async () => await store.AppendAsync(Record(DateTimeOffset.UnixEpoch.AddMinutes(5)), Ct),
+            DurableEvidenceStore.Boundary.Manifest => async () => await store.AppendManifestAsync(manifest, Ct),
+            _ => async () => await store.AppendSealAsync(seal, Ct),
+        };
+        int writes = store.Writes(boundary);
+        store.FailNext(boundary, Enum.Parse<DurableEvidenceStore.Fault>(faultName));
+
+        await Should.ThrowAsync<PlacementUnavailableException>(retry);
+        store.Writes(boundary).ShouldBe(writes, "the failed retry rewrote nothing");
+
+        (await retry()).ShouldBe(original);
+        store.Writes(boundary).ShouldBe(writes, "the later retry adopted; it wrote nothing");
+    }
+
     // #118: a ClaimFacts record adopts only the frozen bytes. A stored blob that is not the candidate's payload (a reseal
     // of the same facts included) is refused; a lost response with the frozen bytes adopts and keeps the original.
     [Fact]
