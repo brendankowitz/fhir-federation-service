@@ -1256,6 +1256,72 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         }
     }
 
+    // Item 3 (Juniper): whatever the record store throws on a write is an unwritten revocation, retried next check; it
+    // never fails the check.
+    [Fact]
+    public async Task RecordWriteThatThrowsAnything_IsAnUnwrittenRevocation_NotAFailedCheck()
+    {
+        using var ring = new RingDirectory();
+        using var gate = new RecordGate();
+        using var logs = new LogCapture();
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: services =>
+        {
+            GateRecord(gate)(services);
+            services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs);
+        });
+        Guid old = KeyOf(ring.KeyFiles.Single());
+        string underOld = await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(replica, current);
+
+        gate.WriteFault = () => new InvalidOperationException("The record store is in a bad state.");
+        ring.Revoke(old);
+        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Description?.Contains("waits to be recorded", StringComparison.Ordinal) == true);
+        health.Status.ShouldBe(HealthStatus.Degraded);
+        replica.Services.GetRequiredService<ContinuationKeyGate>().State.Outcome.ShouldBe(KeyRingOutcome.Checked);
+        (await replica.FollowAsync(underOld)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        int attempts = Volatile.Read(ref gate.WritesAttempted);
+        await UntilAsync(() => Task.FromResult(Volatile.Read(ref gate.WritesAttempted) > attempts), "the next check retries the write");
+        logs.Messages.ShouldNotContain(m => m.Contains("check failed", StringComparison.Ordinal));
+
+        gate.WriteFault = null;
+        await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(old))), "the write succeeds once the store recovers");
+    }
+
+    // Item 3 (Juniper): when the ring's own work throws, the capture in the check's finally runs; a record store that throws
+    // there too must not hide the ring's exception.
+    [Fact]
+    public async Task RecordWriteThatThrows_DoesNotMaskTheRingsOwnFailure()
+    {
+        using var ring = new RingDirectory();
+        using var gate = new RecordGate();
+        using var logs = new LogCapture();
+        using var open = new ManualResetEventSlim(initialState: true);
+        int failWrites = 0;
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: services =>
+        {
+            GateKeyReads(open, failWrites: () => Volatile.Read(ref failWrites) == 1)(services);
+            GateRecord(gate)(services);
+            services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs);
+        });
+        Guid only = KeyOf(ring.KeyFiles.Single());
+        await FirstNextAsync(replica);
+
+        // The only key revoked: the check must create one, and the share refuses the write (IOException); the capture that
+        // follows meets a record store that throws something else.
+        gate.WriteFault = () => new InvalidOperationException("The record store is in a bad state.");
+        Volatile.Write(ref failWrites, 1);
+        ring.Revoke(only);
+        await UntilAsync(
+            () => Task.FromResult(logs.Messages.Count(m => m.Contains("check failed", StringComparison.Ordinal)) >= 2),
+            "checks fail on the ring's own write");
+
+        logs.Messages.Where(m => m.Contains("check failed", StringComparison.Ordinal)).ShouldAllBe(m => m.Contains("(IOException)", StringComparison.Ordinal));
+        replica.Services.GetRequiredService<ContinuationKeyGate>().State.Outcome.ShouldBe(KeyRingOutcome.Failed);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+    }
+
     // Round 4, 1: a power loss can't be simulated here; what can be checked is that an entry is complete under its final
     // name, no temporary file is left, and an existing file (even a damaged one) is never overwritten.
     [Fact]

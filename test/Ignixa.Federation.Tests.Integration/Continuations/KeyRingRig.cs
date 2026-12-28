@@ -247,7 +247,8 @@ internal static class KeyRingRig
         {
             using (gate.Enter())
             {
-                return inner.Read();
+                RevocationRecordReading reading = inner.Read();
+                return gate.AfterRead is { } after ? after(reading) : reading;
             }
         }
 
@@ -255,9 +256,15 @@ internal static class KeyRingRig
         {
             using (gate.Enter())
             {
+                Interlocked.Increment(ref gate.WritesAttempted);
                 if (gate.WriteDelay is { } delay)
                 {
                     Thread.Sleep(delay);
+                }
+
+                if (gate.WriteFault?.Invoke() is { } fault)
+                {
+                    throw fault;
                 }
 
                 inner.Write(entry);
@@ -335,6 +342,15 @@ internal sealed class RecordGate : IDisposable
 
     /// <summary>Gets or sets how long every record write takes, standing in for slow record storage.</summary>
     public TimeSpan? WriteDelay { get; set; }
+
+    /// <summary>Gets or sets what every record write throws instead of writing (null: it writes).</summary>
+    public Func<Exception?>? WriteFault { get; set; }
+
+    /// <summary>Gets or sets how each completed read is turned into another, standing in for a read that fails part-way.</summary>
+    public Func<RevocationRecordReading, RevocationRecordReading>? AfterRead { get; set; }
+
+    /// <summary>The number of record writes started.</summary>
+    public int WritesAttempted;
 
     public int MostAtOnce => Volatile.Read(ref _mostAtOnce);
 

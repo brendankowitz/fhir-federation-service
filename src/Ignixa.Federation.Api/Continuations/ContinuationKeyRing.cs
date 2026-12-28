@@ -1023,6 +1023,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     /// <summary>Records the ring's new revocations and writes back missing entries, each write bounded.</summary>
     /// <returns><see langword="null"/> when everything was written; otherwise why not, for readiness.</returns>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "The record is separate storage, as for ReadBounded: whatever its writes throw is an unwritten revocation retried next check, never a failed check, and never hides the ring's own failure when the capture runs after it.")]
     private string? WriteRecord(IContinuationRevocationRecord record, DateTimeOffset[] cutoffs, Guid[] keys, IReadOnlyList<RevocationEntry> missing)
     {
         try
@@ -1063,7 +1065,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
             return null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex)
         {
             LogRecordWriteFailed(_logger, ex.GetType().Name);
             return $"the revocation record ({RevocationsSetting}) can't be written; retried every check.";
