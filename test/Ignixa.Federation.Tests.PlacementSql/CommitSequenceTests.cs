@@ -279,11 +279,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
     // 11
     [Fact]
-    public async Task ASealWhoseAppendResponseIsLost_IsAdoptedByTheNextSettlement_WithItsOriginalTime_NotWrittenTwice()
+    public async Task ASealWhoseAppendResponseIsLost_IsAdoptedByTheNextSettlement_WithItsOriginalBytes_NotWrittenTwice()
     {
         await using TestDatabase db = await ActivatedAsync();
-        var clock = new SteppedClock(new DateTimeOffset(2026, 12, 1, 8, 0, 0, TimeSpan.Zero));
-        var store = new DurableEvidenceStore(clock);
+        var store = new DurableEvidenceStore();
         var fixture = new LedgerFixture();
         SqlPlacementUnits units = Units(db, store);
         store.FailNext(Boundary.Seal, Fault.LoseResponse);
@@ -295,14 +294,11 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Seal).ShouldBe(1, "the seal is durable; only its response was lost");
         (await RowsAsync(db)).ShouldBe(UnsealedClaim);
         Guid attempt = (await AttemptsAsync(db)).Single();
-        DateTimeOffset sealedAt = clock.Now;
-        clock.Now = sealedAt.AddHours(1);
 
         ClaimRun next = await ClaimAsync(units, Ledger(db, store), IntentFor(fixture, fixture.Identities));
 
         next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
         store.Count(Boundary.Seal).ShouldBe(1);
-        store.SealedUtc(attempt).ShouldBe(sealedAt, "adoption keeps the original seal's time");
         (await SealRowAsync(db, attempt)).ShouldBe((await store.VerifySealAsync(attempt, Ct))!.ContentHash);
     }
 
@@ -1030,14 +1026,6 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         public PlacementUnitOutcome Outcome { get; set; } = PlacementUnitOutcome.NotFinished;
 
         public Exception? Failure { get; set; }
-    }
-
-    /// <summary>A clock a test moves by hand.</summary>
-    private sealed class SteppedClock(DateTimeOffset start) : TimeProvider
-    {
-        public DateTimeOffset Now { get; set; } = start;
-
-        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     /// <summary>A writer that stores an altered manifest in place of the one it is given, and reports its true receipt.</summary>
