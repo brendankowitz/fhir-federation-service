@@ -10,6 +10,9 @@ internal static class RepositoryBuildFiles
 {
     private static readonly string[] Patterns = ["*.*proj", "*.props", "*.targets"];
 
+    // Build and test output, and source-control and editor state: never a build file a project declares.
+    private static readonly string[] ExcludedDirectories = ["bin", "obj", "TestResults", ".git", ".vs", ".vscode", ".idea"];
+
     internal static IEnumerable<string> Production(string root) =>
         Patterns.SelectMany(pattern => Directory.EnumerateFiles(root, pattern, SearchOption.AllDirectories))
             .Where(path => !IsExcluded(root, path))
@@ -32,12 +35,14 @@ internal static class RepositoryBuildFiles
     }
 
     // test/ holds the test projects. bin/, obj/ and TestResults/ hold build and test output, such as restore's generated
-    // .props and .targets, not files a project declares; a directory whose name starts with a dot (.git, .vs) is tooling.
+    // .props and .targets, not files a project declares; .git, .vs, .vscode and .idea are source-control and editor state.
+    // Each is excluded by its exact name only: any other directory, a dot-prefixed one such as .build/ or .github/
+    // included, is read, since a build file there could be imported.
     private static bool IsExcluded(string root, string path)
     {
         string[] segments = Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string[] directories = segments[..^1];
         return (directories.Length > 0 && directories[0] == "test")
-            || directories.Any(segment => segment is "bin" or "obj" or "TestResults" || segment.StartsWith('.', StringComparison.Ordinal));
+            || directories.Any(segment => ExcludedDirectories.Contains(segment, StringComparer.Ordinal));
     }
 }
