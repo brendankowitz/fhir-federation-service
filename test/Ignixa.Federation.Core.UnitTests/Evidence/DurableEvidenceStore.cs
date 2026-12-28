@@ -61,7 +61,7 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         /// <summary>The next append at the boundary is written durably, then reports failure.</summary>
         LoseResponse,
 
-        /// <summary>The next read at the boundary (get, verify or read) fails as unavailable.</summary>
+        /// <summary>The next read at the boundary fails as unavailable: a get, verify or read (a seal verification reads its manifest).</summary>
         Unavailable,
     }
 
@@ -248,7 +248,9 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
 
             // As a Blob reader must, it holds only the two documents' bytes: the manifest verifies under the hash of its
             // own stored bytes, and the seal decodes only when it is the one seal that manifest derives, so a seal whose
-            // stored manifest hash is not that manifest's fails its re-encoding comparison.
+            // stored manifest hash is not that manifest's fails its re-encoding comparison. Reading the manifest takes a pending
+            // manifest fault, as GetManifestAsync does.
+            ThrowIfUnavailable(Boundary.Manifest);
             if (_unreadableManifests.Contains(attemptId) || !_manifests.TryGetValue(attemptId, out Stored<ManifestReceipt>? manifest))
             {
                 throw new PlacementUnavailableException();

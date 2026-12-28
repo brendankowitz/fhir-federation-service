@@ -120,6 +120,23 @@ public sealed class DurableEvidenceStoreTests
         await Should.ThrowAsync<PlacementUnavailableException>(() => store.GetManifestAsync(Attempt, Ct));
     }
 
+    // Verifying a seal reads its manifest, so a pending manifest fault fails it, as it fails GetManifestAsync, and is
+    // consumed by that read.
+    [Fact]
+    public async Task AnUnavailableManifest_FailsSealVerification_AndIsConsumed()
+    {
+        var store = new DurableEvidenceStore();
+        EvidenceManifest manifest = await ManifestAsync(store);
+        ManifestReceipt manifestReceipt = await store.AppendManifestAsync(manifest, Ct);
+        await store.AppendSealAsync(new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(Activation)), Ct);
+        store.FailNext(DurableEvidenceStore.Boundary.Manifest, DurableEvidenceStore.Fault.Unavailable);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.VerifySealAsync(Attempt, Ct));
+
+        (await store.VerifySealAsync(Attempt, Ct)).ShouldNotBeNull().Seal.Manifest.ShouldBe(manifestReceipt);
+        (await store.GetManifestAsync(Attempt, Ct)).ShouldNotBeNull().Receipt.ShouldBe(manifestReceipt);
+    }
+
     // A seal holds no time, so a retry after a lost response writes the same bytes and adopts the original receipt.
     [Fact]
     public async Task ALostSealResponse_IsAdopted_NotDuplicated()
