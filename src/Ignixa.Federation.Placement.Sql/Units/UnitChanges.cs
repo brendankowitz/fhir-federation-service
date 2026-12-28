@@ -94,13 +94,15 @@ internal static class UnitChanges
     /// <summary>
     /// Checks, before the first append, that the bound drafts pair every ledger <see cref="EvidenceTransitions.ClaimFacts"/>
     /// record with the <see cref="EvidenceTransitions.Claimed"/> record that follows it, the k-th with the k-th, and that
-    /// each <c>Claimed</c>'s <see cref="ClaimFactsHashFact"/> is its <c>ClaimFacts</c> payload's hash. A unit
-    /// with neither passes. The facts come from the provider, so a disagreement is the unit's fault, not the caller's.
+    /// each <c>Claimed</c>'s <see cref="ClaimFactsHashFact"/> is its <c>ClaimFacts</c> payload's hash, no two naming the same
+    /// hash (a rebuild indexes each claim by it and refuses a repeat; the hash is of the protector's output, which nothing
+    /// else keeps distinct). A unit with neither passes. The facts come from the provider, so a disagreement is the unit's fault, not the caller's.
     /// </summary>
     public static bool ClaimFactsAgree(IReadOnlyList<EvidenceDraft> drafts)
     {
         ArgumentNullException.ThrowIfNull(drafts);
         var pending = new Queue<string>();
+        var named = new HashSet<string>(StringComparer.Ordinal);
         foreach (EvidenceDraft draft in drafts)
         {
             if (draft.Stream != EvidenceStream.Ledger)
@@ -120,8 +122,9 @@ internal static class UnitChanges
             else if (draft.Transition == EvidenceTransitions.Claimed)
             {
                 if (!pending.TryDequeue(out string? expected)
-                    || !draft.Facts.TryGetValue(ClaimFactsHashFact, out string? named)
-                    || !string.Equals(expected, named, StringComparison.Ordinal))
+                    || !draft.Facts.TryGetValue(ClaimFactsHashFact, out string? hash)
+                    || !string.Equals(expected, hash, StringComparison.Ordinal)
+                    || !named.Add(hash))
                 {
                     return false;
                 }
@@ -129,6 +132,78 @@ internal static class UnitChanges
         }
 
         return pending.Count == 0;
+    }
+
+    /// <summary>
+    /// The per-kind rule (A3.3c-2c-2), in the slot of the catalog commit refusal it replaces (Addendum 9 R2), so the unit
+    /// commits only what <see cref="ClaimEvidence.RebuildUnit"/> restores. It applies to a unit with a
+    /// <see cref="EvidenceStream.Placement"/> draft or a registered effective change; a ledger-only unit passes. Such a
+    /// unit passes only when every placement draft is a genesis (sequence 1) <see cref="EvidenceTransitions.Assigned"/> or
+    /// <see cref="EvidenceTransitions.Reserved"/>; every ledger draft is a genesis
+    /// <see cref="EvidenceTransitions.ClaimFacts"/> or <see cref="EvidenceTransitions.Claimed"/>, none of census interaction
+    /// kind (<see cref="AdministeredClaims.CensusKind"/>); and the effective changes and the placement drafts match one to
+    /// one by record key, both ways (a keyless effective change matches nothing).
+    /// </summary>
+    /// <param name="bound">The unit's bound drafts.</param>
+    /// <param name="effectiveChanges">
+    /// The record key each registered effective change named, one entry per key, or <see langword="null"/> for a change
+    /// registered with none.
+    /// </param>
+    /// <returns><see langword="true"/> when the unit may commit.</returns>
+    public static bool CatalogCommitAllowed(IReadOnlyList<EvidenceDraft> bound, IReadOnlyList<string?> effectiveChanges)
+    {
+        ArgumentNullException.ThrowIfNull(bound);
+        ArgumentNullException.ThrowIfNull(effectiveChanges);
+        if (effectiveChanges.Count == 0 && !bound.Any(draft => draft.Stream == EvidenceStream.Placement))
+        {
+            return true;
+        }
+
+        var unmatched = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string? key in effectiveChanges)
+        {
+            if (key is null)
+            {
+                return false;
+            }
+
+            unmatched[key] = unmatched.GetValueOrDefault(key) + 1;
+        }
+
+        foreach (EvidenceDraft draft in bound)
+        {
+            if (draft.Sequence != 1)
+            {
+                return false;
+            }
+
+            if (draft.Stream == EvidenceStream.Placement)
+            {
+                if (draft.Transition is not (EvidenceTransitions.Assigned or EvidenceTransitions.Reserved)
+                    || !unmatched.TryGetValue(draft.RecordKey, out int count))
+                {
+                    return false;
+                }
+
+                if (count == 1)
+                {
+                    unmatched.Remove(draft.RecordKey);
+                }
+                else
+                {
+                    unmatched[draft.RecordKey] = count - 1;
+                }
+            }
+            else if (draft.Stream != EvidenceStream.Ledger
+                || draft.Transition is not (EvidenceTransitions.ClaimFacts or EvidenceTransitions.Claimed)
+                || (draft.Facts.TryGetValue(ClaimedFactNames.InteractionKind, out string? kind)
+                    && string.Equals(kind, AdministeredClaims.CensusKind, StringComparison.Ordinal)))
+            {
+                return false;
+            }
+        }
+
+        return unmatched.Count == 0;
     }
 
     /// <summary>

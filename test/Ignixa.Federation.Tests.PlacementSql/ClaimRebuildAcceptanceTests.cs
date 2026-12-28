@@ -1,11 +1,14 @@
 using System.Security.Cryptography;
+using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Core.UnitTests.Evidence;
 using Ignixa.Federation.Core.UnitTests.Ledger;
 using Ignixa.Federation.Placement.Sql;
+using Ignixa.Federation.Placement.Sql.Catalog;
 using Ignixa.Federation.Placement.Sql.Ledger;
 using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
@@ -173,6 +176,134 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
 
     // A lock as a pending membership row holds it: its class number and its keyed digest.
     private static string Held(PlacementLockKey key) => $"{(int)key.Class}:{key.Keyed}";
+
+    // A3.3c-2c-2, item 7: the create acceptance on SQL-sealed evidence. A standalone create, its claim, the key's new
+    // assignment and its pair's reservation in one unit through SqlPlacementCatalog, runs to CommittedAndSealed; every row
+    // it inserted is then deleted (the catalog counter it advanced, the encryption counter and the activation remain); and
+    // RebuildUnit over the evidence store's bytes alone gives the same claim, Assignment(key, shard, 1, 1), the same pair as
+    // SQL held, catalog versions 1 to 3 and a counter floor of 3.
+    [Fact]
+    public async Task ACreateSealedThroughSql_RebuildsItsClaimAssignmentAndPair_FromItsEvidenceAlone_AfterEveryRowItInsertedIsDeleted()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0), (2, 0);");
+        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
+        var store = new DurableEvidenceStore();
+        var units = new SqlPlacementUnits(
+            db.ConnectionString, new SqlConnectionStringBuilder(db.ConnectionString).InitialCatalog, Activation, LedgerFixture.Keys, TimeSpan.FromSeconds(60), store);
+        var ledger = new SqlMutationLedger(
+            units, LedgerFixture.Federation, LedgerFixture.Keys, new ReplayFactSealing(Facts, new SqlEncryptionCounter(db.ConnectionString)), store);
+        var catalog = new SqlPlacementCatalog(units, LedgerFixture.Keys, Registry, 1);
+        var fixture = new LedgerFixture(interactionKind: "create");
+        QualifiedIdentity target = fixture.Identities[0];
+        ShardAlias shard = target.ShardAlias;
+        Guid admission = Guid.NewGuid();
+        var pinned = new Target(shard, 1, 1);
+        LedgerIntent intent = LedgerIntent.Create(
+            LedgerFixture.Federation,
+            new AdmissionBinding(
+                fixture.LedgerKey, admission, fixture.Fingerprint, pinned, DispatchInteraction.Create, fixture.Identities,
+                new Dictionary<QualifiedIdentity, SentinelId> { [target] = fixture.Sentinel }),
+            fixture.Facts(admissionId: admission),
+            fixture.ClaimFactsFor(admission, target: pinned),
+            LedgerFixture.Keys);
+        (PlacementLockKey placementLock, PlacementLockKey assignmentHead) = CreateEvidence.AssignmentLocks(LedgerFixture.Keys, fixture.Key);
+        ReserveLocks reserveLocks = CreateEvidence.ReserveLocks(LedgerFixture.Keys, target, fixture.Sentinel.For(target));
+        PlacementLockSet locks = PlacementLockSet.Create(ClaimEvidence.ClaimLocks(LedgerFixture.Federation, LedgerFixture.Keys, intent.Facts)).Union(
+            PlacementLockSet.Create([placementLock, assignmentHead, reserveLocks.Target, reserveLocks.Sentinel, reserveLocks.TargetHead, reserveLocks.SentinelHead]));
+        IReadOnlyList<string> rowsBeforeTheCreate = await RowCountsAsync(db);
+
+        // 1. Create as production does: the claim, the key's assignment and the pair's reservation at its epoch in one unit,
+        // committed with the ledger's drafts then the catalog's, which settles its own attempt.
+        PlacementUnitOutcome outcome = PlacementUnitOutcome.NotFinished;
+        Assignment? assignment = null;
+        ReservedCreate? pair = null;
+        using (EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct))
+        {
+            await units.RunAsync(locks, async (unit, token) =>
+            {
+                (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
+                assignment = await catalog.ClaimAsync(fixture.Key, shard, 0, unit, token);
+                pair = await catalog.ReserveCreateAsync(
+                    target, fixture.Sentinel, fixture.Key, assignment.PlacementEpoch, ReservationOwners.OfLedgerEntry(fixture.LedgerKey), unit, token);
+                await unit.CommitAsync(
+                    [.. ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), .. UnitDrafts.Of(unit).Where(draft => draft.Stream != EvidenceStream.Ledger)],
+                    token);
+                outcome = unit.Outcome;
+                return 0;
+            }, Ct);
+        }
+
+        outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        assignment.ShouldBe(new Assignment(fixture.Key, shard, 1, 1));
+
+        // 2. What SQL holds for the create: the claim as the production read opens it, the assignment, the pair's two
+        // identities and the catalog counter.
+        LedgerRecord original = (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
+        (await db.ColumnAsync("SELECT CONCAT([ShardAlias], ':', [PlacementEpoch], ':', [Version]) FROM [placement].[Assignment];"))
+            .ShouldBe([$"{shard.Value}:1:1"]);
+        IReadOnlyList<string> sqlIdentities = await db.ColumnAsync(
+            "SELECT CONCAT([ShardAlias], '/', [ResourceType], '/', [ResourceId], ':', [PlacementEpoch], ':', [State], ':', LOWER(CONVERT(varchar(64), [ReservationOwner], 2))) FROM [placement].[Identity];");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [placement].[CreatePair];")).ShouldBe(1);
+        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(3);
+
+        // 3. Delete every row the create inserted, children first. Every table is back to its row count from before.
+        await db.ExecuteAsync(
+            """
+            DELETE FROM [placement].[CreatePair];
+            DELETE FROM [placement].[Identity];
+            DELETE FROM [placement].[Assignment];
+            DELETE FROM [ledger].[OperationIdentity];
+            DELETE FROM [ledger].[Intent];
+            DELETE FROM [unit].[PendingMembership];
+            DELETE FROM [unit].[Seal];
+            DELETE FROM [unit].[ChainHead];
+            DELETE FROM [unit].[Receipt];
+            DELETE FROM [unit].[Attempt];
+            """);
+        (await RowCountsAsync(db)).ShouldBe(rowsBeforeTheCreate);
+
+        // 4. RebuildUnit from the stored bytes alone: the manifest under the hash of its bytes, its seal and every member.
+        Guid attempt = store.ManifestAttempts().ShouldHaveSingleItem();
+        byte[] manifestBytes = store.ManifestBytes(attempt).ShouldNotBeNull();
+        var manifestReceipt = new ManifestReceipt(attempt, Sha256(manifestBytes));
+        EvidenceManifest manifest = EvidenceManifest.Decode(manifestBytes, manifestReceipt);
+        StoredMember[] members = [.. manifest.Members.Select(member => new StoredMember(member.Receipt, store.RecordBytes(member.Receipt).ShouldNotBeNull()))];
+        RebuiltUnit rebuilt = ClaimEvidence.RebuildUnit(
+            LedgerFixture.Federation, LedgerFixture.Keys, ledger.Sealing.Opener, manifestBytes, manifestReceipt, store.SealBytes(attempt).ShouldNotBeNull(), members);
+
+        // 5. The same claim, assignment and pair, the versions 1 to 3 and the floor 3.
+        LedgerRecord claim = rebuilt.Claims.ShouldHaveSingleItem();
+        Encoded(claim.Facts).ShouldBe(Encoded(original.Facts));
+        ShouldBeTheSame(claim.ClaimFacts, original.ClaimFacts);
+        claim.Binding.LedgerKey.ShouldBe(fixture.LedgerKey);
+        claim.Binding.AdmissionId.ShouldBe(original.Binding.AdmissionId);
+        claim.Binding.Target.ShouldBe(original.Binding.Target);
+        claim.IdentityKeys.ShouldBe(original.IdentityKeys);
+        rebuilt.Assignments.ShouldBe([new Assignment(fixture.Key, shard, 1, 1)]);
+        ReservedCreate rebuiltPair = rebuilt.Pairs.ShouldHaveSingleItem();
+        rebuiltPair.ShouldBe(pair);
+        new[] { rebuiltPair.Target, rebuiltPair.Sentinel }
+            .Select(record => $"{record.Identity.ShardAlias.Value}/{record.Identity.Type.Value}/{record.Identity.Id.Value}:{record.PlacementEpoch}:{(int)record.State}:{record.ReservationOwner.Value}")
+            .ShouldBe(sqlIdentities, ignoreOrder: true);
+        rebuilt.CatalogVersions.Select(member => member.Version).ShouldBe([1L, 2L, 3L]);
+        rebuilt.MinimumCatalogCounter.ShouldBe(3);
+    }
+
+    // The one shard the create's catalog registers: the fixtures' alias.
+    private static readonly ShardRegistry Registry = ShardRegistry.Create(
+        [
+            new ShardOptions
+            {
+                Id = "east",
+                Alias = LedgerFixture.Alias,
+                BaseUrl = "https://east.example/fhir",
+                Profile = "MicrosoftFhirServer",
+                Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example" },
+            },
+        ],
+        [new BackendProfile("MicrosoftFhirServer", SupportsPostSearch: true, MaxCount: 1000, NextLinkRedemption.RepostToSearch, null)]);
 
     // ClaimFacts has reference equality; its parts are records, so compare them member by member, in order.
     private static void ShouldBeTheSame(ClaimFacts actual, ClaimFacts expected)

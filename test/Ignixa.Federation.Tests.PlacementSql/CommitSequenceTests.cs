@@ -637,13 +637,14 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         await holding.RollbackAsync(Ct);
     }
 
-    // #171 (Copilot): R2 refuses a unit that registered an effective change, not only one with a catalog member. A valid
-    // ledger-only claim (no Placement member, n = 0, so no range is allocated) plus an effective change registered through
-    // the unit passes every earlier step, the freeze guard included (it has evidence), and is refused by R2 alone: every
-    // SQL write rolls back (the rows as before the unit), the counter is unchanged, and the claim's two records and its
-    // manifest stay in the store as orphans.
+    // #171 (Copilot): the catalog commit refusal refuses a unit that registered an effective change, not only one with a
+    // catalog member. A valid ledger-only claim (no Placement member, n = 0, so no range is allocated) plus an effective
+    // change registered through the unit passes every earlier step, the freeze guard included (it has evidence), and is
+    // refused in that slot alone, by the per-kind rule since A3.3c-2c-2 (an effective change no placement draft matches):
+    // every SQL write rolls back (the rows as before the unit), the counter is unchanged, and the claim's two records and
+    // its manifest stay in the store as orphans.
     [Fact]
-    public async Task ALedgerOnlyClaim_WithARegisteredEffectiveChange_IsRefusedByR2()
+    public async Task ALedgerOnlyClaim_WithARegisteredEffectiveChange_IsRefusedAtTheCatalogCommitRefusal()
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
@@ -661,7 +662,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
             unit.RecordEffectiveChange();
 
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), Ct));
-            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, on the registered effective change alone");
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "on the registered effective change alone");
             unit.AllocatedCatalogFirst.ShouldBeNull("a ledger-only manifest allocates no range");
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
         }
@@ -675,14 +676,15 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
     public static TheoryData<string> CatalogChangeKinds =>
         ["an assignment claim", "an identity transition", "a create reservation", "an effective change with no evidence"];
 
-    // A3.3c-2a (parent Q2): no catalog change commits while R2 stands, whatever its kind; each is refused with no SQL row
+    // A3.3c-2a (parent Q2), A3.3c-2c-2: none of these catalog changes commits, whatever its kind; each is refused with no SQL row
     // left and no catalog version consumed. An identity transition passes the freeze-time checks, appends its evidence,
-    // inserts its attempt with its range allocated (version 1) and is refused by R2 just before COMMIT: the rollback undoes
+    // inserts its attempt with its range allocated (version 1) and is refused by the per-kind rule (a placement member
+    // after genesis, in R2's slot, RefusedAt = CatalogCommitRefusal) just before COMMIT: the rollback undoes
     // the attempt, the catalog row and the counter, and the appended records and manifest stay in the store as orphans,
     // noncanonical because no attempt row refers to them. A standalone assignment claim is refused at freeze since
     // A3.3c-2c-1, by the placement coverage (no pair the unit owes places by its key), before any append and with no range.
     // A create reservation with no create claim beside it is refused earlier, at the match (no claim in the unit names its
-    // pair; a create claim with its reservation reaches R2, below), and an effective change registered with no evidence by
+    // pair; a create claim with its reservation commits, below), and an effective change registered with no evidence by
     // the freeze guard; none of these appends anything.
     [Theory]
     [MemberData(nameof(CatalogChangeKinds))]
@@ -771,15 +773,14 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Manifest).ShouldBe(0);
     }
 
-    // #164: a complete standalone create reaches R2. The claim beside the reservation of exactly its pair (its target,
-    // sentinel, key, the key's epoch and its ledger key's owner) passes the freeze-time match; with the ledger's drafts and
-    // the catalog's, in the order the unit registered its changes, it passes the draft match, appends every record and the
-    // manifest, and inserts its attempt with its catalog range allocated (version 1). The catalog commit refusal
-    // (Addendum 9 R2), which stays until the catalog's commit is wired, then refuses it just before COMMIT: the rollback
-    // undoes the attempt, every catalog and ledger row and the counter, and the appended records and manifest stay in
-    // the store as orphans, noncanonical because no attempt row refers to them.
+    // #164, A3.3c-2c-2: a complete standalone create commits and seals. The claim beside the reservation of exactly its
+    // pair (its target, sentinel, key, the key's epoch and its ledger key's owner) passes the freeze-time match; with the
+    // ledger's drafts and the catalog's, in the order the unit registered its changes, it passes the draft match, appends
+    // every record and the manifest, inserts its attempt with its catalog range allocated (versions 1 to 3), passes the
+    // per-kind rule (each placement member a genesis Assigned or Reserved, matched one to one by an effective change),
+    // commits, and settles its own attempt with that range: the catalog rows, the counter advanced by 3, and a seal.
     [Fact]
-    public async Task ASingleCreateClaim_WithItsMatchingReservation_PassesTheMatch_AndIsRefusedByR2()
+    public async Task ASingleCreateClaim_WithItsMatchingReservation_CommitsAndSeals()
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
@@ -818,25 +819,30 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
                 .. UnitDrafts.Of(unit).Where(draft => draft.Stream != EvidenceStream.Ledger),
             ];
 
-            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(drafts, Ct));
+            await unit.CommitAsync(drafts, Ct);
             unit.CatalogRowsVerified.ShouldBe(true, "the assignment and the pair's rows read back as recorded");
-            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, after the match, the appends and the attempt insert");
-            unit.AllocatedCatalogFirst.ShouldBe(1L, "the attempt insert allocated the unit's range from version 1");
-            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
-            unit.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+            unit.RefusedAt.ShouldBeNull();
+            unit.AllocatedCatalogFirst.ShouldBe(counterBefore + 1, "the attempt insert allocated the unit's range from version 1");
+            unit.Commit.ShouldBe(SqlUnitCommit.Committed);
+            unit.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
         }
 
-        (await RowsAsync(db)).ShouldBe(NoRows, "every SQL write rolled back");
-        (await RowCountsAsync(db)).ShouldBe(before, "the rollback leaves no row in any table");
-        (await CatalogRowsAsync(db)).ShouldBe(catalogBefore, "no attempt, assignment or identity row");
-        (await CounterAsync(db)).ShouldBe(counterBefore, "the allocated version is not consumed");
-        store.Count(Boundary.Record).ShouldBe(5, "the orphan ClaimFacts, Claimed, Assigned and two Reserved records");
-        store.Count(Boundary.Manifest).ShouldBe(1, "the orphan manifest");
-        store.Count(Boundary.Seal).ShouldBe(0, "nothing committed, so nothing is sealed");
+        (await RowCountsAsync(db)).ShouldNotBe(before);
+        (int Attempts, int Assignments, string States) catalogAfter = await CatalogRowsAsync(db);
+        catalogAfter.Attempts.ShouldBe(catalogBefore.Attempts + 1);
+        catalogAfter.Assignments.ShouldBe(catalogBefore.Assignments + 1);
+        catalogAfter.States.Split(',').Length.ShouldBe(2, "the target and its sentinel");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [placement].[CreatePair];")).ShouldBe(1);
+        (await CounterAsync(db)).ShouldBe(counterBefore + 3, "Assigned and two Reserved: n = 3");
+        store.Count(Boundary.Record).ShouldBe(5, "the ClaimFacts, Claimed, Assigned and two Reserved records");
+        store.Count(Boundary.Manifest).ShouldBe(1);
+        store.Count(Boundary.Seal).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1);
 
         // The range size n is derived from the manifest: its Placement-stream members, Assigned and both Reserved.
-        Guid orphan = store.ManifestAttempts().ShouldHaveSingleItem();
-        (EvidenceManifest manifest, _) = (await store.GetManifestAsync(orphan, Ct)).ShouldNotBeNull();
+        Guid attempt = store.ManifestAttempts().ShouldHaveSingleItem();
+        (await store.VerifySealAsync(attempt, Ct)).ShouldNotBeNull().Seal.Range.ShouldBe(new VersionRange(Activation, counterBefore + 1, 3));
+        (EvidenceManifest manifest, _) = (await store.GetManifestAsync(attempt, Ct)).ShouldNotBeNull();
         manifest.Members.Count(member => member.Receipt.Chain.StartsWith("ledger/", StringComparison.Ordinal))
             .ShouldBe(2, "ClaimFacts and Claimed");
         manifest.Members.Count(member => member.Receipt.Chain.StartsWith("placement/", StringComparison.Ordinal))
@@ -893,12 +899,12 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Manifest).ShouldBe(0);
     }
 
-    // A3.3c-2c-1: a standalone create under an existing assignment, at epoch 2. Its claim pins epoch 2, the reservation pins
-    // the same and reads epoch 2 under the unit's locks, and the unit writes no Assigned. It passes the pair match and the
-    // placement coverage (a key with no Assigned, one common shard and epoch), appends its evidence, allocates n = 2 and is
-    // refused by R2, which stays until A3.3c-2c-2. Every SQL write rolls back.
+    // A3.3c-2c-1, A3.3c-2c-2: a standalone create under an existing assignment, at epoch 2. Its claim pins epoch 2, the
+    // reservation pins the same and reads epoch 2 under the unit's locks, and the unit writes no Assigned. It passes the
+    // pair match and the placement coverage (a key with no Assigned, one common shard and epoch), appends its evidence,
+    // allocates n = 2 (its two Reserved), passes the per-kind rule, commits and seals.
     [Fact]
-    public async Task ACreateUnderAnExistingAssignment_PinningItsEpoch_PassesFreeze_AndIsRefusedByR2()
+    public async Task ACreateUnderAnExistingAssignment_PinningItsEpoch_CommitsAndSeals()
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
@@ -928,16 +934,20 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
                 .. UnitDrafts.Of(unit).Where(draft => draft.Stream != EvidenceStream.Ledger),
             ];
 
-            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(drafts, Ct));
+            await unit.CommitAsync(drafts, Ct);
             unit.CreatePairsMatched.ShouldBe(true);
-            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, after the match and the placement coverage");
-            unit.AllocatedCatalogFirst.ShouldBe(1L, "n = 2, the two Reserved, from version 1");
-            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+            unit.RefusedAt.ShouldBeNull();
+            unit.AllocatedCatalogFirst.ShouldBe(counterBefore + 1, "n = 2, the two Reserved, from version 1");
+            unit.Commit.ShouldBe(SqlUnitCommit.Committed);
+            unit.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
         }
 
-        (await RowCountsAsync(db)).ShouldBe(before, "every SQL write rolled back");
-        (await CounterAsync(db)).ShouldBe(counterBefore);
-        store.Count(Boundary.Record).ShouldBe(4, "the orphan ClaimFacts, Claimed and two Reserved records");
+        (await RowCountsAsync(db)).ShouldNotBe(before);
+        (await CounterAsync(db)).ShouldBe(counterBefore + 2);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [placement].[Assignment];")).ShouldBe(1, "the seeded assignment only");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [placement].[CreatePair];")).ShouldBe(1);
+        store.Count(Boundary.Record).ShouldBe(4, "the ClaimFacts, Claimed and two Reserved records");
+        store.Count(Boundary.Seal).ShouldBe(1);
     }
 
     // #161 (Copilot): settlement reads a ledger-only attempt's empty range and later inserts its seal, in one transaction.
@@ -1726,11 +1736,11 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
     }
 
     // A3.3c-2c-1 (b): settlement never seals an attempt with a placement member after its chain's genesis, whatever its
-    // range: a rebuild restores only geneses, so until #168 such a member stays unsealed. Here the manifest's two placement
+    // range: a rebuild restores only geneses, so until #168 such an attempt is not sealed. Here the manifest's two placement
     // members are one chain at sequences 1 and 2 (Reserved, then Committed), and the committed range covers both exactly,
     // which alone would seal. Settlement is Uncertain, writes no seal, and the attempt's keys stay blocked.
     [Fact]
-    public async Task Settlement_LeavesAnAttemptWithAPlacementMemberAfterGenesisUnsealed()
+    public async Task Settlement_DoesNotSealAnAttemptWithAPlacementMemberAfterGenesis()
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
@@ -1744,6 +1754,50 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(SyntheticChain().Locks, Ct);
         (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => unit.CommitAsync([], Ct)))
             .PredecessorAttemptId.ShouldBe(attempt, "its keys stay blocked by the unsealed attempt");
+    }
+
+    public static TheoryData<string> SealsAlreadyThere => ["a seal in the evidence store", "a SQL seal row"];
+
+    // A3.3c-2c-1 (b), with a seal already there: the guard decides from the verified manifest alone, so a seal already in
+    // the evidence store is neither verified nor adopted, and a SQL seal row already there is left as it is. Settlement is
+    // Uncertain, verifies and appends no seal, inserts no SQL seal row, and leaves the existing seal's bytes or row unchanged.
+    [Theory]
+    [MemberData(nameof(SealsAlreadyThere))]
+    public async Task Settlement_DoesNotSealAnAttemptWithAPlacementMemberAfterGenesis_WithASealAlreadyThere(string sealThere)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var writer = new SealWatchingWriter(store);
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.Keys, Long, writer);
+        Guid attempt = await CommitSyntheticAttemptAsync(db, store, n: 2, catalogCount: 2, catalogFirst: 9);
+        if (sealThere == "a seal in the evidence store")
+        {
+            (EvidenceManifest manifest, ManifestReceipt receipt) = (await store.GetManifestAsync(attempt, Ct)).ShouldNotBeNull();
+            await store.AppendSealAsync(CommitSeal.FromCommitted(manifest, receipt, 2, 9).ShouldNotBeNull(), Ct);
+        }
+        else
+        {
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) SELECT [AttemptId], [ManifestContentHash], @hash FROM [unit].[Attempt] WHERE [AttemptId] = @a;",
+                new SqlParameter("@a", attempt), Binary("@hash", 0xab));
+        }
+
+        byte[]? sealBytes = store.SealBytes(attempt);
+        int sealWrites = store.Writes(Boundary.Seal);
+        string? sealRow = await db.ScalarAsync<string?>(
+            "SELECT LOWER(CONVERT(varchar(64), [ContentHash], 2)) FROM [unit].[Seal] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempt));
+        (sealBytes is null).ShouldNotBe(sealRow is null, "exactly one seal is already there");
+
+        (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.Uncertain);
+
+        writer.SealVerifications.ShouldBe(0, "no evidence-store seal is verified or adopted");
+        writer.SealAppends.ShouldBe(0);
+        store.Writes(Boundary.Seal).ShouldBe(sealWrites);
+        store.SealBytes(attempt).ShouldBe(sealBytes, "the existing seal's bytes are unchanged");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(sealRow is null ? 0 : 1);
+        (await db.ScalarAsync<string?>(
+            "SELECT LOWER(CONVERT(varchar(64), [ContentHash], 2)) FROM [unit].[Seal] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempt)))
+            .ShouldBe(sealRow, "the existing SQL seal row is unchanged");
     }
 
     // A3.3c-2c-1 (c): a later Assigned (a placement Assigned after its chain's genesis) is refused where every provider
@@ -2220,6 +2274,18 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
 
         public PlacementUnitOutcome Outcome { get; set; } = PlacementUnitOutcome.NotFinished;
 
+        public SqlUnitStage? RefusedAt { get; set; }
+
+        public long? AllocatedCatalogFirst { get; set; }
+
+        // A create's: the assignment its catalog claim returned (its own or the key's existing one), the pair it reserved,
+        // and whether its last body recorded the key's Assigned.
+        public Assignment? Assignment { get; set; }
+
+        public ReservedCreate? Pair { get; set; }
+
+        public bool Assigned { get; set; }
+
         public Exception? Failure { get; set; }
     }
 
@@ -2259,6 +2325,41 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
 
         public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
             store.VerifySealAsync(attemptId, cancellationToken);
+    }
+
+    /// <summary>A writer that stores through the fake and counts every seal verification and seal append.</summary>
+    private sealed class SealWatchingWriter(DurableEvidenceStore store) : IEvidenceWriter
+    {
+        private int _verifications;
+        private int _appends;
+
+        public int SealVerifications => Volatile.Read(ref _verifications);
+
+        public int SealAppends => Volatile.Read(ref _appends);
+
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) =>
+            store.AppendAsync(record, cancellationToken);
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) =>
+            store.AppendManifestAsync(manifest, cancellationToken);
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
+            store.GetManifestAsync(attemptId, cancellationToken);
+
+        public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) =>
+            store.ReadRecordAsync(receipt, cancellationToken);
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _appends);
+            return store.AppendSealAsync(seal, cancellationToken);
+        }
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _verifications);
+            return store.VerifySealAsync(attemptId, cancellationToken);
+        }
     }
 
     /// <summary>A writer that stores truthfully through the fake but reports a wrong receipt.</summary>

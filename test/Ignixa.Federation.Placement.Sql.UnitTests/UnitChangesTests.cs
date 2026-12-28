@@ -190,6 +190,83 @@ public sealed class UnitChangesTests
         UnitChanges.ClaimFactsAgree(drafts).ShouldBeFalse();
     }
 
+    // Juniper on #197: RebuildUnit indexes each Claimed by its claimFactsHash and refuses a repeated one, so a unit whose two
+    // winning claims name the same ClaimFacts payload hash would commit and never rebuild. Under a conforming AEAD it cannot
+    // happen (each claim's associated data binds its own ledger key and admission ID), but the hash is of the protector's
+    // output, and IReplayFactProtector is a seam with no production implementation that may return any bytes: a protector
+    // that returns the same ciphertext twice gives two claims one payload hash. Pairing first in, first out, both pairs
+    // agree, so freeze refuses the repeat itself.
+    [Fact]
+    public void ClaimFactsAgree_RefusesTwoClaimsNamingTheSamePayloadHash()
+    {
+        ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
+        string hash = payload.ComputePayloadHash();
+
+        UnitChanges.ClaimFactsAgree([ClaimFactsDraft(payload), ClaimedDraft(hash), ClaimFactsDraft(payload), ClaimedDraft(hash)])
+            .ShouldBeFalse();
+        UnitChanges.ClaimFactsAgree(
+            [ClaimFactsDraft(payload), ClaimedDraft(hash), ClaimFactsDraft(TestPayloads.Sealed(1, 9)), ClaimedDraft(TestPayloads.Sealed(1, 9).ComputePayloadHash())])
+            .ShouldBeTrue("two claims with distinct payloads agree");
+    }
+
+    // A3.3c-2c-2, the per-kind rule: a standalone create, its claim's two ledger geneses and the catalog's Assigned and two
+    // Reserved geneses, each placement draft matched by the effective change that named its record key.
+    private static readonly string KeyC = new('c', 64);
+    private static readonly string KeyD = new('d', 64);
+    private static readonly string KeyE = new('e', 64);
+
+    private static EvidenceDraft[] CreateDrafts(IReadOnlyDictionary<string, string>? claimedFacts = null) =>
+    [
+        ClaimFactsDraft(TestPayloads.Sealed(1, 1, 2, 3)),
+        Draft(KeyB, 1, EvidenceTransitions.Claimed, claimedFacts),
+        Draft(KeyC, 1, EvidenceTransitions.Assigned, stream: EvidenceStream.Placement),
+        Draft(KeyD, 1, EvidenceTransitions.Reserved, stream: EvidenceStream.Placement),
+        Draft(KeyE, 1, EvidenceTransitions.Reserved, stream: EvidenceStream.Placement),
+    ];
+
+    [Fact]
+    public void CatalogCommitAllowed_AValidCreate_AndAnyLedgerOnlyUnit()
+    {
+        UnitChanges.CatalogCommitAllowed(CreateDrafts(), [KeyC, KeyD, KeyE]).ShouldBeTrue();
+        UnitChanges.CatalogCommitAllowed(CreateDrafts(), [KeyE, KeyC, KeyD]).ShouldBeTrue("matched by key, in any order");
+        UnitChanges.CatalogCommitAllowed([.. CreateDrafts().Where(draft => draft.RecordKey != KeyC)], [KeyD, KeyE])
+            .ShouldBeTrue("a create under an existing assignment writes no Assigned");
+        UnitChanges.CatalogCommitAllowed(
+                [Draft(KeyA, 1, EvidenceTransitions.Dispatched), Draft(KeyA, 2, EvidenceTransitions.Administered), Draft(KeyB, 3, EvidenceTransitions.Completed)], [])
+            .ShouldBeTrue("the rule does not apply to a ledger-only unit with no effective change");
+    }
+
+    public static TheoryData<string> CatalogKindRefusals =>
+    [
+        "a placement transition after genesis", "an Assigned after genesis", "a Registered genesis", "a ledger record after genesis",
+        "a ledger genesis that is not a claim", "an Administered", "a census claim", "an effective change no draft matches",
+        "a keyless effective change", "a placement draft no effective change matches", "a repeated effective change",
+        "an effective change in a ledger-only unit",
+    ];
+
+    [Theory]
+    [MemberData(nameof(CatalogKindRefusals))]
+    public void CatalogCommitAllowed_RefusesWhatRebuildUnitCannotRestore(string refusal)
+    {
+        (EvidenceDraft[] Drafts, string?[] Effective) refused = refusal switch
+        {
+            "a placement transition after genesis" => ([Draft(KeyC, 2, EvidenceTransitions.Committed, stream: EvidenceStream.Placement)], [KeyC]),
+            "an Assigned after genesis" => ([.. CreateDrafts(), Draft(KeyC, 2, EvidenceTransitions.Assigned, stream: EvidenceStream.Placement)], [KeyC, KeyD, KeyE, KeyC]),
+            "a Registered genesis" => ([.. CreateDrafts(), Draft(KeyB, 1, EvidenceTransitions.Registered, stream: EvidenceStream.Placement)], [KeyC, KeyD, KeyE, KeyB]),
+            "a ledger record after genesis" => ([.. CreateDrafts(), Draft(KeyB, 2, EvidenceTransitions.Dispatched)], [KeyC, KeyD, KeyE]),
+            "a ledger genesis that is not a claim" => ([.. CreateDrafts(), Draft(KeyC, 1, EvidenceTransitions.Dispatched)], [KeyC, KeyD, KeyE]),
+            "an Administered" => ([.. CreateDrafts(), Draft(KeyB, 2, EvidenceTransitions.Administered)], [KeyC, KeyD, KeyE]),
+            "a census claim" => (CreateDrafts(new Dictionary<string, string> { [ClaimedFactNames.InteractionKind] = AdministeredClaims.CensusKind }), [KeyC, KeyD, KeyE]),
+            "an effective change no draft matches" => (CreateDrafts(), [KeyC, KeyD, KeyE, KeyA]),
+            "a keyless effective change" => (CreateDrafts(), [KeyC, KeyD, KeyE, null]),
+            "a placement draft no effective change matches" => (CreateDrafts(), [KeyC, KeyD]),
+            "a repeated effective change" => (CreateDrafts(), [KeyC, KeyD, KeyE, KeyE]),
+            _ => ([ClaimFactsDraft(TestPayloads.Sealed(1, 1, 2, 3)), Draft(KeyB, 1, EvidenceTransitions.Claimed)], [null]),
+        };
+
+        UnitChanges.CatalogCommitAllowed(refused.Drafts, refused.Effective).ShouldBeFalse();
+    }
+
     // #169: the order of CommitAsync's freeze rules, held as pure calls. An Administered with no census Claimed on its chain
     // binds and has no claim to pair, so the census binding is the first rule to refuse it (the AdministeredAgreement
     // stage); the container test drives this unit through the real freeze.

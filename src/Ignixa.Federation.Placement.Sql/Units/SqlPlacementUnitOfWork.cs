@@ -18,8 +18,9 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// caller's drafts to those changes, appends every record and the manifest through <see cref="IEvidenceWriter"/> while
 /// F and K are held, persists the attempt, receipts, chain heads and pending membership in the same transaction,
 /// commits once, and settles its own attempt in a fresh transaction; only a verified seal makes the unit
-/// <see cref="PlacementUnitOutcome.CommittedAndSealed"/>. A change the unit cannot seal yet, a catalog change or an
-/// identity reservation (<see cref="RecordEffectiveChange"/>), is still refused: the unit rolls back without COMMIT.
+/// <see cref="PlacementUnitOutcome.CommittedAndSealed"/>. A catalog change (<see cref="RecordEffectiveChange"/>) commits
+/// only as far as a rebuild restores it: the per-kind rule (A3.3c-2c-2) refuses any other, and the unit rolls back without
+/// COMMIT.
 /// </para>
 /// <para>
 /// <b>Settle before any write.</b> An ordinary unit that found an unsettled attempt on one of its keys when it opened
@@ -105,7 +106,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     // A3.3c-2b: every catalog write the unit made, as the catalog recorded it, read back at freeze.
     private readonly List<CatalogWrite> _catalogWrites = [];
     private State _state = State.Open;
-    private bool _hasEffectiveChange;
+
+    // A3.3c-2c-2: the record key each registered effective change named, or null for one registered with none.
+    private readonly List<string?> _effectiveChanges = [];
     private bool _deadlockVictim;
     private bool _commitStarted;
 
@@ -184,7 +187,8 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// <summary>
     /// Gets the first catalog version <c>[placement].[InsertAttempt]</c> allocated to this unit's attempt: <see langword="null"/>
     /// until the attempt is inserted, and for an attempt with no catalog member. A unit refused by the catalog commit refusal
-    /// (R2) after its insert rolls the allocation back, so this tells that refusal apart from one before the insert.
+    /// (the per-kind rule, in R2's slot) after its insert rolls the allocation back, so this tells that refusal apart from
+    /// one before the insert.
     /// </summary>
     internal long? AllocatedCatalogFirst { get; private set; }
 
@@ -213,16 +217,29 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
     /// <summary>
     /// Records an effective change a provider sharing this unit makes through it, a catalog row it inserts or changes or
-    /// an identity it reserves, that this slice cannot seal, so <see cref="CommitAsync"/> then refuses the unit. The
-    /// provider records it by the rules of <see cref="RecordChange"/>: after a locked read decides to write and before the
-    /// statement runs, or, for a write that can lose at execution, after its <c>OUTPUT</c> confirms the win.
+    /// an identity it reserves, naming the record key of each placement record it registers for the change
+    /// (<see cref="RecordChange"/>). At freeze the effective changes and the unit's placement drafts must match one to one
+    /// by record key; a change recorded with no key matches nothing. The provider records it by the rules of
+    /// <see cref="RecordChange"/>: after a locked read decides to write and before the statement runs, or, for a write
+    /// that can lose at execution, after its <c>OUTPUT</c> confirms the win.
     /// </summary>
+    /// <param name="recordKeys">The record key of each placement record the change registers.</param>
     /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
-    internal void RecordEffectiveChange()
+    internal void RecordEffectiveChange(params string[] recordKeys)
     {
         _ = Usable();
-        _hasEffectiveChange = true;
+        if (recordKeys.Length == 0)
+        {
+            _effectiveChanges.Add(null);
+        }
+        else
+        {
+            _effectiveChanges.AddRange(recordKeys);
+        }
     }
+
+    /// <summary>Gets the record keys the registered effective changes named, in order; null for a change that named none.</summary>
+    internal IReadOnlyList<string?> EffectiveChanges => _effectiveChanges;
 
     /// <summary>Gets the changes registered so far, in order; a provider builds its drafts from its own.</summary>
     internal IReadOnlyList<UnitChange> Changes => _changes;
@@ -443,7 +460,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
-        if (_hasEffectiveChange && _changes.Count == 0)
+        if (_effectiveChanges.Count != 0 && _changes.Count == 0)
         {
             // A permanent guard, not the catalog commit refusal: an effective change registered without its evidence
             // would otherwise take the no-change commit path below and commit unsealed.
@@ -686,14 +703,18 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
         _stage = SqlUnitStage.CatalogCommitRefusal;
 
-        // The catalog commit refusal (Addendum 9 R2), the last staging rule: only CommitTransactionAsync's preflight (the
-        // caller's cancellation and the liveness probe, RefusedAt = CommitPreflight), which writes nothing, runs between
-        // it and COMMIT. Its failure rolls everything back, the attempt, its allocated range and the counter included. A
-        // catalog unit has appended its evidence by now, which stays in the store as orphans, noncanonical because no
-        // attempt row refers to them. A3.3c-2c replaces this check with one by member kind: only what RebuildUnit can
-        // rebuild commits (Assigned and Reserved members explained by a winning single create), and transitions and
-        // standalone assignments stay refused individually (Addendum 9 R2).
-        if (manifest.CatalogMutations.Count != 0 || _hasEffectiveChange)
+        // The per-kind rule (A3.3c-2c-2), in the slot of the catalog commit refusal it replaces (Addendum 9 R2), the last
+        // staging rule: only CommitTransactionAsync's preflight (the caller's cancellation and the liveness probe,
+        // RefusedAt = CommitPreflight), which writes nothing, runs between it and COMMIT. A unit with a placement member or
+        // an effective change commits only what RebuildUnit restores: genesis Assigned and Reserved placement members,
+        // genesis ClaimFacts and Claimed ledger members of no census claim, and effective changes matching the placement
+        // members one to one by record key (UnitChanges.CatalogCommitAllowed); the freeze-time match and placement coverage
+        // have already tied those members to the winning creates. Transitions, later members and anything unmatched stay
+        // refused. Its failure rolls everything back, the attempt, its allocated range and the counter included; the unit's
+        // evidence is appended by now and stays in the store as orphans, noncanonical because no attempt row refers to
+        // them. Under WORM storage they cannot be removed, so whether this rule moves to freeze, before any append, is
+        // decided with #168.
+        if (!UnitChanges.CatalogCommitAllowed(bound, _effectiveChanges))
         {
             throw new PlacementUnavailableException();
         }

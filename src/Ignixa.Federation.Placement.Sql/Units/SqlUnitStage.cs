@@ -60,7 +60,8 @@ internal enum SqlUnitStage
     Bookkeeping,
 
     /// <summary>
-    /// The catalog commit refusal (Addendum 9 R2), the last staging rule; only the commit preflight runs after it.
+    /// The catalog commit refusal, the last staging rule; only the commit preflight runs after it. Addendum 9 R2 until
+    /// A3.3c-2c-2, then the per-kind rule in its slot (<c>UnitChanges.CatalogCommitAllowed</c>).
     /// </summary>
     CatalogCommitRefusal,
 

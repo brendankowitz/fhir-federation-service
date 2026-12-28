@@ -20,9 +20,8 @@ public sealed class EvidenceBlobIsolationTests
     {
         string root = RepositoryBuildFiles.RepositoryRoot();
         string[] referencing = RepositoryBuildFiles.Production(root)
-            .Where(path => !string.Equals(Path.GetFullPath(path), RepositoryBuildFiles.ProjectPath(root, BlobProject), StringComparison.OrdinalIgnoreCase))
-            .Where(path => File.ReadAllText(path).Contains(BlobProject, StringComparison.OrdinalIgnoreCase))
-            .Select(path => Path.GetRelativePath(root, path))
+            .Where(path => !string.Equals(path, RepositoryBuildFiles.ProjectPath(BlobProject), StringComparison.Ordinal))
+            .Where(path => File.ReadAllText(RepositoryBuildFiles.FullPath(root, path)).Contains(BlobProject, StringComparison.OrdinalIgnoreCase))
             .ToArray();
 
         referencing.ShouldBeEmpty();
@@ -34,13 +33,19 @@ public sealed class EvidenceBlobIsolationTests
     {
         string root = RepositoryBuildFiles.RepositoryRoot();
         string[] wildcards = RepositoryBuildFiles.Production(root)
-            .SelectMany(path => XDocument.Load(path).Descendants()
+            .SelectMany(path => XDocument.Load(RepositoryBuildFiles.FullPath(root, path)).Descendants()
                 .Where(element => element.Name.LocalName == "ProjectReference")
                 .Select(reference => (string?)reference.Attribute("Include") ?? string.Empty)
                 .Where(include => include.AsSpan().IndexOfAny('*', '?') >= 0)
-                .Select(include => $"{Path.GetRelativePath(root, path)}: {include}"))
+                .Select(include => $"{path}: {include}"))
             .ToArray();
 
         wildcards.ShouldBeEmpty();
     }
+
+    // A test project references what it tests, so a host referencing or importing anything under test/ reaches the
+    // writer transitively, which neither check above would see (Copilot on #197).
+    [Fact]
+    public void NoSourceSampleOrRootBuildFile_ReferencesOrImportsAnythingUnderTest() =>
+        RepositoryBuildFiles.ReferencesIntoTests(RepositoryBuildFiles.RepositoryRoot()).ShouldBeEmpty();
 }
