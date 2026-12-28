@@ -28,6 +28,11 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// (durable, but the caller sees a failure) or an unavailable read. Thread-safe. Linked into the SQL placement tests,
 /// so it uses only Core's public API.
 /// </para>
+/// <para>
+/// The lock guards only the maps and faults, never hashing or decoding, so concurrent calls do not wait on each other's
+/// codec work before they return their tasks (<see cref="IEvidenceWriter"/>). Stored byte arrays are never mutated once
+/// stored, so a call takes the arrays it needs under the lock and hashes, decodes and decides adoption after releasing it.
+/// </para>
 /// </remarks>
 internal sealed class DurableEvidenceStore : IEvidenceWriter
 {
@@ -205,6 +210,7 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
     public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        Stored<ManifestReceipt>? stored;
         lock (_gate)
         {
             ThrowIfUnavailable(Boundary.Manifest);
@@ -213,9 +219,10 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
                 throw new PlacementUnavailableException();
             }
 
-            return Task.FromResult<(EvidenceManifest, ManifestReceipt)?>(
-                _manifests.TryGetValue(attemptId, out Stored<ManifestReceipt>? stored) ? (DecodeManifest(stored), stored.Receipt) : null);
+            _manifests.TryGetValue(attemptId, out stored);
         }
+
+        return Task.FromResult<(EvidenceManifest, ManifestReceipt)?>(stored is null ? null : (DecodeManifest(stored), stored.Receipt));
     }
 
     /// <inheritdoc/>
@@ -223,25 +230,30 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
     {
         ArgumentNullException.ThrowIfNull(receipt);
         cancellationToken.ThrowIfCancellationRequested();
+        Stored<EvidenceReceipt>? stored;
         lock (_gate)
         {
             ThrowIfUnavailable(Boundary.Record);
-
-            // The decoder checks the bytes against the receipt: their hash, and the attempt and position its name holds.
-            return _records.TryGetValue(receipt.BlobName, out Stored<EvidenceReceipt>? stored)
-                ? Task.FromResult(Decoded(() => EvidenceRecord.Decode(stored.Bytes, receipt)))
-                : throw new PlacementUnavailableException();
+            if (!_records.TryGetValue(receipt.BlobName, out stored))
+            {
+                throw new PlacementUnavailableException();
+            }
         }
+
+        // The decoder checks the bytes against the receipt: their hash, and the attempt and position its name holds.
+        return Task.FromResult(Decoded(() => EvidenceRecord.Decode(stored.Bytes, receipt)));
     }
 
     /// <inheritdoc/>
     public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        byte[]? sealBytes;
+        Stored<ManifestReceipt>? manifest;
         lock (_gate)
         {
             ThrowIfUnavailable(Boundary.Seal);
-            if (!_seals.TryGetValue(attemptId, out byte[]? sealBytes))
+            if (!_seals.TryGetValue(attemptId, out sealBytes))
             {
                 return Task.FromResult<SealReceipt?>(null);
             }
@@ -251,16 +263,16 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
             // stored manifest hash is not that manifest's fails its re-encoding comparison. Reading the manifest takes a pending
             // manifest fault, as GetManifestAsync does.
             ThrowIfUnavailable(Boundary.Manifest);
-            if (_unreadableManifests.Contains(attemptId) || !_manifests.TryGetValue(attemptId, out Stored<ManifestReceipt>? manifest))
+            if (_unreadableManifests.Contains(attemptId) || !_manifests.TryGetValue(attemptId, out manifest))
             {
                 throw new PlacementUnavailableException();
             }
-
-            var named = new ManifestReceipt(attemptId, Hash(manifest.Bytes));
-            EvidenceManifest verified = Decoded(() => EvidenceManifest.Decode(manifest.Bytes, named));
-            CommitSeal seal = Decoded(() => CommitSeal.Decode(sealBytes, verified, named));
-            return Task.FromResult<SealReceipt?>(new SealReceipt(seal, Hash(sealBytes)));
         }
+
+        var named = new ManifestReceipt(attemptId, Hash(manifest.Bytes));
+        EvidenceManifest verified = Decoded(() => EvidenceManifest.Decode(manifest.Bytes, named));
+        CommitSeal seal = Decoded(() => CommitSeal.Decode(sealBytes, verified, named));
+        return Task.FromResult<SealReceipt?>(new SealReceipt(seal, Hash(sealBytes)));
     }
 
     private static Task HookAsync(Func<Boundary, Task>? hook, Boundary boundary) => hook is null ? Task.CompletedTask : hook(boundary);
@@ -289,26 +301,25 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         byte[] bytes = record.Encode();
         EvidenceReceipt candidate = EvidenceReceipt.ForRecord(
             record.AttemptId, record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, Hash(bytes));
+        Stored<EvidenceReceipt>? existing;
         lock (_gate)
         {
             Fault? fault = TakeAppendFault(Boundary.Record);
-            if (_records.TryGetValue(candidate.BlobName, out Stored<EvidenceReceipt>? existing))
+            if (!_records.TryGetValue(candidate.BlobName, out existing))
             {
-                EvidenceRecord stored = Decoded(() => EvidenceRecord.Decode(existing.Bytes, existing.Receipt));
-                return EvidenceRecord.CanAdopt(stored, record)
-                    ? Task.FromResult(existing.Receipt)
-                    : throw new PlacementUnavailableException();
-            }
+                if (fault == Fault.FailBeforeWrite)
+                {
+                    throw new PlacementUnavailableException();
+                }
 
-            if (fault == Fault.FailBeforeWrite)
-            {
-                throw new PlacementUnavailableException();
+                _records[candidate.BlobName] = new Stored<EvidenceReceipt>(bytes, candidate);
+                Wrote(Boundary.Record);
+                return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
             }
-
-            _records[candidate.BlobName] = new Stored<EvidenceReceipt>(bytes, candidate);
-            Wrote(Boundary.Record);
-            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
         }
+
+        EvidenceRecord stored = Decoded(() => EvidenceRecord.Decode(existing.Bytes, existing.Receipt));
+        return EvidenceRecord.CanAdopt(stored, record) ? Task.FromResult(existing.Receipt) : throw new PlacementUnavailableException();
     }
 
     private Task<ManifestReceipt> AppendManifest(EvidenceManifest manifest, CancellationToken cancellationToken)
@@ -316,23 +327,24 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         cancellationToken.ThrowIfCancellationRequested();
         byte[] bytes = manifest.Encode();
         var candidate = new ManifestReceipt(manifest.AttemptId, Hash(bytes));
+        Stored<ManifestReceipt>? existing;
         lock (_gate)
         {
             Fault? fault = TakeAppendFault(Boundary.Manifest);
-            if (_manifests.TryGetValue(manifest.AttemptId, out Stored<ManifestReceipt>? existing))
+            if (!_manifests.TryGetValue(manifest.AttemptId, out existing))
             {
-                return existing.Bytes.AsSpan().SequenceEqual(bytes) ? Task.FromResult(existing.Receipt) : throw new PlacementUnavailableException();
-            }
+                if (fault == Fault.FailBeforeWrite)
+                {
+                    throw new PlacementUnavailableException();
+                }
 
-            if (fault == Fault.FailBeforeWrite)
-            {
-                throw new PlacementUnavailableException();
+                _manifests[manifest.AttemptId] = new Stored<ManifestReceipt>(bytes, candidate);
+                Wrote(Boundary.Manifest);
+                return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
             }
-
-            _manifests[manifest.AttemptId] = new Stored<ManifestReceipt>(bytes, candidate);
-            Wrote(Boundary.Manifest);
-            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
         }
+
+        return existing.Bytes.AsSpan().SequenceEqual(bytes) ? Task.FromResult(existing.Receipt) : throw new PlacementUnavailableException();
     }
 
     private Task<SealReceipt> AppendSeal(CommitSeal seal, CancellationToken cancellationToken)
@@ -340,26 +352,26 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         cancellationToken.ThrowIfCancellationRequested();
         Guid attempt = seal.Manifest.AttemptId;
         byte[] bytes = seal.Encode();
+        var receipt = new SealReceipt(seal, Hash(bytes));
+        byte[]? existing;
         lock (_gate)
         {
             Fault? fault = TakeAppendFault(Boundary.Seal);
-            if (_seals.TryGetValue(attempt, out byte[]? existing))
+            if (!_seals.TryGetValue(attempt, out existing))
             {
-                // The same attempt, manifest and mapping encode to the same bytes: adopt them, so the receipt is the original's.
-                return existing.AsSpan().SequenceEqual(bytes)
-                    ? Task.FromResult(new SealReceipt(seal, Hash(existing)))
-                    : throw new PlacementUnavailableException();
-            }
+                if (fault == Fault.FailBeforeWrite)
+                {
+                    throw new PlacementUnavailableException();
+                }
 
-            if (fault == Fault.FailBeforeWrite)
-            {
-                throw new PlacementUnavailableException();
+                _seals[attempt] = bytes;
+                Wrote(Boundary.Seal);
+                return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(receipt);
             }
-
-            _seals[attempt] = bytes;
-            Wrote(Boundary.Seal);
-            return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(new SealReceipt(seal, Hash(bytes)));
         }
+
+        // The same attempt, manifest and mapping encode to the same bytes, whose hash is the original receipt's: adopt them.
+        return existing.AsSpan().SequenceEqual(bytes) ? Task.FromResult(receipt) : throw new PlacementUnavailableException();
     }
 
     private void Wrote(Boundary boundary) => _writes[boundary] = _writes.GetValueOrDefault(boundary) + 1;
