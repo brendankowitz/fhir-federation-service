@@ -258,7 +258,8 @@ internal sealed class SqlPlacementUnits
                     {
                         // Only the configured lock timeout, an integer, is composed into the text.
 #pragma warning disable CA2100
-                        await using var session = new SqlCommand(_sessionSettings, connection);
+                        // Its own timeout, as every command here sets one, so the connection string's (0: forever) is never used.
+                        await using var session = new SqlCommand(_sessionSettings, connection) { CommandTimeout = _commandTimeoutSeconds };
 #pragma warning restore CA2100
                         return await session.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                     },

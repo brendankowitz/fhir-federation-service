@@ -56,6 +56,10 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
     // sys.databases.delayed_durability: 0 DISABLED, 1 ALLOWED, 2 FORCED.
     private const int DurabilityForced = 2;
 
+    // The reservation's own command timeout, so the connection string's (0: forever) is never used. The refill's deadline,
+    // which it is given as its cancellation, normally ends a slow reservation sooner.
+    private const int CommandTimeoutSeconds = 30;
+
     private readonly string _connectionString;
 
     /// <param name="connectionString">The runtime identity's connection string.</param>
@@ -89,7 +93,7 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
                     {
                         await using var connection = new SqlConnection(_connectionString);
                         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-                        await using var reserve = new SqlCommand(Reserve, connection);
+                        await using var reserve = new SqlCommand(Reserve, connection) { CommandTimeout = CommandTimeoutSeconds };
                         reserve.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = keyVersion });
                         reserve.Parameters.Add(new SqlParameter("@count", SqlDbType.Int) { Value = count });
                         await using SqlDataReader rows = await reserve.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);

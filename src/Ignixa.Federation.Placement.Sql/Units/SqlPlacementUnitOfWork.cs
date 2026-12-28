@@ -651,7 +651,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
         try
         {
-            await using var state = new SqlCommand("SELECT XACT_STATE();", _connection, _transaction);
+            await using var state = new SqlCommand("SELECT XACT_STATE();", _connection, _transaction) { CommandTimeout = _units.CommandTimeoutSeconds };
             return Convert.ToInt32(await state.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) == 1;
         }
         catch (Exception failure) when (failure is SqlException or InvalidOperationException)
