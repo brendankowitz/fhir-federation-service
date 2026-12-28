@@ -9,6 +9,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
+  `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
+  (`If-None-Match: *`), a conflict adopts only what the evidence writer contract allows and refuses everything else
+  with the stored bytes untouched, and nothing is deleted, overwritten or created. Every type is internal and no host
+  references it, so nothing can register it; the production erasure profile (#157) still blocks production evidence.
+  `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race and missing-container tests
+  against Azurite.
 - **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
   `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
   same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the

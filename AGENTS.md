@@ -16,6 +16,7 @@ src/
   Ignixa.Federation.Shards/          HTTP access to backend shards
   Ignixa.Federation.Api/             ASP.NET Core host
   Ignixa.Federation.Placement.Sql/   Placement store SQL schema: embedded migrations and verification
+  Ignixa.Federation.Evidence.Blob/   Internal Azure Blob evidence writer; not registrable by any host
 test/
   Ignixa.Federation.Core.UnitTests/
   Ignixa.Federation.Shards.UnitTests/
@@ -23,6 +24,7 @@ test/
   Ignixa.Federation.SampleClient.UnitTests/
   Ignixa.Federation.Placement.Sql.UnitTests/
   Ignixa.Federation.Tests.PlacementSql/   Needs Docker; not in the solution; runs in .github/workflows/placement-sql.yml
+  Ignixa.Federation.Tests.EvidenceBlob/   Needs Docker; not in the solution; runs in .github/workflows/evidence-blob.yml
 deploy/    Dockerfile and compose.yaml
 docs/      Documentation and the design spec
 samples/
