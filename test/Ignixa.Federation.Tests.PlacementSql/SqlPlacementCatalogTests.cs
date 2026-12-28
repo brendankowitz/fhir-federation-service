@@ -713,9 +713,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
     // #190: a sentinel has no lifecycle transition, whatever proof is offered. The proof here is the strongest there is:
     // the expected row is exactly the stored sentinel, with a chain head, under the unit's locks, partition- or
-    // resource-keyed, so without the sentinel rule Reserved to Committed would be a legal step and would write. Every next
-    // state is refused as an argument error naming the expected row (the sentinel rule, ahead of the successor check that
-    // names the next state), before any read: the unit is doomed and the row is unchanged.
+    // resource-keyed. Every next state is refused as an argument error naming the expected row, before any read: the unit
+    // is doomed and the row is unchanged. The parameter name is what tells the sentinel guard apart. Without it, Reserved to
+    // Committed still could not write, because building the transitioned IdentityRecord refuses a sentinel that is not
+    // Reserved (an ArgumentException naming the identity), and every other next state fails the successor check (one
+    // naming the next state).
     [Theory]
     [MemberData(nameof(SentinelTransitionProofs))]
     public async Task ATransitionOfASentinel_IsRefusedWhateverProofIsOffered(IdentityState next, string keying)
@@ -747,9 +749,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     public static TheoryData<string> ReserveLockOmissions => ["target", "sentinel", "target head", "sentinel head"];
 
     // #190: both identities and both chain heads must be in the unit's declared K. A reserve whose K misses any of them
-    // asks to widen (PlacementLockWideningRequiredException, naming the missing lock) and dooms the unit before any read
-    // or write. The key is assigned and nothing is held, so with the lock check removed this reserve would succeed and
-    // write both rows and the pair.
+    // asks to widen (PlacementLockWideningRequiredException, naming the missing lock) and dooms the unit at its first
+    // statement, before any read, record or write. The key is assigned and nothing is held, so without that check a reserve
+    // missing an identity lock would succeed and write both rows and the pair. One missing a chain head would still be
+    // refused later, by RecordChange's own head-lock check, but only after the reservation had recorded its catalog write;
+    // so every case also asserts that nothing was recorded.
     [Theory]
     [MemberData(nameof(ReserveLockOmissions))]
     public async Task AReservationOutsideItsLocks_RequiresWidening_DoomsTheUnit_AndWritesNothing(string omitted)
@@ -775,6 +779,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
                 await Should.ThrowAsync<PlacementLockWideningRequiredException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct));
 
             widen.Required.Covers(missing).ShouldBeTrue(omitted);
+            unit.CatalogWrites.ShouldBeEmpty("refused before the reservation records anything");
             unit.Changes.ShouldBeEmpty();
             (await CountInAsync(connection, transaction, "Identity")).ShouldBe(0);
             (await CountInAsync(connection, transaction, "CreatePair")).ShouldBe(0);
