@@ -1501,16 +1501,26 @@ public sealed class ContinuationKeyRingRevocationRecordTests
 
         ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
 
-        // A valid entry, and a file whose name can't be read, sorted after it: every read fails, after parsing the entry.
-        WriteEntry(ring.Record, RevocationEntry.ForKey(recorded, DateTimeOffset.UtcNow));
+        // A valid entry, and a file whose name can't be read: every read fails. Directory order isn't defined (hash order
+        // on ext4), so the read may meet the bad name first; the gate makes every failed read the one that parsed the valid
+        // entry first, which is the reading this test is about, whatever the order.
+        RevocationEntry valid = RevocationEntry.ForKey(recorded, DateTimeOffset.UtcNow);
+        WriteEntry(ring.Record, valid);
         string bad = Path.Combine(ring.Record.Path, "revoked-zz.json");
         await File.WriteAllTextAsync(bad, "?", TestContext.Current.CancellationToken);
-        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
+        using var gate = new RecordGate
+        {
+            AfterRead = reading => reading.Status == RevocationRecordStatus.Invalid && !reading.Entries.Any(e => e.FileName == valid.FileName)
+                ? reading with { Entries = [.. reading.Entries, valid] }
+                : reading,
+        };
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast, configureServices: GateRecord(gate));
         await WaitForHealthAsync(replica, h => h.Description?.Contains("revoked-zz.json", StringComparison.Ordinal) == true);
 
-        // Both files go before the record ever reads clean.
+        // Both files go before the record ever reads clean; from here every read is the store's own.
         File.Delete(ring.Record.EntryFor(recorded));
         File.Delete(bad);
+        gate.AfterRead = null;
 
         await replica.WaitForReadinessAsync();
         (await replica.FollowAsync(underRecorded)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
