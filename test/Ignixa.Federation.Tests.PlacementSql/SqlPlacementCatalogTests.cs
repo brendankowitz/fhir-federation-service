@@ -147,6 +147,77 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         (await CountAsync(db, "Assignment")).ShouldBe(0);
     }
 
+    // SqlClient's own failures in a unit: a reader left open on the unit's connection (SqlClient's
+    // InvalidOperationException, as MARS is off) or the unit's session killed under it (whatever SqlClient raises for the
+    // broken connection). Either is a payload-free 503 that dooms the unit, which then refuses every call as itself.
+    [Theory]
+    [InlineData("open-reader")]
+    [InlineData("killed-session")]
+    public async Task AnEnlistedOperation_WhoseConnectionFails_IsAPayloadFree503_AndDoomsTheUnit(string failure)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner);
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(TransitionLocks(Target), Ct);
+        ISqlUnitContext context = unit;
+        await using var probe = new SqlCommand("SELECT @@SPID;", context.Connection, context.Transaction);
+        await using SqlDataReader? open = failure == "open-reader" ? await probe.ExecuteReaderAsync(Ct) : null;
+        if (open is null)
+        {
+            short session = (short)(await probe.ExecuteScalarAsync(Ct))!;
+            await db.ExecuteAsync($"KILL {session};");
+        }
+
+        (await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.FindIdentityAsync(Target, unit, Ct))).InnerException.ShouldBeNull();
+
+        // Doomed: the unit's own refusal passes through as itself, never mapped to a 503, and so does its commit's.
+        (await Should.ThrowAsync<InvalidOperationException>(() => catalog.FindIdentityAsync(Target, unit, Ct))).Message
+            .ShouldBe("The placement unit is no longer usable.");
+        await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+    }
+
+    // A standalone read waiting in its data statement: a schema modification lock blocks even a snapshot read. Killed,
+    // its session's failure is a payload-free 503; cancelled by its caller, it is the caller's cancellation.
+    [Theory]
+    [InlineData("killed")]
+    [InlineData("cancelled")]
+    public async Task AStandaloneRead_InterruptedWhileItWaits_IsA503_UnlessItsCallerCancelled(string interruption)
+    {
+        const string Waiting = "FROM sys.dm_exec_requests WHERE [database_id] = DB_ID() AND [wait_type] = 'LCK_M_SCH_S'";
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner);
+        SqlPlacementCatalog catalog = Catalog(Units(db));
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        await using var holder = new SqlConnection(db.ConnectionString);
+        await holder.OpenAsync(Ct);
+        await using var held = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
+        await using (var alter = new SqlCommand("ALTER TABLE [placement].[Identity] NOCHECK CONSTRAINT ALL;", holder, held))
+        {
+            await alter.ExecuteNonQueryAsync(Ct);
+        }
+
+        Task<IdentityRecord?> find = catalog.FindIdentityAsync(Target, cancellationToken: cancel.Token);
+        await WaitUntilAsync(db, "SELECT COUNT(*) " + Waiting + ";", "the read should be waiting on the schema lock");
+        if (interruption == "killed")
+        {
+            short session = await db.ScalarAsync<short>("SELECT TOP (1) [session_id] " + Waiting + ";");
+            await db.ExecuteAsync($"KILL {session};");
+            (await Should.ThrowAsync<PlacementUnavailableException>(() => find)).InnerException.ShouldBeNull();
+        }
+        else
+        {
+            await cancel.CancelAsync();
+            (await Record.ExceptionAsync(() => find)).ShouldBeAssignableTo<OperationCanceledException>();
+        }
+
+        await held.RollbackAsync(Ct);
+    }
+
     [Fact]
     public async Task ATransitionWhoseRowChangedAfterItsRead_UpdatesNoRow_AndIsADoomAndA503()
     {

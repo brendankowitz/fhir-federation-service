@@ -30,8 +30,9 @@ namespace Ignixa.Federation.Placement.Sql.Catalog;
 /// <see cref="SqlPlacementUnitOfWork.RecordEffectiveChange"/> and register the write's chain records
 /// (<see cref="SqlPlacementUnitOfWork.RecordChange"/>), then write (R6.2). Each write is decided by the keys of the rows
 /// its <c>OUTPUT</c> returns, never by a row count. From then on any failure dooms the unit: an exception, cancellation,
-/// or an <c>OUTPUT</c> other than exactly the rows the write must produce. The failing operation is
-/// the 503 the caller sees; a doomed unit's commit is refused as <see cref="InvalidOperationException"/>. Any other
+/// or an <c>OUTPUT</c> other than exactly the rows the write must produce. The failing call raises the exception the
+/// caller sees (a 503 for an inconsistent write or a store failure); a doomed unit's commit is refused as
+/// <see cref="InvalidOperationException"/>. Any other
 /// failed operation dooms its unit too, conflicts included. A write that succeeds leaves the unit usable, but under C1
 /// its commit refuses with a payload-free 503: an effective catalog change needs a catalog version range in its seal,
 /// which A3.3c allocates.
@@ -43,7 +44,11 @@ namespace Ignixa.Federation.Placement.Sql.Catalog;
 /// </para>
 /// <para>
 /// Every refusal of stored data, and every store failure, is the payload-free <see cref="PlacementUnavailableException"/>:
-/// SQL errors can quote key values. Thread-safe; a standalone read opens its own connection, and an enlisted operation
+/// SQL errors can quote key values. A store failure is a <see cref="SqlException"/>, any other failure of SqlClient's own
+/// I/O (its <see cref="InvalidOperationException"/> for a broken connection, say), or a cancellation the caller did not
+/// ask for; the caller's own cancellation stays an <see cref="OperationCanceledException"/>. In a unit it also dooms the
+/// unit, and the unit's own refusal of a call (<see cref="InvalidOperationException"/> once it is no longer usable)
+/// passes through as itself. Thread-safe; a standalone read opens its own connection, and an enlisted operation
 /// runs on its unit's.
 /// </para>
 /// </remarks>
@@ -600,37 +605,43 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         // returns: the session's own setting is left as it was.
         string text = "SET ROWCOUNT 0; " + string.Join(" UNION ALL ", branches).Replace("{hint}", session.LockHint, StringComparison.Ordinal) + ";";
 
-        long? counterValue = null;
-        long? headSequence = null;
-        StoredAssignment? keyAssignment = null;
-        List<StoredIdentity> identities = [];
-        await using SqlCommand command = Command(session, text, parameters);
-        await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            switch (reader.GetByte(0))
-            {
-                case 0:
-                    counterValue = reader.GetInt64(Scalar);
-                    break;
-                case 1:
-                    keyAssignment = AssignmentAt(reader, KCol);
-                    if (!await reader.IsDBNullAsync(ICol, cancellationToken).ConfigureAwait(false))
+        return await StoreAsync(
+                async () =>
+                {
+                    long? counterValue = null;
+                    long? headSequence = null;
+                    StoredAssignment? keyAssignment = null;
+                    List<StoredIdentity> identities = [];
+                    await using SqlCommand command = Command(session, text, parameters);
+                    await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        identities.Add(IdentityAt(reader));
+                        switch (reader.GetByte(0))
+                        {
+                            case 0:
+                                counterValue = reader.GetInt64(Scalar);
+                                break;
+                            case 1:
+                                keyAssignment = AssignmentAt(reader, KCol);
+                                if (!await reader.IsDBNullAsync(ICol, cancellationToken).ConfigureAwait(false))
+                                {
+                                    identities.Add(IdentityAt(reader));
+                                }
+
+                                break;
+                            case 2:
+                                identities.Add(IdentityAt(reader));
+                                break;
+                            default:
+                                headSequence = reader.GetInt64(Scalar);
+                                break;
+                        }
                     }
 
-                    break;
-                case 2:
-                    identities.Add(IdentityAt(reader));
-                    break;
-                default:
-                    headSequence = reader.GetInt64(Scalar);
-                    break;
-            }
-        }
-
-        return new CatalogRead(counterValue, keyAssignment, identities, headSequence);
+                    return new CatalogRead(counterValue, keyAssignment, identities, headSequence);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -661,8 +672,15 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
         string values = string.Join(", ", keys.Select((_, n) => string.Create(CultureInfo.InvariantCulture, $"(@c{n}, @k{n})")));
         string text = Barrier.Replace("{keys}", values, StringComparison.Ordinal).Replace("{hint}", session.LockHint, StringComparison.Ordinal);
-        await using SqlCommand command = Command(session, text, parameters);
-        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is Guid attempt)
+        object? latest = await StoreAsync(
+                async () =>
+                {
+                    await using SqlCommand command = Command(session, text, parameters);
+                    return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (latest is Guid attempt)
         {
             throw new PlacementSettlementRequiredException(attempt);
         }
@@ -708,7 +726,8 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         unit is null ? StandaloneAsync(body, cancellationToken) : EnlistedAsync(unit, body, cancellationToken);
 
     // A short read transaction under shared F; disposing rolls it back and releases F. Not a unit, so never restarted: a
-    // deadlock is a 503 like any other store failure.
+    // deadlock is a 503 like any other store failure. Only a SqlException is mapped here: SqlClient's other failures are
+    // mapped where they arise (StoreAsync), and nothing else in the body is a store failure.
     private async Task<T> StandaloneAsync<T>(Func<Session, Task<T>> body, CancellationToken cancellationToken)
     {
         (SqlConnection connection, SqlTransaction transaction) = await _units.BeginReadAsync(cancellationToken).ConfigureAwait(false);
@@ -716,7 +735,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         {
             return await body(new Session(connection, transaction, Enlisted: false)).ConfigureAwait(false);
         }
-        catch (Exception failure) when (failure is SqlException or InvalidOperationException)
+        catch (SqlException)
         {
             cancellationToken.ThrowIfCancellationRequested();
             throw new PlacementUnavailableException();
@@ -729,7 +748,10 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     }
 
     // Borrows the unit's connection and transaction. A body that returns normally (a read, or a decided loss) leaves the
-    // unit as it was; every failure dooms it, and a deadlock also marks it the victim so the runner restarts it.
+    // unit as it was; every failure dooms it, and a deadlock also marks it the victim so the runner restarts it. Every
+    // store failure reaches the caller as a 503 (a SqlException here, any other SqlClient failure from StoreAsync), the
+    // caller's own cancellation as itself, and the unit's own refusals (its "no longer usable"
+    // InvalidOperationException among them) and the catalog's decisions pass through unchanged.
     private async Task<T> EnlistedAsync<T>(SqlPlacementUnitOfWork unit, Func<Session, Task<T>> body, CancellationToken cancellationToken)
     {
         try
@@ -761,20 +783,56 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         }
     }
 
+    /// <summary>
+    /// Runs one statement's SqlClient I/O and maps SqlClient's non-SQL failures to a store failure: an
+    /// <see cref="InvalidOperationException"/> (a broken or closed connection, a reader already open, a disposed object)
+    /// or a cancellation the caller did not ask for is a payload-free <see cref="PlacementUnavailableException"/>.
+    /// </summary>
+    /// <remarks>
+    /// The rule is by origin, not by message: <paramref name="io"/> holds only SqlClient calls, so every
+    /// <see cref="InvalidOperationException"/> inside it is SqlClient's. The unit's own refusals come from its synchronous
+    /// members, which the catalog calls outside this boundary, so they are never mapped. A <see cref="SqlException"/>
+    /// passes through: its path maps it, and a unit decides a deadlock victim from it.
+    /// </remarks>
+    /// <typeparam name="T">What the statement returns.</typeparam>
+    /// <param name="io">The statement's I/O.</param>
+    /// <param name="cancellationToken">The caller's token: its own cancellation stays an <see cref="OperationCanceledException"/>.</param>
+    /// <returns>What <paramref name="io"/> returned.</returns>
+    /// <exception cref="PlacementUnavailableException">SqlClient failed other than by a SQL error, or was cancelled by something other than the caller.</exception>
+    /// <exception cref="OperationCanceledException">The caller cancelled.</exception>
+    internal static async Task<T> StoreAsync<T>(Func<Task<T>> io, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await io().ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is InvalidOperationException or OperationCanceledException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new PlacementUnavailableException();
+        }
+    }
+
     // Runs a write and requires its OUTPUT to name exactly the expected keys, in any order. A write that did not produce
     // exactly its rows is inconsistent, never a loss: every loss was decided before it.
     private async Task WriteAsync(
         Session session, string text, IReadOnlyList<SqlParameter> parameters, IReadOnlyList<string> expected, CancellationToken cancellationToken)
     {
-        List<string> written = [];
-        await using (SqlCommand command = Command(session, text, parameters))
-        await using (SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
-        {
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                written.Add(Convert.ToHexStringLower(await reader.GetFieldValueAsync<byte[]>(0, cancellationToken).ConfigureAwait(false)));
-            }
-        }
+        List<string> written = await StoreAsync(
+                async () =>
+                {
+                    List<string> keys = [];
+                    await using SqlCommand command = Command(session, text, parameters);
+                    await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        keys.Add(Convert.ToHexStringLower(await reader.GetFieldValueAsync<byte[]>(0, cancellationToken).ConfigureAwait(false)));
+                    }
+
+                    return keys;
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
 
         if (!written.Order(StringComparer.Ordinal).SequenceEqual(expected.Order(StringComparer.Ordinal), StringComparer.Ordinal))
         {
