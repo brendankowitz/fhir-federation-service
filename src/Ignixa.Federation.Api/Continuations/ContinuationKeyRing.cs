@@ -729,7 +729,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 (Keys: keys, Sink: sink),
                 static read => ContinuationKeyRingRepository.ReadKeys(read.Keys, read.Sink),
                 limit: null,
-                overrun: given => _pendingReads.Add((given, sink)));
+                overrun: given =>
+                {
+                    _pendingReads.Add((given, sink));
+                    return given;
+                });
         }
         catch
         {
@@ -1175,11 +1179,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// of this check's ring budget). The call is <paramref name="call"/> applied to <paramref name="state"/>: a static
     /// function, so it can't touch this object; it only does I/O and returns what it got. A call that overruns is given up
     /// on and the check ends there (<see cref="RingStalled"/>); <paramref name="overrun"/>, run on the cycle first, may hand
-    /// it what must outlive the check (a lock a write under it still needs) or keep what it reads.
+    /// it what must outlive the check (a lock a write under it still needs) or keep what it reads, and returns what the call
+    /// is counted outstanding until: the call itself, or the release of what it was handed.
     /// </summary>
     /// <returns>What the call returned; its exception, if any, propagates.</returns>
     /// <exception cref="RingStalled">The call overran, or the budget was spent before it could start.</exception>
-    private T CallRing<TState, T>(string what, TState state, Func<TState, T> call, TimeSpan? limit, Action<Task<T>>? overrun = null)
+    private T CallRing<TState, T>(string what, TState state, Func<TState, T> call, TimeSpan? limit, Func<Task<T>, Task>? overrun = null)
     {
         TimeSpan left = _timing.RingBudget - Stopwatch.GetElapsedTime(_ringBudgetStarted);
         TimeSpan wait = limit is { } most && most < left ? most : left;
@@ -1202,21 +1207,33 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         if (!returned)
         {
-            // Counted before the continuation is registered: one that has returned meanwhile runs at once and uncounts it.
-            Interlocked.Increment(ref _ringCallsOutstanding.Value);
-            _ = task.ContinueWith(
-                static (_, count) => Interlocked.Decrement(ref ((System.Runtime.CompilerServices.StrongBox<int>)count!).Value),
-                _ringCallsOutstanding,
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-            _stuckRingCallStarted = started;
-            _stuckRingCall = what;
-            overrun?.Invoke(task);
+            CountOutstanding(overrun?.Invoke(task) ?? task, what, started);
             throw new RingStalled($"The continuation key ring didn't answer: {what} took longer than {wait.TotalSeconds:0.#} s.");
         }
 
         return task.GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Counts a ring call given up on as outstanding until <paramref name="until"/> completes; the continuation that uncounts
+    /// it is the only write to the count from another thread. With <paramref name="what"/>, it is the call the ceiling is
+    /// measured from and readiness names; without, it only counts (a release that follows a call already named).
+    /// </summary>
+    private void CountOutstanding(Task until, string? what, long started)
+    {
+        // Counted before the continuation is registered: one that has completed meanwhile runs at once and uncounts it.
+        Interlocked.Increment(ref _ringCallsOutstanding.Value);
+        _ = until.ContinueWith(
+            static (_, count) => Interlocked.Decrement(ref ((System.Runtime.CompilerServices.StrongBox<int>)count!).Value),
+            _ringCallsOutstanding,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        if (what is not null)
+        {
+            _stuckRingCallStarted = started;
+            _stuckRingCall = what;
+        }
     }
 
     /// <summary>
@@ -1266,10 +1283,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     /// <summary>
     /// A write under the ring lock overran: the lock is not released when the check moves on, but once that write returns,
-    /// so no peer can take the lock and write while ours may still land.
+    /// so no peer can take the lock and write while ours may still land. The release runs on the thread pool, never on the
+    /// cycle (not even when the write returned meanwhile), and a failure of it is observed.
     /// </summary>
-    private void ReleaseWhenReturned(Task write, FileStream held) =>
-        _ = write.ContinueWith(
+    /// <returns>The release, which the write is counted outstanding until.</returns>
+    private Task ReleaseWhenReturned(Task write, FileStream held) =>
+        ObserveIfAbandoned(write.ContinueWith(
             static (_, state) =>
             {
                 (FileStream lockFile, ContinuationKeyRingRepository ring) = ((FileStream, ContinuationKeyRingRepository))state!;
@@ -1277,8 +1296,46 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             },
             (held, _repository!),
             CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
+            TaskContinuationOptions.None,
+            TaskScheduler.Default));
+
+    /// <summary>
+    /// Releases the ring lock once the work under it is done, as one bounded ring call: closing a file on a network share is
+    /// a round trip (on Linux, an unlock and a close), and may hang like any other. If it overruns it is counted outstanding
+    /// and the ring's part of the check ends there; the lock is released whenever the close returns.
+    /// </summary>
+    /// <exception cref="RingStalled">The release overran.</exception>
+    private void ReleaseLock(FileStream held) =>
+        _ = CallRing(
+            "releasing its lock",
+            (Lock: held, Ring: _repository!),
+            static release =>
+            {
+                Release(release.Lock, release.Ring);
+                return true;
+            },
+            _timing.RingCallTimeout);
+
+    /// <summary>
+    /// The work under the ring lock stalled or failed, and no write of ours is still in flight: the lock is released at once,
+    /// off the cycle, and not waited for (a read given up on never holds it). The release is counted outstanding until it
+    /// returns, like any ring call, and a failure of it is observed.
+    /// </summary>
+    private void ReleaseOffTheCycle(FileStream held)
+    {
+        bool first = Volatile.Read(ref _ringCallsOutstanding.Value) == 0;
+        Task release = ObserveIfAbandoned(Task.Factory.StartNew(
+            static state =>
+            {
+                (FileStream lockFile, ContinuationKeyRingRepository ring) = ((FileStream, ContinuationKeyRingRepository))state!;
+                Release(lockFile, ring);
+            },
+            (held, _repository!),
+            CancellationToken.None,
+            TaskCreationOptions.DenyChildAttach,
+            TaskScheduler.Default));
+        CountOutstanding(release, first ? "releasing its lock" : null, Stopwatch.GetTimestamp());
+    }
 
     /// <summary>Releases the ring lock: closes its file.</summary>
     private static void Release(FileStream held, ContinuationKeyRingRepository ring)
@@ -1345,10 +1402,31 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         _reRevokeLockMisses = 0;
-        bool reRevoked = false;
         bool handedOver = false;
+        bool reRevoked;
         try
         {
+            reRevoked = RevokeHolding();
+        }
+        catch
+        {
+            // Stalled or failed under the lock: released off the cycle at once, and not waited for; only a revocation of
+            // ours still in flight keeps it held (handed over).
+            if (!handedOver)
+            {
+                ReleaseOffTheCycle(held);
+            }
+
+            throw;
+        }
+
+        // No exception is in flight here, so a release that overruns ends the ring's part of the check and masks nothing.
+        ReleaseLock(held);
+        return reRevoked;
+
+        bool RevokeHolding()
+        {
+            bool revokedAny = false;
             foreach (IKey key in reinstated)
             {
                 try
@@ -1365,9 +1443,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                         overrun: write =>
                         {
                             handedOver = true;
-                            ReleaseWhenReturned(write, held);
+                            return ReleaseWhenReturned(write, held);
                         });
-                    reRevoked = true;
+                    revokedAny = true;
                     LogKeyReRevoked(_logger, key.KeyId);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1376,16 +1454,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                     warnings.Add($"{Waiting}: revoking it on the share failed; retried every check.");
                 }
             }
-        }
-        finally
-        {
-            if (!handedOver)
-            {
-                Release(held, _repository!);
-            }
-        }
 
-        return reRevoked;
+            return revokedAny;
+        }
     }
 
     /// <summary>
@@ -1539,7 +1610,28 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         bool handedOver = false;
+        Created created;
         try
+        {
+            created = CreateHolding();
+        }
+        catch
+        {
+            // Stalled or failed under the lock (a read or the marker check overran, say): released off the cycle at once,
+            // and not waited for; only a key creation of ours still in flight keeps it held (handed over).
+            if (!handedOver)
+            {
+                ReleaseOffTheCycle(gate);
+            }
+
+            throw;
+        }
+
+        // No exception is in flight here, so a release that overruns ends the ring's part of the check and masks nothing.
+        ReleaseLock(gate);
+        return created;
+
+        Created CreateHolding()
         {
             // The share may have been unmounted, and another replica may have created the key, since the first look.
             if (!Provisioned(_repository!))
@@ -1574,19 +1666,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                     overrun: write =>
                     {
                         handedOver = true;
-                        ReleaseWhenReturned(write, gate);
+                        return ReleaseWhenReturned(write, gate);
                     });
                 LogKeyCreated(_logger, create.Kind);
             }
 
             return Created.Done;
-        }
-        finally
-        {
-            if (!handedOver)
-            {
-                Release(gate, _repository!);
-            }
         }
     }
 
@@ -1594,14 +1679,17 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private bool Provisioned(ContinuationKeyRingRepository repository) =>
         CallRing("checking its marker", repository, static ring => ring.IsProvisioned, _timing.RingCallTimeout);
 
-    /// <summary>Takes the ring lock, as one bounded ring call; one taken after the call was given up on is released at once.</summary>
+    /// <summary>
+    /// Takes the ring lock, as one bounded ring call. One taken after the call was given up on is released at once, off the
+    /// cycle; the call is counted outstanding until then.
+    /// </summary>
     private (FileStream? Held, Created Refused) TakeLock() =>
         CallRing(
             "taking its lock",
             LockPath,
             static path => TryLock(path),
             _timing.RingCallTimeout,
-            overrun: late => _ = late.ContinueWith(
+            overrun: late => ObserveIfAbandoned(late.ContinueWith(
                 static (taken, ring) =>
                 {
                     if (taken.IsCompletedSuccessfully && taken.Result.Held is { } held)
@@ -1611,8 +1699,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 },
                 _repository!,
                 CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default));
+                TaskContinuationOptions.None,
+                TaskScheduler.Default)));
 
     private static (FileStream? Held, Created Refused) TryLock(string lockPath)
     {
@@ -1671,18 +1759,29 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <summary>Refuses startup when a plaintext key is positively exposed; a filesystem error or a hang leaves it to the cycle.</summary>
     private async Task RefuseExposedKeysAtStartupAsync(CancellationToken cancellationToken)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
         (string? exposed, bool groupMayRead) = (null, false);
+        ContinuationKeyRingRepository repository = _repository!;
+        string directory = _settings.Directory!.FullName;
+        long started = Stopwatch.GetTimestamp();
+        Task<(string? Exposed, bool GroupMayRead)> scan = ObserveIfAbandoned(Task.Run(() => repository.IsProvisioned ? ScanForExposure(directory, repository) : (null, false), CancellationToken.None));
         try
         {
-            if (!OperatingSystem.IsWindows())
-            {
-                ContinuationKeyRingRepository repository = _repository!;
-                string directory = _settings.Directory!.FullName;
-                (exposed, groupMayRead) = await ObserveIfAbandoned(Task.Run(() => repository.IsProvisioned ? ScanForExposure(directory, repository) : (null, false), CancellationToken.None))
-                    .WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
-            }
+            (exposed, groupMayRead) = await scan.WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
+        catch (TimeoutException ex)
+        {
+            // Given up on, but still a call to the ring: counted outstanding until it returns, as any of the cycle's, so
+            // never more than two are (before the loop starts, so the cycle doesn't race this). The cycle checks again.
+            CountOutstanding(scan, "scanning its keys for exposure", started);
+            LogCycleFailed(_logger, ex.GetType().Name);
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // The ring may be briefly unreachable; the cycle checks again before the replica is ready.
             LogCycleFailed(_logger, ex.GetType().Name);

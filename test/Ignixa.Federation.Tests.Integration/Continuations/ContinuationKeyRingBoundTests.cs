@@ -446,6 +446,143 @@ public sealed class ContinuationKeyRingBoundTests
         }
     }
 
+    // 13 (#191, blocker). A read under the ring lock overruns, and releasing the lock then hangs too (the share's close is a
+    // round trip): the release is left to run off the cycle, so the check completes, the record is still read and written,
+    // and a peer's recorded entry is refused at the next check.
+    [Fact]
+    public async Task ReadUnderTheLockOverruns_AndTheReleaseHangs_TheCheckStillCompletes()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        ring.CreateKey(now - TimeSpan.FromDays(1), now + TimeSpan.FromDays(60));
+        using var gate = new RecordGate();
+        using var hold = new ManualResetEventSlim(initialState: false);
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Bound, configureServices: GateRecord(gate));
+        try
+        {
+            (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+            Guid seen = Guid.NewGuid();
+            gate.WriteFault = () => new IOException("The record's storage is full.");
+            ring.Revoke(seen);
+            await UntilAsync(() => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
+
+            // Reads under this replica's lock hang (the lock is free whenever no check holds it, and no peer takes it), as
+            // does every release of the lock; then a key that expires within the lead makes the next check take the lock.
+            ContinuationKeyRingRepository repository = RingRepositoryOf(replica);
+            repository.Reading = file =>
+            {
+                if (file is null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && !LockIsFree(ring))
+                {
+                    hold.Wait();
+                }
+            };
+            repository.Releasing = () => hold.Wait();
+            ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(1));
+
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+            gate.WriteFault = null;
+            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the record is still written");
+            Guid peers = Guid.NewGuid();
+            WriteEntry(ring.Record, RevocationEntry.ForKey(peers, DateTimeOffset.UtcNow));
+            await UntilAsync(() => Task.FromResult(Refuses(replica, peers)), "a peer's recorded entry is refused");
+            LockIsFree(ring).ShouldBeFalse("the lock stays held while its release hangs: no peer can take it meanwhile");
+        }
+        finally
+        {
+            hold.Set();
+            RingRepositoryOf(replica).Reading = null;
+            RingRepositoryOf(replica).Releasing = null;
+        }
+    }
+
+    // 14 (#191, blocker). The release hangs after a successful create: bounded like any ring call, it ends the ring's part
+    // of the check, the record is still read and written, and once it returns the key it created is adopted.
+    [Fact]
+    public async Task ReleaseHangsAfterACreate_TheCheckStillCompletes_AndTheKeyIsAdoptedLater()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        ring.CreateKey(now - TimeSpan.FromDays(1), now + TimeSpan.FromDays(60));
+        using var gate = new RecordGate();
+        using var hold = new ManualResetEventSlim(initialState: false);
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Bound, configureServices: GateRecord(gate));
+        try
+        {
+            (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+            Guid seen = Guid.NewGuid();
+            gate.WriteFault = () => new IOException("The record's storage is full.");
+            ring.Revoke(seen);
+            await UntilAsync(() => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
+
+            RingRepositoryOf(replica).Releasing = () => hold.Wait();
+            Guid expiring = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(1)).KeyId;
+            string[] before = ring.KeyFiles;
+            await UntilAsync(() => Task.FromResult(ring.KeyFiles.Length == before.Length + 1), "a successor is created");
+            Guid created = KeyOf(ring.KeyFiles.Except(before).Single());
+
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("releasing its lock", StringComparison.Ordinal) == true);
+            gate.WriteFault = null;
+            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the record is still written");
+            Guid peers = Guid.NewGuid();
+            WriteEntry(ring.Record, RevocationEntry.ForKey(peers, DateTimeOffset.UtcNow));
+            await UntilAsync(() => Task.FromResult(Refuses(replica, peers)), "a peer's recorded entry is refused");
+            LockIsFree(ring).ShouldBeFalse("the lock stays held while its release hangs");
+
+            RingRepositoryOf(replica).Releasing = null;
+            hold.Set();
+            await UntilAsync(() => Task.FromResult(Learned(replica, created)), "the key it created is adopted once the release returns");
+            ring.KeyFiles.Length.ShouldBe(before.Length + 1, "no second key was created");
+            Refuses(replica, expiring).ShouldBeFalse();
+        }
+        finally
+        {
+            hold.Set();
+            RingRepositoryOf(replica).Releasing = null;
+        }
+    }
+
+    // 15 (#191, item 1; Linux, where the startup scan runs). The exposure scan StartAsync gives up on counts as an outstanding
+    // ring call, as the record's startup check does: with it stuck and one of the cycle's calls stuck, no third starts.
+    [Fact]
+    public async Task StartupScanThatHangs_CountsAsOutstanding_SoNoThirdRingCallStarts()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "The exposure scan runs on Linux only.");
+        using var ring = new RingDirectory();
+        using var hold = new ManualResetEventSlim(initialState: false);
+        int scans = 0;
+        void Scanning()
+        {
+            Interlocked.Increment(ref scans);
+            hold.Wait();
+        }
+
+        TimeSpan ceiling = TimeSpan.FromSeconds(3);
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Bound with { RingStuckCeiling = ceiling }, configureServices: services =>
+            services.Insert(0, ServiceDescriptor.Singleton<Microsoft.Extensions.Hosting.IHostedService>(sp => new BeforeStart(() =>
+                ((ContinuationKeyRingRepository)sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<KeyManagementOptions>>().Value.XmlRepository!).Scanning = Scanning))));
+        try
+        {
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("2 calls to it are stuck", StringComparison.Ordinal) == true, seconds: 60);
+            await Task.Delay(ceiling * 2, TestContext.Current.CancellationToken);
+            Volatile.Read(ref scans).ShouldBe(2, "the startup scan and one replacement; never a third");
+        }
+        finally
+        {
+            hold.Set();
+        }
+    }
+
+    private sealed class BeforeStart(Action start) : Microsoft.Extensions.Hosting.IHostedService
+    {
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            start();
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
     private static Guid KeyOf(string keyFile) => Guid.Parse(Path.GetFileNameWithoutExtension(keyFile)["key-".Length..]);
 
     private static void WriteEntry(RecordDirectory record, RevocationEntry entry) =>
