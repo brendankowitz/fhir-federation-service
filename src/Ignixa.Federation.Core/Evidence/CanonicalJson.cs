@@ -74,17 +74,12 @@ internal static class CanonicalJson
     /// <summary>
     /// Reads the end of the array when it comes next; otherwise leaves the reader where it was, before the next element.
     /// </summary>
-    internal static bool TryEndArray(ref Utf8JsonReader reader)
-    {
-        Utf8JsonReader peek = reader;
-        if (peek.Read() && peek.TokenType == JsonTokenType.EndArray)
-        {
-            reader = peek;
-            return true;
-        }
+    internal static bool TryEndArray(ref Utf8JsonReader reader) => TryEnd(ref reader, JsonTokenType.EndArray);
 
-        return false;
-    }
+    /// <summary>
+    /// Reads the end of the object when it comes next; otherwise leaves the reader where it was, before the next member.
+    /// </summary>
+    internal static bool TryEndObject(ref Utf8JsonReader reader) => TryEnd(ref reader, JsonTokenType.EndObject);
 
     /// <summary>Requires the document to end after its root object, with nothing but the end of the input.</summary>
     internal static void End(ref Utf8JsonReader reader) => Expect(!reader.Read());
@@ -166,6 +161,18 @@ internal static class CanonicalJson
     internal static bool IsDecodeFailure(Exception failure) =>
         failure is JsonException or ArgumentException or InvalidDataException or FormatException or OverflowException;
 
+    private static bool TryEnd(ref Utf8JsonReader reader, JsonTokenType end)
+    {
+        Utf8JsonReader peek = reader;
+        if (peek.Read() && peek.TokenType == end)
+        {
+            reader = peek;
+            return true;
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Writes one canonical document byte for byte. Separators are placed by the writer: a comma precedes every member
     /// or array element after the first.
@@ -197,6 +204,15 @@ internal static class CanonicalJson
             Append((byte)'"');
             Append(name);
             Append("\":"u8);
+            _separate = false;
+        }
+
+        /// <summary>Writes <c>"name":</c> for a name that is data, such as a fact key; the value follows.</summary>
+        /// <exception cref="ArgumentException"><paramref name="name"/> is not plain text; see <see cref="IsPlainText(string)"/>.</exception>
+        public void Property(string name)
+        {
+            String(name);
+            Append((byte)':');
             _separate = false;
         }
 

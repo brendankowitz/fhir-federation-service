@@ -75,9 +75,12 @@ public sealed partial record EvidenceReceipt
     /// <summary>The length of a decoded record key: a keyed SHA-256 digest.</summary>
     internal const int RecordKeyLength = 32;
 
+    /// <summary>The one stream text, in blob names and record bodies: <c>placement</c> or <c>ledger</c>.</summary>
+    internal static string StreamName(EvidenceStream stream) => stream == EvidenceStream.Placement ? "placement" : "ledger";
+
     /// <summary>The one chain formatter: <c>{stream}/{sha256hex(recordKeyBytes)}</c>.</summary>
     internal static string ChainName(EvidenceStream stream, ReadOnlySpan<byte> recordKey) =>
-        $"{(stream == EvidenceStream.Placement ? "placement" : "ledger")}/{Convert.ToHexStringLower(SHA256.HashData(recordKey))}";
+        $"{StreamName(stream)}/{Convert.ToHexStringLower(SHA256.HashData(recordKey))}";
 
     /// <summary>The one record blob name formatter: <c>attempts/{attemptId:D}/{chain}/{sequence:D10}.json</c>.</summary>
     internal static string RecordBlobName(Guid attemptId, EvidenceStream stream, ReadOnlySpan<byte> recordKey, long sequence) =>

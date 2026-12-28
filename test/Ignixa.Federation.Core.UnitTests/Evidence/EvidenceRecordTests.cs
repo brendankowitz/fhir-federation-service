@@ -264,7 +264,10 @@ public sealed class EvidenceRecordTests
     [Fact]
     public void FactLimits_AreNotPartOfThePublicApi()
     {
-        typeof(EvidenceRecord).GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance).ShouldBeEmpty();
+        // The record's one public constant is its stored size cap; the fact limits stay internal to the draft.
+        typeof(EvidenceRecord).GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance)
+            .Select(f => f.Name).ShouldBe([nameof(EvidenceRecord.MaxRecordBytes)]);
+        typeof(EvidenceDraft).GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance).ShouldBeEmpty();
     }
 
     [Fact]
