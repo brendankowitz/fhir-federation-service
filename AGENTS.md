@@ -39,7 +39,7 @@ tools/     Dev scripts
 * `Api` is the host. Endpoints, authentication, dependency injection, and response shaping live here.
 * Dependencies point one way: `Api` references `Shards` and `Core`, and `Shards` references `Core`.
 * `Placement.Sql` references `Core` only; it has no ASP.NET dependency.
-* `Evidence.Blob` references `Core` only. No `src/` project references it, so no host can register it; `EvidenceBlobIsolationTests` in `Core.UnitTests` enforces this from the source tree, and `BlobEvidenceWriterAssemblyTests` in `Tests.EvidenceBlob` on the built assembly.
+* `Evidence.Blob` references `Core` only. No `src/` project references it, so no host can register it; `EvidenceBlobIsolationTests` in `Core.UnitTests` checks the references in the source tree, and `BlobEvidenceWriterAssemblyTests` in `Tests.EvidenceBlob` checks that the built assembly exports no type.
 * The sample client in `samples/` uses only the public HTTP wire contract. It references no `src/` project.
 * Parse external data into domain types at the boundary. Inside the boundary, trust the types and do not re-validate.
 
