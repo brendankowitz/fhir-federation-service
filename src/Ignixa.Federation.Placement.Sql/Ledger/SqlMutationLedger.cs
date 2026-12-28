@@ -201,24 +201,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
             throw new PlacementUnavailableException();
         }
 
-        // Everything derivable is derived before any SQL: the locks and the change a winning claim registers. A protector
-        // failure here writes nothing; it still dooms the unit, like every failure in this claim.
-        PlacementLockKey[] locks;
-        try
-        {
-            locks = ClaimLocks(intent.Facts);
-        }
-        catch
-        {
-            unit.Doom();
-            throw;
-        }
-
-        unit.RequireLocks(locks);
         ISqlUnitContext context = unit;
         bool won;
         try
         {
+            // Everything derivable is derived before any SQL: the locks and the change a winning claim registers. A
+            // protector failure here writes nothing; it still dooms the unit and is mapped like every failure in this
+            // claim, so a key provider cancelling itself is the payload-free 503.
+            unit.RequireLocks(ClaimLocks(intent.Facts));
             ProtectedPayload? sealedClaimFacts = await ClaimAsync(intent, allotment.Protector, context.Connection, context.Transaction, cancellationToken).ConfigureAwait(false);
             won = sealedClaimFacts is not null;
 
