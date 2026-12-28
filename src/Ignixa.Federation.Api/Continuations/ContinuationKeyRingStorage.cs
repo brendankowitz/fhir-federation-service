@@ -27,6 +27,8 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     public bool IsProvisioned => File.Exists(System.IO.Path.Combine(Directory.FullName, MarkerFileName));
 
     /// <inheritdoc />
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
     public override IReadOnlyCollection<XElement> GetAllElements()
     {
         t_lastRead = null;
@@ -46,13 +48,13 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
                     using FileStream stream = file.OpenRead();
                     elements.Add(XElement.Load(stream));
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
+                catch (Exception ex)
                 {
                     failed ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex)
         {
             // The listing itself: nothing more can be read.
             failed ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
@@ -170,6 +172,8 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     /// that can't. For refusing what the read found when the check it was for fails.
     /// </summary>
     /// <returns><see langword="null"/> when this thread has no read of this ring.</returns>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Whatever goes wrong, what was already read must be kept for refusing its revocations; none may be lost to an unexpected exception type.")]
     public RingRevocations? RevocationsFoundByLastRead()
     {
         if (t_lastRead is not { } last || !ReferenceEquals(last.Ring, this))
@@ -185,9 +189,9 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
             {
                 Parse(revocation, all, keys);
             }
-            catch (FormatException)
+            catch (Exception)
             {
-                // That one can't be parsed; the others still count.
+                // That one can't be parsed (malformed, or a date out of range); the others still count.
             }
         }
 

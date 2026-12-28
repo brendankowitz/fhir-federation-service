@@ -734,13 +734,15 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// snapshot (a restore between two reads can't make a revoked key look temporary).
     /// </summary>
     /// <returns><see langword="null"/> when they can't be told apart; every revoked key then counts as lasting.</returns>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Any revocation that can't be parsed (malformed, or a date out of range) makes them impossible to tell apart, which counts every revoked key as lasting; none may skip publishing.")]
     private RingRevocations? RevocationsOfTheKeyRead()
     {
         try
         {
             return _repository!.RevocationsOfLastRead();
         }
-        catch (FormatException)
+        catch (Exception)
         {
             return null;
         }

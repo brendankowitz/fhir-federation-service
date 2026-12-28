@@ -302,6 +302,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
     [Theory]
     [InlineData("file-not-xml")]
     [InlineData("malformed-revocation")]
+    [InlineData("revoke-all-out-of-range")]
     public async Task RevocationFoundByARingReadThatFails_IsRefusedAtOnce_AndRecorded(string bad)
     {
         using var ring = new RingDirectory();
@@ -314,9 +315,14 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
 
         // Named to sort first on a file system that lists in name order, so a read that gives up there reads nothing else.
         const string Bad = "revocation-0.xml";
-        ring.WriteOwnerOnly(Bad, bad == "file-not-xml"
-            ? "not xml"u8
-            : "<revocation version=\"1\"><revocationDate>not a date</revocationDate></revocation>"u8);
+        ring.WriteOwnerOnly(Bad, bad switch
+        {
+            "file-not-xml" => "not xml"u8,
+            "malformed-revocation" => "<revocation version=\"1\"><revocationDate>not a date</revocationDate></revocation>"u8,
+
+            // An offset beyond +14:00 parses as XML but its date throws ArgumentOutOfRangeException, not FormatException.
+            _ => "<revocation version=\"1\"><revocationDate>2026-01-01T00:00:00+15:00</revocationDate><key id=\"*\" /><reason>test</reason></revocation>"u8,
+        });
         await WaitForHealthAsync(replica, h => h.Description?.Contains("can't be read", StringComparison.Ordinal) == true);
 
         ring.Revoke(old);
