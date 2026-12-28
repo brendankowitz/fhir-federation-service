@@ -26,8 +26,10 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// Each test has another transaction hold one uncommitted, unrelated row in every table the statement under test reads,
 /// against otherwise nearly empty tables, where an unhinted plan may favour a scan. The read runs in a unit whose lock
 /// timeout is <see cref="ShortLockWait"/>: a scan asks for a shared lock on the other transaction's row and waits, and
-/// the wait ends as the payload-free 503 once the lock timeout expires. A seek touches only the keys it asks for and
-/// finishes at once. The other transaction starts after the unit opens, except where opening the unit is the read under
+/// the wait ends as the payload-free 503 once the lock timeout expires. A seek touches only the keys it asks for. Each
+/// test asserts the outcome a wait would change (no 503, the stage R2 refuses at, the settlement outcome), never the
+/// time: the lock timeout bounds each lock wait, not the whole operation, so a slow runner must not fail a test that
+/// never waited. The time is reported in the failure message only. The other transaction starts after the unit opens, except where opening the unit is the read under
 /// test, so a wait is attributed to the statement under test. Each hinted read's empty or no-match case also runs with
 /// its hint: a FORCESEEK the optimizer cannot satisfy fails to plan (error 8622). The unhinted results are from CI run
 /// 52293629350 on 28d1ffc5, the experiment before any hint.
@@ -66,7 +68,6 @@ public sealed partial class CommitSequenceTests
             () => catalog.ReadAsync(new CreatePlacement(CatalogTarget.Type, CatalogTarget.Id, CatalogKey, CatalogShard), unit, Ct));
 
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
-        elapsed.ShouldBeLessThan(ShortLockWait);
         snapshot!.Identities.ShouldBe([committed]);
     }
 
@@ -93,7 +94,6 @@ public sealed partial class CommitSequenceTests
             () => catalog.ReadAsync(new CreatePlacement(CatalogTarget.Type, CatalogTarget.Id, CatalogKey, null), unit, Ct));
 
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
-        elapsed.ShouldBeLessThan(ShortLockWait);
         snapshot!.Identities.ShouldBe([committed]);
     }
 
@@ -127,7 +127,6 @@ public sealed partial class CommitSequenceTests
             : await catalog.ReserveCreateAsync(reserved, sentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct));
 
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
-        elapsed.ShouldBeLessThan(ShortLockWait);
         if (read == "a lookup")
         {
             result.ShouldBe(committed);
@@ -158,7 +157,6 @@ public sealed partial class CommitSequenceTests
         await using SqlPlacementUnitOfWork? opened = unit;
 
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"opening failed after {elapsed}: it waited on the other transaction's rows"));
-        elapsed.ShouldBeLessThan(ShortLockWait);
         opened.ShouldNotBeNull();
     }
 
@@ -198,7 +196,6 @@ public sealed partial class CommitSequenceTests
             () => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
 
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
-        elapsed.ShouldBeLessThan(ShortLockWait);
         record.ShouldNotBeNull().Binding.AdmissionId.ShouldBe(fixture.AdmissionId);
     }
 
@@ -255,7 +252,6 @@ public sealed partial class CommitSequenceTests
             SqlUnitStage.CatalogCommitRefusal,
             string.Create(CultureInfo.InvariantCulture, $"refused after {elapsed}: a stage that waited on the other transaction's rows"));
         failure.ShouldNotBeNull("R2 refuses the catalog change");
-        elapsed.ShouldBeLessThan(ShortLockWait);
     }
 
     // #178, to check: settlement (SqlAttemptSettler) reads the attempt row, its membership (IX_PendingMembership_AttemptId),
@@ -277,7 +273,6 @@ public sealed partial class CommitSequenceTests
         (AttemptOutcome outcome, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync(() => units.Settler.SettleAsync(attempt, Ct));
 
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"settlement failed after {elapsed}: it waited on the other transaction's rows"));
-        elapsed.ShouldBeLessThan(ShortLockWait);
         outcome.ShouldBe(AttemptOutcome.CommittedSealed);
     }
 
@@ -435,8 +430,11 @@ public sealed partial class CommitSequenceTests
     }
 
     // #178, parent: settlement's reads with nothing in SQL. The attempt's manifest is durable but its unit rolled back, so
-    // the attempt, membership, receipt and seal reads find no row and settlement is Uncertain, which a plan failure or a
-    // wait (both 503) cannot pass for. The other transaction holds an unrelated attempt, memberships, receipt and seal.
+    // the attempt read finds no row and settlement is Uncertain, which a plan failure cannot pass for: the batch with the
+    // hinted membership and receipt reads is compiled whole, so an unsatisfiable hint fails it with 8622, a 503, before
+    // any row. Settlement stops at the missing attempt without reading the later results, so this does not show those two
+    // reads never wait; the settlement tests that seal (above and below) read every result under held rows. The other
+    // transaction holds an unrelated attempt, memberships, receipts and a seal.
     [Fact]
     public async Task Settlement_OfAnAttemptWithNoRows_PlansAndFindsNone()
     {
@@ -510,7 +508,8 @@ public sealed partial class CommitSequenceTests
     private static SqlPlacementUnits SeekUnits(TestDatabase db, DurableEvidenceStore store) =>
         new(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, ShortLockWait, store);
 
-    // The read under test, timed. A read that waited on the other transaction fails as the payload-free 503.
+    // The read under test, and its time for a failure message. A read that waited on the other transaction fails as the
+    // payload-free 503; the time is not asserted.
     private static async Task<(T? Result, PlacementUnavailableException? Failure, TimeSpan Elapsed)> TimedAsync<T>(Func<Task<T>> read)
     {
         var timer = Stopwatch.StartNew();
