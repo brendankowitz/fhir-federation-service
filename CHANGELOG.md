@@ -457,7 +457,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   expectations and before the replay-fact image, a counted list of placement facts. Each fact starts with a one-byte
   tag. The only tag defined is `CreatePair` (1): the entry (u32, big-endian), the reservation sentinel (canonical ASCII)
   and the placement key (its canonical bytes), each one framed field. A create claims exactly one `CreatePair`, for an
-  entry whose expectation is absent and whose identity the key names. An update or delete claims none. The decoder
+  entry whose expectation is absent and whose identity the key names. A create names exactly one entry; references are
+  later positions of that entry. An update or delete claims none. The decoder
   refuses any other tag, count or entry as malformed. Tag 2 is reserved for `Register` (an identity already on the
   shard, census) and tag 3 for `ReserveExplicit` (an import chunk's explicit id); both are refused until their codecs
   exist (#169).

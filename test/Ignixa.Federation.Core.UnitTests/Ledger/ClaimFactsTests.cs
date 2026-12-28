@@ -397,6 +397,53 @@ public sealed class ClaimFactsTests
         CreateFacts(placements: [new CreateFact(0, Sentinel, PlacementKey.CreatePartition(PlacementScope.Parse("east")))]).Placements.Count.ShouldBe(1);
     }
 
+    // A standalone create is one entry, as its admission binding is one identity: a second own identity is another entry,
+    // which construction refuses even with its own target and expectation.
+    [Fact]
+    public void ACreate_NamesExactlyOneEntry()
+    {
+        Should.Throw<ArgumentException>(() => CreateFacts(map: [Map(0, 0, "p0"), Map(1, 0, "p1")])).ParamName.ShouldBe("identityMap");
+    }
+
+    // Juniper's vector: a create of two entries that is otherwise complete (each entry's own identity, target and absent
+    // expectation, replay identities that match, one valid CreatePair for entry 0) does not decode. The same entries
+    // under an update or delete, with no placement, still decode: only a create's entry count is refused.
+    [Theory]
+    [InlineData("create", 1u, false)]
+    [InlineData("update", 0u, true)]
+    [InlineData("delete", 0u, true)]
+    public void Decode_RefusesACreateOfTwoEntries_ThatIsOtherwiseComplete(string kind, uint placements, bool decodes)
+    {
+        (int, int, string)[] twoEntries = [(0, 0, "p0"), (1, 0, "p1")];
+        LedgerReplayFacts image = Image(CreateFacts(), kind: kind, identities: [Map(0, 0, "p0").Resolved, Map(1, 0, "p1").Resolved]);
+        byte[] bytes = HandBuiltCreate(image, kind, placements, map: twoEntries);
+
+        if (decodes)
+        {
+            ClaimFacts.Decode(bytes).Claim.Targets.Count.ShouldBe(2);
+        }
+        else
+        {
+            Should.Throw<InvalidDataException>(() => ClaimFacts.Decode(bytes));
+        }
+    }
+
+    // A reference is a later position of the create's one entry, not another entry: the create decodes and re-encodes to
+    // the same bytes.
+    [Fact]
+    public void ACreateWithAReferenceInItsEntry_DecodesAndRoundTripsCanonically()
+    {
+        ClaimFacts facts = CreateFacts(map: [Map(0, 0, "p0"), Map(0, 1, "r1")]);
+        LedgerReplayFacts image = Image(facts);
+        byte[] bytes = HandBuiltCreate(image, map: [(0, 0, "p0"), (0, 1, "r1")]);
+
+        facts.Encode(image).ShouldBe(bytes);
+        (ClaimFacts decoded, LedgerReplayFacts decodedImage) = ClaimFacts.Decode(bytes);
+        decoded.IdentityMap.ShouldBe(facts.IdentityMap);
+        decoded.Placements.ShouldBe([new CreateFact(0, Sentinel, P0Key)]);
+        decoded.Encode(decodedImage).ShouldBe(bytes);
+    }
+
     // The placement key can name a patient's resource and the sentinel is the create's reserved id: neither prints.
     [Fact]
     public void ACreatePair_NeverPrintsItsSentinelOrKey()
@@ -438,21 +485,34 @@ public sealed class ClaimFactsTests
 
     private static PlacementKey P0Key { get; } = PlacementKey.CreateResource(PlacementScope.Parse("east"), ResourceType.Parse("Patient"), ResourceId.Parse("p0"));
 
-    // A standalone create of p0: one entry expecting absence, and its CreatePair placement.
+    // A standalone create of p0: one entry expecting absence, and its CreatePair placement. A map with more entries gives
+    // each a target and an absent expectation, so only the entry count is wrong.
     private static ClaimFacts CreateFacts(
-        string kind = "create", ClaimExpectation? expectation = null, IReadOnlyList<CreateFact>? placements = null) =>
-        new(
+        string kind = "create", ClaimExpectation? expectation = null, IReadOnlyList<CreateFact>? placements = null, IdentityMapEntry[]? map = null)
+    {
+        int[] entries = [.. (map ?? [Map(0, 0, "p0")]).Select(e => e.EntryIndex).Distinct()];
+        return new(
             Guid.Parse("8d0b9e54-2f6c-4c6f-9f34-5e0f1b5d6a01"),
             kind,
-            [Map(0, 0, "p0")],
-            [new ClaimTarget(0, Target)],
-            [expectation ?? ClaimExpectation.Absent(0)],
+            map ?? [Map(0, 0, "p0")],
+            [.. entries.Select(i => new ClaimTarget(i, Target))],
+            [.. entries.Select(i => i == 0 ? expectation ?? ClaimExpectation.Absent(0) : ClaimExpectation.Absent(i))],
             placements ?? [new CreateFact(0, Sentinel, P0Key)]);
+    }
 
     // The plaintext of a create of p0, built field by field from the layout rather than by Encode: the placements list
     // follows the expectations, each placement a one-byte tag and then, for a CreatePair, its entry, the sentinel's
-    // canonical ASCII and the key's canonical bytes. The tag and text are parameters so a test can damage one field.
-    private static byte[] HandBuiltCreate(LedgerReplayFacts image, string kind = "create", uint placementCount = 1, byte tag = 1, string sentinel = SentinelText, byte[]? key = null)
+    // canonical ASCII and the key's canonical bytes. The tag and text are parameters so a test can damage one field; the
+    // map (entry, position, id) is one so a test can add a reference or another entry, each entry with its target and an
+    // absent expectation. The placement is always entry 0's.
+    private static byte[] HandBuiltCreate(
+        LedgerReplayFacts image,
+        string kind = "create",
+        uint placementCount = 1,
+        byte tag = 1,
+        string sentinel = SentinelText,
+        byte[]? key = null,
+        (int Entry, int Position, string Id)[]? map = null)
     {
         static byte[] BigEndian(ulong value, int size)
         {
@@ -465,14 +525,31 @@ public sealed class ClaimFactsTests
             return bytes;
         }
 
+        map ??= [(0, 0, "p0")];
+        int[] entries = [.. map.Select(e => e.Entry).Distinct()];
         var fields = new List<byte[]>
         {
             "ICFP"u8.ToArray(), new byte[] { 1 }, Guid.Parse("8d0b9e54-2f6c-4c6f-9f34-5e0f1b5d6a01").ToByteArray(bigEndian: true), Encoding.UTF8.GetBytes(kind),
-            BigEndian(1, 4), BigEndian(0, 4), BigEndian(0, 4), "k7q2"u8.ToArray(), "Patient"u8.ToArray(), "p0"u8.ToArray(),
-            BigEndian(1, 4), BigEndian(0, 4), "k7q2"u8.ToArray(), BigEndian(3, 8), BigEndian(7, 8),
-            BigEndian(1, 4), BigEndian(0, 4), new byte[] { 1 }, Array.Empty<byte>(),
-            BigEndian(placementCount, 4),
+            BigEndian((ulong)map.Length, 4),
         };
+        foreach ((int entry, int position, string id) in map)
+        {
+            fields.AddRange([BigEndian((ulong)entry, 4), BigEndian((ulong)position, 4), "k7q2"u8.ToArray(), "Patient"u8.ToArray(), Encoding.ASCII.GetBytes(id)]);
+        }
+
+        fields.Add(BigEndian((ulong)entries.Length, 4));
+        foreach (int entry in entries)
+        {
+            fields.AddRange([BigEndian((ulong)entry, 4), "k7q2"u8.ToArray(), BigEndian(3, 8), BigEndian(7, 8)]);
+        }
+
+        fields.Add(BigEndian((ulong)entries.Length, 4));
+        foreach (int entry in entries)
+        {
+            fields.AddRange([BigEndian((ulong)entry, 4), new byte[] { 1 }, Array.Empty<byte>()]);
+        }
+
+        fields.Add(BigEndian(placementCount, 4));
         for (uint i = 0; i < placementCount; i++)
         {
             fields.AddRange([[tag], BigEndian(0, 4), Encoding.ASCII.GetBytes(sentinel), key ?? Convert.FromHexString(P0Key.Value)]);

@@ -116,9 +116,10 @@ public sealed partial record ClaimExpectation
 /// </summary>
 /// <remarks>
 /// <para>
-/// Scope: update, delete and a single standalone create. A create claim carries exactly one placement, a
-/// <c>CreatePair</c> (<see cref="CreateFact"/>), and every other kind none: the count is a rule of the interaction kind,
-/// not of the list, so a bundle that may create (#170) needs no layout change. A <c>CreatePair</c>'s entry expects
+/// Scope: update, delete and a single standalone create. A create claim names exactly one entry (a reference is a later
+/// position of that entry) and carries exactly one placement, a <c>CreatePair</c> (<see cref="CreateFact"/>); every
+/// other kind carries none. Both are rules of the interaction kind, not of the layout, so a bundle that may create (#170)
+/// needs no layout change. A <c>CreatePair</c>'s entry expects
 /// <see cref="ClaimExpectationKind.Absent"/>, and its placement key places the entry's own identity. Each placement
 /// leads with a one-byte tag: <c>CreatePair</c> is 1. Tag 2 is reserved for <c>Register</c> (an identity already on the
 /// shard, census) and tag 3 for <c>ReserveExplicit</c> (an import chunk's explicit id); both are refused until their
@@ -172,10 +173,10 @@ public sealed class ClaimFacts
     /// </param>
     /// <exception cref="ArgumentException">
     /// A list other than the placements is empty, a list holds more than <see cref="MaxEntries"/>, is out of order or
-    /// repeats a position, or the entries of the map, the targets and the expectations differ; or the placements are not
-    /// exactly one for a <c>create</c> and none otherwise, or a placement names an entry that does not exist, whose
-    /// expectation is not <see cref="ClaimExpectationKind.Absent"/>, or whose own identity its placement key does not
-    /// place; or the admission or kind is empty.
+    /// repeats a position, or the entries of the map, the targets and the expectations differ; or a <c>create</c> names
+    /// more than one entry; or the placements are not exactly one for a <c>create</c> and none otherwise, or a placement
+    /// names an entry that does not exist, whose expectation is not <see cref="ClaimExpectationKind.Absent"/>, or whose
+    /// own identity its placement key does not place; or the admission or kind is empty.
     /// </exception>
     public ClaimFacts(
         Guid admissionId,
@@ -206,6 +207,13 @@ public sealed class ClaimFacts
         if (Placements.Count != PlacementsOf(InteractionKind))
         {
             throw new ArgumentException("A create claim carries exactly one placement, and any other kind none.", nameof(placements));
+        }
+
+        // A standalone create is one entry, as its admission binding is one identity (AdmissionBinding): a reference is a
+        // later position of that entry, never another entry. A bundle that may create (#170) changes this rule.
+        if (IsCreate(InteractionKind) && entries.Length != 1)
+        {
+            throw new ArgumentException("A create claim names exactly one entry.", nameof(identityMap));
         }
 
         foreach (CreateFact create in Placements)
@@ -571,7 +579,9 @@ public sealed class ClaimFacts
 
     // How many placements a claim of this kind carries: one CreatePair for a standalone create, none for any other kind.
     // A bundle that may create (#170) changes this rule, not the layout.
-    private static int PlacementsOf(string interactionKind) => string.Equals(interactionKind, "create", StringComparison.Ordinal) ? 1 : 0;
+    private static int PlacementsOf(string interactionKind) => IsCreate(interactionKind) ? 1 : 0;
+
+    private static bool IsCreate(string interactionKind) => string.Equals(interactionKind, "create", StringComparison.Ordinal);
 
     /// <summary>Checks an entry index against <see cref="MaxEntries"/>.</summary>
     internal static int Entry(int value, string name) =>
