@@ -94,6 +94,52 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Publication];")).ShouldBe(0);
     }
 
+    // [unit].[CloseActivation] on rows an upgrade leaves: a pre-gate Closed row stays at GateVersion 0, and a pre-gate Open
+    // row is closed by the migration at GateVersion 1. Neither has an incarnation, pins, floor, approval or predecessor;
+    // the close keeps every one of them NULL, sets the recovery, and records the Close after the history it finds.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Close_OnAnUpgradedPreGateRow_Succeeds_AndKeepsItsNullColumns(bool wasOpen)
+    {
+        await using TestDatabase db = await BeforeTheGateAsync();
+        if (wasOpen)
+        {
+            await OpenActivation.InsertBeforeTheGateAsync(db, Activation, LedgerFixture.KeyId);
+        }
+        else
+        {
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Closed', 7, @keyId);",
+                new SqlParameter("@activation", Activation),
+                new SqlParameter("@keyId", LedgerFixture.KeyId));
+        }
+
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        long version = wasOpen ? 1 : 0;
+        IReadOnlyList<string> upgraded = await TransitionsAsync(db);
+        upgraded.ShouldBe(wasOpen ? [$"1|MigrationClose|{Activation}|NULL|NULL"] : []);
+        (await ActivationAsync(db)).ShouldBe($"{Activation}|Closed|{version}|7|{LedgerFixture.KeyId}|True");
+
+        Guid recovery = Guid.NewGuid();
+        (await ActivationProcedures.InTransactionAsync(
+            db.ConnectionString,
+            (connection, transaction) => ActivationProcedures.CloseAsync(connection, transaction, Guid.NewGuid(), Activation, recovery, version, db.Name)))
+            .ShouldBe(version + 1);
+
+        (await db.ColumnAsync(
+            """
+            SELECT CONCAT(LOWER(CONVERT(varchar(36), [ActivationId])), '|', [GateState], '|', [GateVersion], '|', [PublishedWatermark], '|', [KeyId], '|',
+                LOWER(CONVERT(varchar(36), [ActiveRecoveryId])), '/', [RecoveryPhase], '|',
+                CASE WHEN [RegistryVersion] IS NULL AND [PolicyVersion] IS NULL AND [TopologyGeneration] IS NULL AND [SealKeyFloor] IS NULL
+                    AND [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL AND [PredecessorActivationId] IS NULL
+                    AND [IncarnationServer] IS NULL AND [IncarnationCreated] IS NULL
+                THEN 'NULLs kept' ELSE 'changed' END)
+            FROM [unit].[Activation];
+            """)).ShouldHaveSingleItem().ShouldBe($"{Activation}|Closed|{version + 1}|7|{LedgerFixture.KeyId}|{recovery}/1|NULLs kept");
+        (await TransitionsAsync(db)).ShouldBe([.. upgraded, $"{version + 1}|Close|{Activation}|{recovery}|NULL"]);
+    }
+
     [Fact]
     public async Task AFullyFilledOpenRow_IsAccepted()
     {

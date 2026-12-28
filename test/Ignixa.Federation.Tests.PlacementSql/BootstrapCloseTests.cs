@@ -27,6 +27,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
     private const int BootstrapTransitionMismatch = 51025;
     private const int InvalidKeyId = 51028;
     private const int DurabilityForced = 51029;
+    private const int BootstrapNotTheRowsDatabase = 51030;
     private const int CloseOutsideTransaction = 51031;
     private const int CloseArguments = 51032;
     private const int NoActivation = 51033;
@@ -426,6 +427,33 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         IReadOnlyList<string> history = await TransitionsAsync(db);
 
         await RefusedAsync(CloseNotTheRowsDatabase, () => CloseAsync(db, transition, RecoveryA, expected: 1));
+
+        (await ActivationAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).ShouldBe(history);
+    }
+
+    // Bootstrap compares the activation row's DatabaseName with @databaseName (51030) before a retry is resolved, as close
+    // does (51041): a restored or renamed copy keeps the row and the transition, so a retry with the copy's name must not
+    // report the source's bootstrap as its own. The case-only change keeps the byte length, so only the BIN2 comparison
+    // can refuse it.
+    [Theory]
+    [InlineData("[DatabaseName] + N'_origin'")]
+    [InlineData("UPPER([DatabaseName])")]
+    public async Task BootstrapRetry_WhenTheRowNamesAnotherDatabase_IsRefused_AndChangesNothing(string renamed)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        db.Name.ToUpperInvariant().ShouldNotBe(db.Name, "the case-only change needs a database name with a lowercase letter");
+        Guid transition = Guid.NewGuid();
+        (await BootstrapAsync(db, transition)).ShouldBe(1);
+
+        // The row still names the database it was bootstrapped in; this database is now a copy under another name.
+        await db.ExecuteAsync($"UPDATE [unit].[Activation] SET [DatabaseName] = {renamed};");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation] WHERE [DatabaseName] = DB_NAME() COLLATE Latin1_General_100_BIN2;")).ShouldBe(0);
+        string before = await ActivationAsync(db);
+        IReadOnlyList<string> history = await TransitionsAsync(db);
+
+        await RefusedAsync(BootstrapNotTheRowsDatabase, () => BootstrapAsync(db, transition));
+        await RefusedAsync(BootstrapNotTheRowsDatabase, () => BootstrapAsync(db, Guid.NewGuid()));
 
         (await ActivationAsync(db)).ShouldBe(before);
         (await TransitionsAsync(db)).ShouldBe(history);
