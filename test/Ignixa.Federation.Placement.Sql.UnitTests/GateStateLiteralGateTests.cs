@@ -114,6 +114,32 @@ public sealed class GateStateLiteralGateTests
     [InlineData("CREATE PROCEDURE [unit].[Outer] AS EXEC [Inner];", "EXEC of procedure Inner")]
     [InlineData("EXEC [db].[unit].[P];", "EXEC of procedure db.unit.P")]
     [InlineData("EXEC [srv].[db].[unit].[P];", "EXEC of procedure srv.db.unit.P")]
+    // Prepared-execution and string runners, under any schema and inside procedure bodies.
+    [InlineData("EXEC sp_execute 1;", "sp_execute")]
+    [InlineData("EXEC [sys].[sp_execute] 1;", "sp_execute")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS EXEC sys.sp_execute 1;", "sp_execute")]
+    [InlineData("EXEC [demo].[sp_execute] 1;", "sp_execute")]
+    [InlineData("DECLARE @c int; EXEC sp_cursorexecute 1, @c OUTPUT;", "sp_cursorexecute")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS BEGIN DECLARE @c int; EXEC [sys].[sp_cursorexecute] 1, @c OUTPUT; END", "sp_cursorexecute")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS BEGIN DECLARE @h int; EXEC sp_prepexec @h OUTPUT, NULL, N'SELECT 1'; END", "sp_prepexec")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS BEGIN DECLARE @h int, @c int; EXEC sp_cursorprepexec @h OUTPUT, @c OUTPUT, NULL, N'SELECT 1'; END", "sp_cursorprepexec")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS BEGIN DECLARE @c int; EXEC sys.sp_cursoropen @c OUTPUT, N'SELECT 1'; END", "sp_cursoropen")]
+    // SELECT INTO, BULK INSERT and OPENROWSET(BULK …): writes the gate cannot see the columns of.
+    [InlineData("SELECT 'Open' AS [GateState] INTO [demo].[X];", "SELECT INTO")]
+    [InlineData("SELECT * INTO [demo].[Copy] FROM [unit].[Activation];", "SELECT INTO")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS SELECT [Id] INTO #t FROM [demo].[S];", "SELECT INTO")]
+    [InlineData("BULK INSERT [unit].[Activation] FROM 'activation.dat';", "BULK INSERT")]
+    [InlineData("INSERT INTO [demo].[X] ([Id]) SELECT 1 FROM OPENROWSET(BULK 'x.dat', SINGLE_CLOB) AS b;", "OPENROWSET(BULK")]
+    [InlineData("INSERT INTO [unit].[Activation] ([GateState]) SELECT 'Closed' FROM OPENROWSET(BULK 'x.dat', SINGLE_CLOB) AS b;", "OPENROWSET(BULK")]
+    // sp_executesql is inspected only unqualified or sys-qualified in this database.
+    [InlineData("EXEC [master].[sys].[sp_executesql] N'SELECT 1;'", "EXEC of procedure master.sys.sp_executesql")]
+    [InlineData("EXEC [srv].[master].[sys].[sp_executesql] N'SELECT 1;'", "EXEC of procedure srv.master.sys.sp_executesql")]
+    [InlineData("master..sp_executesql N'SELECT 1'", "EXEC of procedure master..sp_executesql")]
+    // Every other sys or unqualified sp_ procedure.
+    [InlineData("EXEC sys.sp_MSforeachtable N'SELECT 1';", "EXEC of procedure sys.sp_MSforeachtable")]
+    [InlineData("EXEC sp_rename N'unit.Activation.GateState', N'G', N'COLUMN';", "EXEC of procedure sp_rename")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS EXEC sp_getapplock @Resource = N'r', @LockMode = N'Exclusive';", "EXEC of procedure sp_getapplock")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS EXEC [sys].[sp_addextendedproperty] N'n', N'v';", "EXEC of procedure sys.sp_addextendedproperty")]
     public void Check_RefusesAnyGateStateValueItCannotResolveToTheLiteralClosed(string sql, string expected)
     {
         IReadOnlyList<string> violations = GateStateLiteralGate.Check(sql);
@@ -144,6 +170,9 @@ public sealed class GateStateLiteralGateTests
     [InlineData("EXEC sp_executesql N'UPDATE [unit].[Activation] SET [GateState] = ''Closed'';'")]
     [InlineData("EXEC [demo].[P];")]
     [InlineData("EXEC sys.sp_executesql N'SELECT 1;'")]
+    [InlineData("EXEC [sys].[sp_executesql] @stmt = N'UPDATE [unit].[Activation] SET [GateState] = ''Closed'';'")]
+    [InlineData("INSERT INTO [demo].[X] ([Id]) SELECT [Id] FROM [demo].[S];")]
+    [InlineData("SELECT [Id] FROM [demo].[S] WHERE [Id] IN (SELECT [Id] FROM [demo].[R]);")]
     [InlineData("INSERT INTO [unit].[Activation] ([GateState], [KeyId]) SELECT 'Closed', s.[KeyId] FROM (SELECT * FROM [demo].[S]) AS s;")]
     [InlineData("INSERT INTO [demo].[X] ([Id], [Note]) SELECT * FROM [demo].[S];")]
     public void Check_AllowsTheLiteralClosed_ReadsAndOtherColumns(string sql)
