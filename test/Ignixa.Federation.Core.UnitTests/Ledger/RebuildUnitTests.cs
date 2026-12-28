@@ -209,7 +209,7 @@ public sealed class RebuildUnitTests
     [InlineData("ledger-after-claimed:Dispatched")]
     [InlineData("claimed-after-genesis:create")]
     [InlineData("claimed-after-genesis:update")]
-    [InlineData("claimed-after-administered")]
+    [InlineData("claimed-after-genesis:update-at-3")]
     [InlineData("manifest-tampered")]
     [InlineData("manifest-receipt-of-another-unit")]
     [InlineData("seal-of-another-unit")]
@@ -341,11 +341,12 @@ public sealed class RebuildUnitTests
             "claimed-tampered" => (unit with { ClaimedFacts = (i, facts) => facts[parts[1]] = i == 0 ? new string('0', 64) : facts[parts[1]] }).Commit(),
             "ledger-after-claimed" => (unit with { AfterClaimed = parts[1] }).Commit(),
 
-            // The claim's Claimed record follows a head another attempt wrote: create (index 0) or update (index 1).
-            "claimed-after-genesis" => (unit with { ClaimedSequence = (parts[1] == "create" ? 0 : 1, 2) }).Commit(),
-
-            // The update's Claimed record at sequence 3, after an in-unit Administered at sequence 2.
-            "claimed-after-administered" => (unit with { Administer = true, ClaimedSequence = (1, 3) }).Commit(),
+            // The claim's Claimed record follows a head another attempt wrote: create (index 0) or update (index 1) at
+            // sequence 2, or the update at sequence 3, as after an Administered another attempt wrote at sequence 2.
+            "claimed-after-genesis" => (unit with
+            {
+                ClaimedSequence = parts[1] switch { "create" => (0, 2), "update" => (1, 2), _ => (1, 3) },
+            }).Commit(),
             "manifest-tampered" => own with { Manifest = Flipped(own.Manifest) },
             "manifest-receipt-of-another-unit" => own with { ManifestReceipt = (unit with { Activation = Guid.NewGuid() }).Commit().ManifestReceipt },
             "seal-of-another-unit" => own with { Seal = (unit with { Activation = Guid.NewGuid() }).Commit().Seal },

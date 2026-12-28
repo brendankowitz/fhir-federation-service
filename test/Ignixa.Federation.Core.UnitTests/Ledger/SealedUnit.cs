@@ -101,7 +101,7 @@ internal sealed record SealedUnit(IReadOnlyList<UnitClaim> Claims)
     public string? AfterClaimed { get; init; }
 
     // The sequence of the Claimed record of the claim at an index, when not genesis. Below it on the chain is a head
-    // another attempt wrote, or, at sequence 3 with Administer or AfterClaimed, that sequence-2 record, written first.
+    // another attempt wrote: a receipt names no transition, so that head stands for any, an Administered included.
     public (int Claim, long Sequence)? ClaimedSequence { get; init; }
 
     // Changes the Claimed record's facts of the claim at an index, the unit binding included.
@@ -183,24 +183,16 @@ internal sealed record SealedUnit(IReadOnlyList<UnitClaim> Claims)
                 specs.Add(new Spec(EvidenceStream.Ledger, claimFactsKey, EvidenceTransitions.ClaimFacts, claim.Target, 1, Activation, common, null, payload));
             }
 
-            long claimedAt = ClaimedSequence is (int at, long sequence) && at == index ? sequence : 1;
-            Spec? after = (Administer ? EvidenceTransitions.Administered : AfterClaimed) is { } transition
-                ? new Spec(EvidenceStream.Ledger, ledgerKey, transition, claim.Target, 2, Activation, common, null, null)
-                : null;
-            if (after is not null && claimedAt > 2)
-            {
-                specs.Add(after);
-            }
-
             if (OmitLedger != (index, EvidenceTransitions.Claimed))
             {
+                long claimedAt = ClaimedSequence is (int at, long sequence) && at == index ? sequence : 1;
                 specs.Add(new Spec(
                     EvidenceStream.Ledger, ledgerKey, EvidenceTransitions.Claimed, claim.Target, claimedAt, Activation, claimed, facts => ClaimedFacts?.Invoke(index, facts), null));
             }
 
-            if (after is not null && claimedAt <= 2)
+            if ((Administer ? EvidenceTransitions.Administered : AfterClaimed) is { } after)
             {
-                specs.Add(after);
+                specs.Add(new Spec(EvidenceStream.Ledger, ledgerKey, after, claim.Target, 2, Activation, common, null, null));
             }
         }
 
