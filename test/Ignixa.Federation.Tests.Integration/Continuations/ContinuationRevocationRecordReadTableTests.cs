@@ -106,7 +106,7 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
 
         string path = Path.Combine(ring.Record.Path, fileName);
         using var elsewhere = new RecordDirectory(provisioned: false);
-        Action? giveBack = null;
+        UnreadableFile? unreadable = null;
         if (kind is "link" or "directory-link")
         {
             string target = Path.Combine(elsewhere.Path, fileName);
@@ -138,7 +138,7 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
         {
             // Unreadable from the moment it has its name: a check landing in between would read it and rightly refuse Kc for
             // good, which this row says it never learns.
-            giveBack = WriteUnreadable(path, bytes);
+            unreadable = WriteUnreadable(path, bytes);
         }
         else
         {
@@ -150,6 +150,10 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
             // The read itself: the status, and every acceptable subject, whatever else the record holds.
             RevocationRecordReading reading = new ContinuationRevocationRecord(new DirectoryInfo(ring.Record.Path)).Read();
             reading.Status.ShouldBe(status);
+            if (kind != "file")
+            {
+                reading.Problem.ShouldNotBeNull().ShouldContain(fileName);
+            }
             reading.Entries.Select(e => e.FileName).ShouldContain(RevocationEntry.ForKey(t.G, now).FileName);
             reading.Entries.Where(e => e.FileName != RevocationEntry.ForKey(t.G, now).FileName).Select(e => e.FileName)
                 .ShouldBe(fromName.Length > 0 ? [fileName] : []);
@@ -168,8 +172,12 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
         }
         finally
         {
-            giveBack?.Invoke();
-            if (kind is "directory" or "directory-link")
+            if (unreadable is not null)
+            {
+                // The name goes first, while the file is still unreadable: a check landing before the delete must not read Kc.
+                unreadable.Remove();
+            }
+            else if (kind is "directory" or "directory-link")
             {
                 // A link to a directory is removed as a link; its target is left alone.
                 Directory.Delete(path, recursive: kind == "directory");
