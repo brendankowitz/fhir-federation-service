@@ -96,6 +96,21 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         "CREATE TRIGGER [ledger].[TR_Intent_Audit] ON [ledger].[Intent] AFTER INSERT AS SET NOCOUNT ON;",
         "[ledger].[TR_Intent_Audit] (SQL_TRIGGER): found, not in the manifest")]
     [InlineData(
+        // A3.3c-2a's supported boundary: no DML trigger on any [unit] or [placement] table. A trigger on the attempt table
+        // could move the counter undetected by the procedures, so verification reports it.
+        "CREATE TRIGGER [unit].[TR_Attempt_Insert] ON [unit].[Attempt] AFTER INSERT AS SET NOCOUNT ON;",
+        "[unit].[TR_Attempt_Insert] (SQL_TRIGGER): found, not in the manifest")]
+    [InlineData(
+        "CREATE TRIGGER [placement].[TR_CatalogCounter_Update] ON [placement].[CatalogCounter] AFTER UPDATE AS SET NOCOUNT ON;",
+        "[placement].[TR_CatalogCounter_Update] (SQL_TRIGGER): found, not in the manifest")]
+    [InlineData(
+        // A disabled trigger is reported too: it can be enabled at any time without a migration.
+        """
+        EXEC (N'CREATE TRIGGER [placement].[TR_CatalogCounter_Disabled] ON [placement].[CatalogCounter] AFTER UPDATE AS SET NOCOUNT ON;');
+        DISABLE TRIGGER [placement].[TR_CatalogCounter_Disabled] ON [placement].[CatalogCounter];
+        """,
+        "[placement].[TR_CatalogCounter_Disabled] (SQL_TRIGGER): found, not in the manifest")]
+    [InlineData(
         "CREATE TABLE [unit].[Extra] ([Id] int NOT NULL);",
         "[unit].[Extra] (USER_TABLE): found, not in the manifest")]
     [InlineData(
