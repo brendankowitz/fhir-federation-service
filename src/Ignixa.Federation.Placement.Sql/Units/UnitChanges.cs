@@ -54,7 +54,8 @@ internal static class UnitChanges
     /// changes at sequence 1) are exactly the ones the pairs its winning claims owe derive, by the rule a rebuild applies
     /// (<see cref="PlacementCoverage.Match"/>). A standalone <c>Assigned</c>, an <c>Assigned</c> for a key no owed pair
     /// places by or at an epoch other than 1, and creates under one key that disagree on its shard or epoch, all fail.
-    /// Placement changes after sequence 1 are not geneses and are left to the catalog commit refusal.
+    /// A genesis carrying any provider fact fails too: a rebuild accepts no fact on it but the unit binding, which binding
+    /// the drafts adds. Placement changes after sequence 1 are not geneses and are left to the catalog commit refusal.
     /// </summary>
     /// <remarks>
     /// Each call derives record keys with <paramref name="keys"/>: two per owed pair, one per placement key the pairs
@@ -68,11 +69,16 @@ internal static class UnitChanges
     public static bool PlacementCovered(IPlacementKeyProtector keys, IReadOnlyList<ReservedCreate> owed, IReadOnlyList<UnitChange> changes)
     {
         ArgumentNullException.ThrowIfNull(changes);
-        GenesisChange[] geneses =
-        [
-            .. changes.Where(change => change.Stream == EvidenceStream.Placement && change.Sequence == 1)
-                .Select(change => new GenesisChange(change.RecordKey, change.Transition, change.Target)),
-        ];
+        UnitChange[] placementGeneses = [.. changes.Where(change => change.Stream == EvidenceStream.Placement && change.Sequence == 1)];
+
+        // A rebuild accepts a placement genesis with no fact but the unit binding, which binding the drafts adds; so a
+        // genesis registered with any provider fact is refused here, as RebuildUnit.PlacementGenesis would refuse it.
+        if (placementGeneses.Any(change => change.Facts.Count != 0))
+        {
+            return false;
+        }
+
+        GenesisChange[] geneses = [.. placementGeneses.Select(change => new GenesisChange(change.RecordKey, change.Transition, change.Target))];
         return PlacementCoverage.Match(keys, owed, geneses) is not null;
     }
 
