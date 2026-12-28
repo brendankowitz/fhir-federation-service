@@ -39,15 +39,20 @@ namespace Ignixa.Federation.Core.Evidence;
 /// scope, key ID, key version and ciphertext.
 /// </para>
 /// <para>
-/// Version 1 is NOT FROZEN: it has two stabilization milestones and one compatibility freeze (Astra Addendum 13). Part 1
-/// is the stable outer-format candidate: the segmented protected envelope, records, manifests, seals, receipt grammar,
-/// hash domains, adoption, the supported transition vocabulary of <see cref="EvidenceTransitions"/>, the structural
-/// sequence rules and the encoded size and count limits. Part 2 completes the protected claim-facts plaintext layouts
-/// (census and import placement tags 2 and 3 included) and their recovery semantics. Neither alone is a compatibility
-/// promise: until both have passed and the final freeze is recorded, version 1 changes only by an explicit design ruling
-/// with an impact assessment and updated canonical vectors, and no production evidence is written (dispatch is disabled
-/// and no shard is write-activated), so a change breaks no stored document. After the final freeze an incompatible
-/// change ships as a new version.
+/// Evidence format v1 has two stabilization milestones and one compatibility freeze (Astra Addendum 13). Part 1
+/// establishes the stable outer-format candidate. Part 2 completes the protected ClaimFacts plaintext layouts and their
+/// recovery semantics. Neither milestone alone establishes an immutable compatibility promise. Until both have passed and
+/// the final freeze is explicitly recorded, v1 may change only by an explicit design ruling accompanied by an impact
+/// assessment, updated canonical vectors and passing compatibility and recovery tests. No production evidence may be
+/// written before the final freeze. After the final freeze, an incompatible change requires a new format version.
+/// </para>
+/// <para>
+/// Part 1 covers the canonical segmented protected envelope, evidence records, manifests, commit seals, receipt grammar,
+/// hash domains, adoption rules, supported transition vocabulary (<see cref="EvidenceTransitions"/>), structural
+/// sequence rules and encoded size and count limits. The manifest binds ordered members, receipts, predecessors,
+/// dependencies and affected keys; only the post-COMMIT seal binds the committed catalog range and ordered mutation
+/// mapping. No precommit document carries a final catalog watermark. The full contract text, Part 2's requirements
+/// (census and import placement tags 2 and 3 included) and the final freeze are in docs/vnext/write-placement.md.
 /// </para>
 /// <para>
 /// The owner's pending decision on erasure of protected claim facts (crypto-shredding of key segments only; evidence
