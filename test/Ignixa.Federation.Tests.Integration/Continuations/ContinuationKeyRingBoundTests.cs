@@ -468,6 +468,40 @@ public sealed class ContinuationKeyRingBoundTests
         }
     }
 
+    // #191, point 3 (Copilot, :1369). Releasing the lock after a write that has already returned (it returned just as the
+    // wait gave up) never runs on the calling thread, the cycle: a synchronous continuation on a completed task would run
+    // inline there and close the file on the cycle.
+    [Fact]
+    public async Task LockReleaseAfterAWriteThatAlreadyReturned_NeverRunsOnTheCallingThread()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Bound);
+        await FirstNextAsync(replica);
+        ContinuationKeyRing keyRing = replica.Services.GetRequiredService<ContinuationKeyRing>();
+        int callingThread = Environment.CurrentManagedThreadId;
+        int calling = 1;
+        int ranInline = -1;
+        using var released = new ManualResetEventSlim(initialState: false);
+        RingRepositoryOf(replica).Releasing = () =>
+        {
+            Volatile.Write(ref ranInline, Volatile.Read(ref calling) == 1 && Environment.CurrentManagedThreadId == callingThread ? 1 : 0);
+            released.Set();
+        };
+        try
+        {
+            await using var held = new FileStream(Path.Combine(ring.Path, "lock-under-test.tmp"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            typeof(ContinuationKeyRing).GetMethod("ReleaseWhenReturned", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .Invoke(keyRing, [Task.CompletedTask, held]);
+            Volatile.Write(ref calling, 0);
+            released.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ShouldBeTrue("the lock is released");
+            Volatile.Read(ref ranInline).ShouldBe(0, "the release ran inline on the calling thread");
+        }
+        finally
+        {
+            RingRepositoryOf(replica).Releasing = null;
+        }
+    }
+
     // 7. A read of the ring that hangs after reading a peer's revocation: that revocation is refused within the check, and
     // recorded, while the read is still stuck.
     [Fact]
