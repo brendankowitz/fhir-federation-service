@@ -18,6 +18,9 @@ public sealed class SigningConfigurationLifetimeTests
 {
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
+    // The worker's retry cooldown after a failed refresh.
+    private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(30);
+
     [Fact]
     public async Task TheContainerIsReadBeforeStartReturns_SoALoopThatRunsAfterTheHostIsDisposed_StopsQuietly()
     {
@@ -103,6 +106,14 @@ public sealed class SigningConfigurationLifetimeTests
         using var backchannel = new HeldBackchannel();
         var log = new FirstWarning();
         var clock = new ManualTimeProvider();
+        var cooldown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        clock.TimerCreated += due =>
+        {
+            if (due == Cooldown)
+            {
+                cooldown.TrySetResult();
+            }
+        };
         await using ServiceProvider container = new ServiceCollection().AddMetrics().AddSingleton<HttpMessageHandler>(_ => backchannel).BuildServiceProvider();
         using SigningConfiguration signing = Start(container, log, clock);
         await signing.StartAsync(token);
@@ -118,8 +129,16 @@ public sealed class SigningConfigurationLifetimeTests
         log.Logged.IsCompleted.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
         backchannel.SecondSend.IsCompleted.ShouldBeFalse("the retry must wait for the cooldown");
 
-        // The cooldown is 30 seconds on the worker's clock; the retry is the backchannel's second request.
-        clock.Advance(TimeSpan.FromSeconds(30));
+        // The clock has not moved since the attempt started, so the cooldown is registered as exactly 30 seconds on the
+        // worker's clock. Waiting for that registration keeps a clock move from landing before it; a worker with no
+        // cooldown never registers it.
+        await Task.WhenAny(cooldown.Task, loop).WaitAsync(Guard, token);
+        cooldown.Task.IsCompleted.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
+        clock.Advance(Cooldown - TimeSpan.FromTicks(1));
+        backchannel.SecondSend.IsCompleted.ShouldBeFalse("the retry must not run before the cooldown has passed");
+
+        // The retry is the backchannel's second request.
+        clock.Advance(TimeSpan.FromTicks(1));
         await Task.WhenAny(backchannel.SecondSend, loop).WaitAsync(Guard, token);
         backchannel.SecondSend.IsCompleted.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
         loop.IsCompleted.ShouldBeFalse(loop.Exception?.ToString() ?? loop.Status.ToString());
