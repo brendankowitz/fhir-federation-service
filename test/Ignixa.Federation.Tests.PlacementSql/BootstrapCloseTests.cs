@@ -85,6 +85,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
     [InlineData("a 65-character key id", 65, "")]
     [InlineData("64 valid characters and a trailing space", 64, " ")]
     [InlineData("a Cyrillic look-alike letter", 0, "federation-k\u0435y-1")]
+    [InlineData("a Latin letter with a macron, which a CP1252 varchar would best-fit to a", 0, "federation-k\u0101y-1")]
     [InlineData("a space inside", 0, "federation key")]
     [InlineData("an empty key id", 0, "")]
     public async Task Bootstrap_WithAKeyIdOutsideItsAlphabetOrLength_IsRefusedBeforeAnyConversion(string because, int length, string suffix)
@@ -155,6 +156,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         Guid transition = Guid.NewGuid();
         await BootstrapAsync(db, transition);
 
+        await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, transition, databaseName: db.Name + " "));
         await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, transition, databaseName: db.Name.ToUpperInvariant()));
         (await BootstrapAsync(db, transition)).ShouldBe(1);
     }
@@ -582,7 +584,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
             """);
 
     // The KEY lock modes the session holds or waits for on the activation table, by request status.
-    private static Task<IReadOnlyList<string>> LocksAsync(TestDatabase db, short session, string status) =>
+    internal static Task<IReadOnlyList<string>> LocksAsync(TestDatabase db, short session, string status) =>
         db.ColumnAsync(
             """
             SELECT l.[request_mode] FROM sys.dm_tran_locks l
@@ -595,7 +597,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
 
     // Waits until the session is blocked on a KEY lock on the activation table and returns the mode it requests: the
     // observed state, not elapsed time.
-    private static async Task<string> WaitForLockRequestAsync(TestDatabase db, short session)
+    internal static async Task<string> WaitForLockRequestAsync(TestDatabase db, short session)
     {
         var deadline = System.Diagnostics.Stopwatch.StartNew();
         while (true)
@@ -611,7 +613,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         }
     }
 
-    private static async Task<short> SessionAsync(SqlConnection connection, SqlTransaction transaction)
+    internal static async Task<short> SessionAsync(SqlConnection connection, SqlTransaction transaction)
     {
         await using var command = new SqlCommand("SELECT CONVERT(smallint, @@SPID);", connection, transaction);
         return (short)(await command.ExecuteScalarAsync(Ct))!;

@@ -595,6 +595,85 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     }
 
     /// <summary>
+    /// <c>[unit].[CloseActivation]</c> takes exclusive F with its first statement: under an open unit's shared F it waits
+    /// there, requesting X on the activation row, with nothing changed; once the unit ends it closes the gate, and a unit
+    /// that arrives while the close is uncommitted stays blocked behind it and then gets 503, as does any later unit.
+    /// </summary>
+    [Fact]
+    public async Task CloseActivation_WaitsForAnOpenUnitAtItsFirstRead_AndLaterUnitsWaitUntilItCommits()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        await using var closer = new SqlConnection(db.ConnectionString);
+        await closer.OpenAsync(Ct);
+        await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(Ct);
+        short session = await BootstrapCloseTests.SessionAsync(closer, closing);
+        Task<long?> close;
+        try
+        {
+#pragma warning disable CA2025 // Awaited below, inside this scope, before the connection and the transaction are disposed.
+            close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 0);
+#pragma warning restore CA2025
+            (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
+            close.IsCompleted.ShouldBeFalse("the close's first read waits for the open unit's shared F");
+            (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
+
+            await open.CommitAsync([], Ct);
+        }
+        finally
+        {
+            await open.DisposeAsync();
+        }
+
+        (await close.WaitAsync(Long, Ct)).ShouldBe(1);
+
+        // The close now holds exclusive F, uncommitted. A unit opening now waits behind it until it commits.
+        Task<SqlPlacementUnitOfWork> waiting = units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '2')), Ct);
+        await WaitForRowLockWaitAsync(db);
+        waiting.IsCompleted.ShouldBeFalse("the opening unit waits behind exclusive F");
+
+        await closing.CommitAsync(Ct);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => waiting.WaitAsync(Long, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '3')), Ct));
+    }
+
+    /// <summary>
+    /// A close whose compare-and-set fails never reaches its UPDATE, yet it still waits at its first read for an open
+    /// unit's shared F: the exclusive lock comes from the first statement, before any check.
+    /// </summary>
+    [Fact]
+    public async Task CloseActivation_WithAStaleGateVersion_StillWaitsAtItsFirstRead_ThenIsRefused()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        await using var closer = new SqlConnection(db.ConnectionString);
+        await closer.OpenAsync(Ct);
+        await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(Ct);
+        short session = await BootstrapCloseTests.SessionAsync(closer, closing);
+        Task<long?> close;
+        try
+        {
+#pragma warning disable CA2025 // Awaited below, inside this scope, before the connection and the transaction are disposed.
+            close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 5);
+#pragma warning restore CA2025
+            (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
+            close.IsCompleted.ShouldBeFalse("the stale close still waits at its first read");
+
+            await open.CommitAsync([], Ct);
+        }
+        finally
+        {
+            await open.DisposeAsync();
+        }
+
+        SqlException refused = await Should.ThrowAsync<SqlException>(() => close.WaitAsync(Long, Ct));
+        refused.Number.ShouldBe(51036);
+        (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
+    }
+
+    /// <summary>
     /// Why exclusive F is XLOCK and never UPDLOCK: an update lock is compatible with the shared F an open unit holds, so
     /// an UPDLOCK read of the activation row completes at once instead of waiting for the unit.
     /// </summary>
