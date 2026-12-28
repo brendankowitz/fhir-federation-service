@@ -383,17 +383,23 @@ public abstract class EvidenceWriterContract
 
     // A seal of a different manifest of the same attempt (another unit binding) is a well-formed seal, yet not this one:
     // the append refuses it rather than adopting it. A seal of one manifest and one committed range encodes to one set of
-    // bytes, so a different valid seal at the path is for another manifest or another range.
+    // bytes, so a different valid seal at the path is for another manifest or another range. The test also asserts the
+    // stored seal survives: it names a manifest that was never appended, so verification fails closed before the append,
+    // and must fail closed the same way after it. A writer that replaced the stored seal with the right one (then threw)
+    // would make verification succeed.
     [Fact]
-    public async Task ADifferentValidSealAtTheSealPath_IsRefused()
+    public async Task ADifferentValidSealAtTheSealPath_IsRefused_AndTheStoredSealSurvives()
     {
         IEvidenceWriter writer = CreateWriter();
         (CommitSeal seal, _) = await SealedManifestAsync(writer);
         CommitSeal otherSeal = await OtherSealAsync(writer, seal);
         byte[] otherBytes = otherSeal.Encode();
         await OverwriteAsync(new SealReceipt(otherSeal, HashOf(otherBytes)).BlobName, otherBytes);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.VerifySealAsync(Attempt, Ct));
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(seal, Ct));
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.VerifySealAsync(Attempt, Ct));
     }
 
     // A catalog manifest's seal maps its placement members, in order, to consecutive versions from the first one it
