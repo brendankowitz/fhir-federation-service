@@ -140,6 +140,31 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         (await CountAsync(elsewhere, "Assignment")).ShouldBe(0);
     }
 
+    // #154: the unit's own settle-before-any-write signal is the runner's control signal, not a failure. An enlisted
+    // operation passes it through without dooming the unit, so the unit keeps asking for the settlement itself, its commit
+    // included, before commit starts. (A barrier settlement a read finds is different: the unit does not know it, so that
+    // read dooms it; see ARead_RequiresSettlementOfEveryInputKey_WhenItFindsNoRowThere.)
+    [Fact]
+    public async Task AnEnlistedOperation_InAUnitWithAnUnsettledPredecessor_AsksForSettlement_AndDoesNotDoomTheUnit()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        Guid attempt = await SeedAttemptAsync(db, @sealed: false);
+        await SeedMembershipAsync(db, attempt, PlacementLock(KeyA));
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyA), Ct))
+        {
+            (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => catalog.ClaimAsync(KeyA, East, 0, unit, Ct)))
+                .PredecessorAttemptId.ShouldBe(attempt);
+            Should.Throw<PlacementSettlementRequiredException>(() => ((ISqlUnitContext)unit).Connection);
+            (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => unit.CommitAsync([], Ct))).PredecessorAttemptId.ShouldBe(attempt);
+            unit.CommitStarted.ShouldBeFalse();
+        }
+
+        (await CountAsync(db, "Assignment")).ShouldBe(0);
+    }
+
     [Fact]
     public async Task AFailureAfterTheWriteStarts_DoomsTheUnit_AndLeavesNoRow()
     {
