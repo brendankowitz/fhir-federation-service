@@ -205,6 +205,53 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
         }
     }
 
+    /// <summary>
+    /// Puts raw bytes under a blob name, replacing whatever is there and bypassing the writer's checks and counts: it
+    /// simulates a write whose response was lost, or storage corruption, for the evidence writer contract suite
+    /// (<c>EvidenceWriterContract</c>). A record name is <see cref="EvidenceReceipt.BlobName"/>; a manifest or seal
+    /// name is <see cref="ManifestReceipt.BlobName"/> or <see cref="SealReceipt.BlobName"/>. The bytes are not decoded.
+    /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="blobName"/> is not a name of this store.</exception>
+    public void Overwrite(string blobName, byte[] bytes)
+    {
+        ArgumentNullException.ThrowIfNull(blobName);
+        ArgumentNullException.ThrowIfNull(bytes);
+        byte[] copy = [.. bytes];
+        string hash = Hash(copy);
+        if (TryAttemptOf(blobName, "/manifest.json", out Guid manifestAttempt))
+        {
+            lock (_gate)
+            {
+                _manifests[manifestAttempt] = new Stored<ManifestReceipt>(copy, new ManifestReceipt(manifestAttempt, hash));
+            }
+        }
+        else if (TryAttemptOf(blobName, "/seal.json", out Guid sealAttempt))
+        {
+            lock (_gate)
+            {
+                _seals[sealAttempt] = copy;
+            }
+        }
+        else
+        {
+            var receipt = new EvidenceReceipt(blobName, hash);
+            lock (_gate)
+            {
+                _records[blobName] = new Stored<EvidenceReceipt>(copy, receipt);
+            }
+        }
+    }
+
+    private static bool TryAttemptOf(string blobName, string suffix, out Guid attemptId)
+    {
+        const string Prefix = "attempts/";
+        attemptId = Guid.Empty;
+        return blobName.StartsWith(Prefix, StringComparison.Ordinal)
+            && blobName.EndsWith(suffix, StringComparison.Ordinal)
+            && blobName.Length == Prefix.Length + 36 + suffix.Length
+            && Guid.TryParseExact(blobName.AsSpan(Prefix.Length, 36), "D", out attemptId);
+    }
+
     /// <summary>The attempts that have a durable manifest, whatever happened to them in SQL.</summary>
     public IReadOnlyList<Guid> ManifestAttempts()
     {
