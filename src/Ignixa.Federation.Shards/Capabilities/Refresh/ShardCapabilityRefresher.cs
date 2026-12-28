@@ -95,9 +95,16 @@ public sealed class ShardCapabilityRefresher
 
     /// <summary>Runs sweeps until <paramref name="stoppingToken"/> is cancelled.</summary>
     /// <param name="stoppingToken">Stops the loop, including a fetch in progress.</param>
-    /// <returns>A task that completes normally on shutdown. Results are discarded when cancellation is observed before publication.</returns>
+    /// <returns>
+    /// A task that completes normally on shutdown: once <paramref name="stoppingToken"/> is cancelled, any failure ends the loop
+    /// quietly. Results are discarded when cancellation is observed before publication.
+    /// </returns>
     /// <exception cref="InvalidOperationException">The loop is already running on this instance.</exception>
-    /// <exception cref="Exception">A programming error from the fetch seam is rethrown, never recorded as a shard failure.</exception>
+    /// <exception cref="Exception">
+    /// A programming error from the fetch seam before stopping is requested is rethrown, never recorded as a shard failure.
+    /// </exception>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Only while stopping: any failure then ends the loop quietly. Before that, failures propagate.")]
     public async Task RunAsync(CancellationToken stoppingToken)
     {
         if (Interlocked.Exchange(ref _running, 1) != 0)
@@ -115,9 +122,11 @@ public sealed class ShardCapabilityRefresher
             }
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
         {
-            // Shutdown, not a failure: nothing is recorded and the task ends normally.
+            // Shutdown, not a failure: whatever ended the sweep once stopping was requested (the cancellation, or a seam
+            // failure raised as the host stops) no longer matters. Nothing is recorded and the task ends normally, so the
+            // host's stop never reports it.
         }
         finally
         {

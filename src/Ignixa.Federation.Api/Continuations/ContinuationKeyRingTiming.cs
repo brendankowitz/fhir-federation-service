@@ -14,4 +14,10 @@ internal sealed record ContinuationKeyRingTiming(TimeSpan Check, TimeSpan Retry)
     /// ready at once at each rotation.
     /// </summary>
     public TimeSpan Settle { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Gets the clock the wait between cycles runs on. Only that wait: key decisions use the wall clock, as Data Protection
+    /// does. A test replaces it to see when the loop is between cycles.
+    /// </summary>
+    public TimeProvider Waits { get; init; } = TimeProvider.System;
 }

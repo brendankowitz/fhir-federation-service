@@ -204,4 +204,26 @@ public sealed class ShardCapabilityRefresherScheduleTests
 
         await Should.ThrowAsync<OperationCanceledException>(rig.EndedAsync());
     }
+
+    // The fetch ignores its token, so it fails only when the test says, with stopping already requested. Once stopping, any
+    // failure ends the loop quietly: the host's stop would otherwise report it.
+    [Fact]
+    public async Task AProgrammingExceptionFromTheSeamRaisedWhileStoppingEndsTheLoopQuietly()
+    {
+        await using var rig = new RefreshRig(honorsCancellation: false);
+        ShardCapabilitySnapshot before = rig.Refresher.Current;
+        rig.Start();
+        PendingFetch east = await rig.Script.NextAsync();
+
+        rig.Stop();
+        east.Token.IsCancellationRequested.ShouldBeTrue();
+        rig.Run.IsCompleted.ShouldBeFalse("only the held fetch can end the loop");
+        east.Fail(new InvalidOperationException("bug in the seam"));
+        await rig.Run.WaitAsync(Watchdog.Interval, TestContext.Current.CancellationToken)
+            .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+
+        rig.Run.IsCompletedSuccessfully.ShouldBeTrue(rig.Run.Exception?.ToString() ?? rig.Run.Status.ToString());
+        rig.Refresher.Current.ShouldBeSameAs(before);
+        rig.Script.TryTakeStarted(out _).ShouldBeFalse("no further shard is fetched after stopping");
+    }
 }
