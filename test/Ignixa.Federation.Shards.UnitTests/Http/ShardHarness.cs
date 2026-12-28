@@ -23,6 +23,10 @@ internal sealed class ShardHarness : IAsyncDisposable
 
     public static readonly ResourceType Patient = ResourceType.Parse("Patient");
 
+    // Long enough that a starved CI runner never turns a test's expected outcome into a Timeout. No test relies on the
+    // default elapsing: every test that expects a timeout sets its own callTimeout (or deadline clock).
+    private static readonly TimeSpan DefaultCallTimeout = TimeSpan.FromMinutes(2);
+
     private readonly List<HttpShardClient> _extraClients = [];
     private readonly TimeSpan _callTimeout;
     private readonly long _maxResponseBytes;
@@ -93,7 +97,7 @@ internal sealed class ShardHarness : IAsyncDisposable
         TimeProvider? deadlineClock = null,
         ShardRequestLimits? limits = null)
     {
-        return new ShardHarness(id, profile ?? Repost, callTimeout ?? TimeSpan.FromSeconds(10), maxResponseBytes, trustLoopback, basePath, clock, deadlineClock, limits ?? SyntheticLimits.Generous);
+        return new ShardHarness(id, profile ?? Repost, callTimeout ?? DefaultCallTimeout, maxResponseBytes, trustLoopback, basePath, clock, deadlineClock, limits ?? SyntheticLimits.Generous);
     }
 
     /// <summary>Another client for the same shard that shares this harness's breaker state but reports to its own meter.</summary>

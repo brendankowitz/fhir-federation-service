@@ -16,8 +16,9 @@ namespace Ignixa.Federation.Api.Search;
 /// <para>
 /// <see cref="StopAsync"/> first closes the publication path and withdraws the view, then cancels and joins the loop
 /// within the host's stop bound. A closed or cancelled loop starts no new probe. A result returned after cancellation,
-/// even a valid one, is ignored, and a closed path refuses any install that is still pending. Requested worker
-/// cancellation completes the loop normally. Source defects and failed builds still fault the worker and withdraw the view.
+/// even a valid one, is ignored, and a closed path refuses any install that is still pending. Once stopping is requested,
+/// any failure, cancellation included, completes the loop normally. Until then, source defects and failed builds fault the
+/// worker and withdraw the view.
 /// </para>
 /// <para>
 /// Not registered by default: a host that activates it must not also publish through <see cref="IFederationCapabilityPublisher"/>.
@@ -65,6 +66,8 @@ internal sealed class CapabilityPublicationWorker : BackgroundService
     }
 
     /// <inheritdoc />
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Only while stopping: any failure then ends the loop quietly. Before that, failures fault the worker.")]
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
@@ -91,9 +94,11 @@ internal sealed class CapabilityPublicationWorker : BackgroundService
                 await Task.Delay(_cadence, _time, stoppingToken);
             }
         }
-        catch (OperationCanceledException exception) when (stoppingToken.IsCancellationRequested && exception.CancellationToken == stoppingToken)
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
         {
-            // Stopping this worker need not stop the host. A cancelled ExecuteTask would be reported as a host failure.
+            // Stopping: whatever ended the loop, a requested cancellation or a source failure raised as the worker stops,
+            // no longer matters, since the view is withdrawn and nothing can install. A faulted or cancelled ExecuteTask
+            // would be reported as a host failure, so the loop ends quietly.
         }
         finally
         {

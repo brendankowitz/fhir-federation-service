@@ -157,7 +157,27 @@ public sealed class CapabilityPublicationWorkerTests
     }
 
     [Fact]
-    public async Task SourceFailureDuringStop_IsNotTreatedAsRequestedCancellation()
+    public async Task SourceFailureWhileRunning_FaultsTheWorker_AndTheHostStaysCold()
+    {
+        await using Harness h = Harness.Create();
+        await h.Worker.StartAsync(TestContext.Current.CancellationToken);
+        Probe probe = await h.Source.NextAsync();
+
+        var sourceFailure = new InvalidOperationException("The admission source failed.");
+        probe.Result.SetException(sourceFailure);
+
+        InvalidOperationException failure = await Should.ThrowAsync<InvalidOperationException>(
+            h.Worker.ExecuteTask.ShouldNotBeNull().WaitAsync(Guard, TestContext.Current.CancellationToken));
+        failure.ShouldBeSameAs(sourceFailure);
+        probe.Token.IsCancellationRequested.ShouldBeFalse();
+        h.Evidence.Commits.ShouldBe(0);
+        await AssertColdAsync(h);
+    }
+
+    // The probe ignores its token, so the stop is held behind it and the source fails with stopping already requested. Once
+    // stopping, any failure ends the loop quietly: a faulted or cancelled worker would be reported as a host failure.
+    [Fact]
+    public async Task SourceFailureDuringStop_EndsTheLoopQuietly()
     {
         await using Harness h = Harness.Create();
         await h.Worker.StartAsync(TestContext.Current.CancellationToken);
@@ -165,19 +185,18 @@ public sealed class CapabilityPublicationWorkerTests
 
         Task stop = h.Worker.StopAsync(TestContext.Current.CancellationToken);
         probe.Token.IsCancellationRequested.ShouldBeTrue();
-        var sourceFailure = new InvalidOperationException("The admission source failed.");
-        probe.Result.SetException(sourceFailure);
+        Task execution = h.Worker.ExecuteTask.ShouldNotBeNull();
+        execution.IsCompleted.ShouldBeFalse(execution.Exception?.ToString() ?? execution.Status.ToString());
+        probe.Result.SetException(new InvalidOperationException("The admission source failed."));
 
         await stop.WaitAsync(Guard, TestContext.Current.CancellationToken);
-        InvalidOperationException failure = await Should.ThrowAsync<InvalidOperationException>(
-            h.Worker.ExecuteTask.ShouldNotBeNull().WaitAsync(Guard, TestContext.Current.CancellationToken));
-        failure.ShouldBeSameAs(sourceFailure);
+        execution.IsCompletedSuccessfully.ShouldBeTrue(execution.Exception?.ToString() ?? execution.Status.ToString());
         h.Evidence.Commits.ShouldBe(0);
         await AssertColdAsync(h);
     }
 
     [Fact]
-    public async Task CancellationFromAnotherTokenRaisedAfterStopWasRequested_IsNotNormalizedIntoSuccessfulExecution()
+    public async Task CancellationFromAnotherTokenRaisedAfterStopWasRequested_EndsTheLoopQuietly()
     {
         await using Harness h = Harness.Create();
         await h.Worker.StartAsync(TestContext.Current.CancellationToken);
@@ -185,15 +204,14 @@ public sealed class CapabilityPublicationWorkerTests
 
         Task stop = h.Worker.StopAsync(TestContext.Current.CancellationToken);
         probe.Token.IsCancellationRequested.ShouldBeTrue();
+        Task execution = h.Worker.ExecuteTask.ShouldNotBeNull();
+        execution.IsCompleted.ShouldBeFalse(execution.Exception?.ToString() ?? execution.Status.ToString());
         using var other = new CancellationTokenSource();
         await other.CancelAsync();
         probe.Result.SetException(new OperationCanceledException("The source was cancelled by its own token.", other.Token));
 
         await stop.WaitAsync(Guard, TestContext.Current.CancellationToken);
-        Task execution = h.Worker.ExecuteTask.ShouldNotBeNull();
-        OperationCanceledException raised = await Should.ThrowAsync<OperationCanceledException>(execution.WaitAsync(Guard, TestContext.Current.CancellationToken));
-        raised.CancellationToken.ShouldBe(other.Token);
-        execution.IsCompletedSuccessfully.ShouldBeFalse();
+        execution.IsCompletedSuccessfully.ShouldBeTrue(execution.Exception?.ToString() ?? execution.Status.ToString());
         h.Evidence.Commits.ShouldBe(0);
         await AssertColdAsync(h);
     }

@@ -98,19 +98,26 @@ internal sealed partial class SigningConfiguration(
     }
 
     /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Only while stopping: any failure then ends the loop quietly. Before that, refresh failures are classified.")]
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        string baseAddress = authority.AbsoluteUri;
-        Uri metadata = new(baseAddress + (baseAddress[^1] == '/' ? "" : "/") + ".well-known/openid-configuration");
-        using HttpMessageHandler handler = CreateBackchannelHandler(_suppliedHandler);
-        using var client = new HttpClient(handler, disposeHandler: false)
-        {
-            Timeout = Timeout.InfiniteTimeSpan,
-        };
-
-        _failures?.Add(0);
+        // Everything, setup and teardown included, is inside the stop filter: a failure once stopping is requested ends the
+        // loop quietly wherever it is raised.
         try
         {
+            string baseAddress = authority.AbsoluteUri;
+            Uri metadata = new(baseAddress + (baseAddress[^1] == '/' ? "" : "/") + ".well-known/openid-configuration");
+
+            // A supplied backchannel belongs to the container, which disposes it; only a handler created here is this
+            // service's to dispose.
+            using SocketsHttpHandler? owned = _suppliedHandler is null ? CreateBackchannelHandler() : null;
+            using var client = new HttpClient(_suppliedHandler ?? owned!, disposeHandler: false)
+            {
+                Timeout = Timeout.InfiniteTimeSpan,
+            };
+
+            _failures?.Add(0);
             while (!stoppingToken.IsCancellationRequested)
             {
                 _hints.Reader.TryRead(out _);
@@ -119,9 +126,10 @@ internal sealed partial class SigningConfiguration(
                 await WaitForNextAttemptAsync(started, succeeded, stoppingToken);
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
         {
-            // Stopping, including a host disposed after a refused startup: the loop ends quietly.
+            // Stopping, including a host disposed after a refused startup: whatever ended the loop then (the cancellation, or
+            // a failure raised as the host stops) no longer matters, and the loop ends quietly.
         }
     }
 
@@ -137,7 +145,7 @@ internal sealed partial class SigningConfiguration(
     private Snapshot? GetFreshSnapshot() =>
         Volatile.Read(ref _snapshot) is { } snapshot && IsFresh(snapshot.PublishedAt) ? snapshot : null;
 
-    private static HttpMessageHandler CreateBackchannelHandler(HttpMessageHandler? supplied) => supplied ?? new SocketsHttpHandler
+    private static SocketsHttpHandler CreateBackchannelHandler() => new()
     {
         AllowAutoRedirect = false,
         UseCookies = false,
@@ -179,7 +187,11 @@ internal sealed partial class SigningConfiguration(
             Volatile.Write(ref _snapshot, new Snapshot(completed, keys));
             return true;
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException
+        // ObjectDisposedException: a supplied backchannel belongs to the container. A host disposed without being stopped (as
+        // after a refused startup) can dispose it before it disposes this service, which is what cancels this loop. While
+        // stopping, that ends the loop quietly below; otherwise it is a failed refresh like any unreachable authority,
+        // counted and retried, so the snapshot ages out and readiness falls rather than the service faulting the host.
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or ObjectDisposedException
             or ArgumentException or FormatException or JsonException or CryptographicException or TimeoutException)
         {
             stoppingToken.ThrowIfCancellationRequested();
