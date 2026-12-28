@@ -87,6 +87,44 @@ public sealed class ClaimFactsTests
         Should.Throw<ArgumentException>(() => Facts(entries: ClaimFacts.MaxEntries + 1));
     }
 
+    // #151 (Copilot Jagkp): the cap is on the identity map's elements in total, references included. Every element here is
+    // valid on its own (entry 0, positions 0 to 1,000), so only the total of 1,001 elements can refuse it.
+    [Fact]
+    public void AMapOfMoreThanAThousandElements_WithValidEntriesAndPositions_IsRefused()
+    {
+        IdentityMapEntry[] map = [.. Enumerable.Range(0, ClaimFacts.MaxEntries + 1).Select(position => Map(0, position, "p" + position))];
+
+        Should.Throw<ArgumentException>(() => new ClaimFacts(Guid.NewGuid(), "update", map, [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]));
+        _ = new ClaimFacts(Guid.NewGuid(), "update", map[..ClaimFacts.MaxEntries], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
+    }
+
+    // #151 (Copilot Jagjc): a decoded list count above MaxEntries is refused when it is read, before any of its items is
+    // parsed, so an oversized payload costs nothing to refuse. Here 1,001 well-formed identities follow the count.
+    [Fact]
+    public void ADecodedListCountOverTheCap_IsRefusedBeforeItsItemsAreParsed()
+    {
+        static byte[] BigEndian(uint value)
+        {
+            byte[] bytes = new byte[sizeof(uint)];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes, value);
+            return bytes;
+        }
+
+        var fields = new List<byte[]> { "ICFP"u8.ToArray(), new byte[] { 1 }, Guid.NewGuid().ToByteArray(bigEndian: true), "update"u8.ToArray(), BigEndian(ClaimFacts.MaxEntries + 1) };
+        for (uint position = 0; position <= ClaimFacts.MaxEntries; position++)
+        {
+            fields.AddRange([BigEndian(0), BigEndian(position), Encoding.ASCII.GetBytes(Target.ShardAlias.Value), "Patient"u8.ToArray(), Encoding.ASCII.GetBytes("p" + position)]);
+        }
+
+        byte[] bytes = PlacementFraming.Frame([.. fields]);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Should.Throw<InvalidDataException>(() => ClaimFacts.Decode(bytes));
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        allocated.ShouldBeLessThan(32 * 1024, "the count is refused before 1,001 identities are parsed");
+    }
+
     public static TheoryData<string> AssociatedDataParts => ["recordKey", "ledgerKey", "admissionId", "keyVersion"];
 
     // The payload opens only under the record key, ledger key, admission and key version it was sealed for; the label and
