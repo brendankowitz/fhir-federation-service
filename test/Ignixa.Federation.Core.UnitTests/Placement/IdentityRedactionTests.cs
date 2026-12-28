@@ -39,6 +39,9 @@ public sealed class IdentityRedactionTests
         [typeof(ControlMarkerId)] = Marker,
         [typeof(LineageWitness)] = new LineageWitness(
             Marker.For(Identity.ShardAlias, Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1)),
+        [typeof(RegisteredMarker)] = new RegisteredMarker(
+            Marker.For(Identity.ShardAlias, Patient), Sentinel, Guid.NewGuid(), new string('c', 64),
+            new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1)),
         [typeof(PlacementFrame)] = PlacementFrame.Exact(Identity),
         [typeof(CreatePlacement)] = new CreatePlacement(Patient, Id, Key, RequestedShard: null),
         [typeof(ReplacePlacement)] = new ReplacePlacement(Identity, Key),
@@ -115,6 +118,11 @@ public sealed class IdentityRedactionTests
                 Marker.For(ShardAlias.Parse("other"), Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
             Should.Throw<ArgumentException>(() => new LineageWitness(
                 Identity, new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
+            Should.Throw<ArgumentException>(() => new RegisteredMarker(
+                Identity, Sentinel, Guid.NewGuid(), new string('c', 64), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
+            Should.Throw<ArgumentException>(() => new RegisteredMarker(
+                Marker.For(ShardAlias.Parse("other"), Patient), Sentinel, Guid.NewGuid(), new string('c', 64),
+                new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
             Should.Throw<ArgumentException>(() => new ReservedCreate(Row, SentinelRow(ReservationOwner.Parse(new string('f', 64))))),
             Should.Throw<ArgumentException>(() => new ReservedCreate(Row, Row)),
             Should.Throw<ArgumentException>(() => new IdentityRecord(
