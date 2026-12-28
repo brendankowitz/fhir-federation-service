@@ -128,7 +128,7 @@ public sealed class CommitSealCodecTests
     }
 
     [Fact]
-    public void Decode_RefusesALongerDocument_BeforeReadingIt()
+    public void Decode_RefusesADocumentOverTheCap()
     {
         (EvidenceManifest manifest, ManifestReceipt receipt) = KatManifest();
 

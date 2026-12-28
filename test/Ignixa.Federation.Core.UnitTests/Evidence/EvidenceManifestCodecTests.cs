@@ -138,7 +138,7 @@ public sealed class EvidenceManifestCodecTests
     }
 
     [Fact]
-    public void Decode_RefusesALongerDocument_BeforeReadingIt()
+    public void Decode_RefusesADocumentOverTheCap()
     {
         byte[] bytes = new byte[EvidenceManifest.MaxManifestBytes + 1];
 
