@@ -287,6 +287,34 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
     }
 
+    // A1: a snapshot holds only rows that agree with their own key's assignment, as a lookup does; a consumer such as the
+    // router need not be the one to catch a row on another shard or epoch. Standalone and in a unit (which it dooms).
+    [Theory]
+    [InlineData("shard", false)]
+    [InlineData("shard", true)]
+    [InlineData("epoch", false)]
+    [InlineData("epoch", true)]
+    public async Task ASnapshotOfARowThatDisagreesWithItsKeysAssignment_IsAPayloadFree503(string disagreement, bool enlisted)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, disagreement == "shard" ? West : East);
+        await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner, epoch: disagreement == "epoch" ? 2 : 1);
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        if (!enlisted)
+        {
+            (await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReadAsync(new ReplacePlacement(Target, KeyA), cancellationToken: Ct)))
+                .InnerException.ShouldBeNull();
+            return;
+        }
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(TransitionLocks(Target), Ct);
+        (await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct)))
+            .InnerException.ShouldBeNull();
+        await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+    }
+
     [Fact]
     public async Task ATransitionWhoseRowChangedAfterItsRead_UpdatesNoRow_AndIsADoomAndA503()
     {

@@ -228,7 +228,8 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     /// <inheritdoc/>
     /// <exception cref="PlacementUnavailableException">
     /// Also when a create's key is assigned to a shard the registry does not hold: the read probes the destination only
-    /// under a registered owner, so it cannot answer for that one.
+    /// under a registered owner, so it cannot answer for that one. Also when a returned identity row disagrees with its
+    /// own key's assignment (another shard, another epoch, or an unregistered shard), or its key has no assignment.
     /// </exception>
     public async Task<RoutingSnapshot> ReadAsync(PlacementInput input, IPlacementUnitOfWork? unit = null, CancellationToken cancellationToken = default)
     {
@@ -409,6 +410,14 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
         await RequireSettledAsync(session, read, inputs, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<CatalogIdentity> identities = Trust(read);
+
+        // As a lookup does: every row returned must agree with its own key's assignment, which the snapshot also holds
+        // (Trust has already refused a row whose key has none). A consumer need not re-derive it to stay safe.
+        foreach (CatalogIdentity row in identities)
+        {
+            CatalogRules.RequireConsistent(row, _registry);
+        }
+
         Assignment[] assignments = [.. new[] { assignment }.OfType<Assignment>().Concat(identities.Select(row => row.KeyAssignment)).Distinct()];
         return new RoutingSnapshot(
             _registry.Version, 1, _policyVersion, new ActivationVersion(activation, counter), input, assignments, [.. identities.Select(row => row.Record)]);
