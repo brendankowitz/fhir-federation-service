@@ -911,6 +911,54 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
+    // #154 (Copilot Jb39R): a read derives every key from its frame before any SQL and opens the sealed facts only after
+    // it has committed, releasing F and K, and closed its connection. A protector that stalls (a remote KMS, say) then holds
+    // no placement lock: while it blocks, no session holds F or an application lock, and a unit takes F exclusively and the
+    // frame's K at once.
+    [Fact]
+    public async Task AReadWhoseProtectorStalls_HoldsNeitherFNorK_WhileItOpens()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        using var opener = new PausingOpener(Facts);
+        Task<LedgerRecord?> read = Task.Run(() => Ledger(db.ConnectionString, opener).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct), Ct);
+        opener.Entered.Wait(Long, Ct).ShouldBeTrue("the read reached its first open");
+
+        (await PlacementLocksHeldAsync(db)).ShouldBe(0, "no session holds F or an application lock while the protector stalls");
+        PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, fixture.Interaction, fixture.Token);
+        string ledgerLock = LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame).LockName;
+        await using (var holder = new SqlConnection(db.ConnectionString))
+        {
+            await holder.OpenAsync(Ct);
+            await using SqlTransaction transaction = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
+            await using (var f = new SqlCommand(
+                "SET LOCK_TIMEOUT 5000; SELECT COUNT(*) FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;", holder, transaction))
+            {
+                await f.ExecuteScalarAsync(Ct);
+            }
+
+            await using (var k = new SqlCommand(
+                """
+                DECLARE @result int;
+                EXEC @result = sys.sp_getapplock @Resource = @resource, @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 5000;
+                SELECT @result;
+                """,
+                holder,
+                transaction))
+            {
+                k.Parameters.Add(new SqlParameter("@resource", System.Data.SqlDbType.NVarChar, 255) { Value = ledgerLock });
+                ((int)(await k.ExecuteScalarAsync(Ct))!).ShouldBeOneOf([0, 1], "the stalled read holds no K");
+            }
+
+            await transaction.RollbackAsync(Ct);
+        }
+
+        read.IsCompleted.ShouldBeFalse("the protector still blocks the read");
+        opener.Release();
+        (await read.WaitAsync(Long, Ct)).ShouldNotBeNull();
+    }
+
     public static TheoryData<string> FenceFailures => ["another activation", "another database", "a closed gate", "no activation row"];
 
     // #118 follow-up (parent, Ja9p3): a read opens through the units' one open-and-fence path, so every check F makes holds
@@ -994,6 +1042,39 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         await transaction.CommitAsync(Ct);
         (await read.WaitAsync(Long, Ct)).ShouldBeNull("nothing was claimed");
+    }
+
+    // A protector whose first open signals Entered and then blocks the opening thread until Release; later opens do not.
+    private sealed class PausingOpener(IReplayFactProtector inner) : IReplayFactProtector, IDisposable
+    {
+        private readonly ManualResetEventSlim _released = new();
+        private int _opens;
+
+        public ManualResetEventSlim Entered { get; } = new();
+
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => inner.Seal(keyVersion, plaintext, associatedData);
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData)
+        {
+            if (Interlocked.Increment(ref _opens) == 1)
+            {
+                Entered.Set();
+                _released.Wait(TimeSpan.FromMinutes(1));
+            }
+
+            return inner.Open(keyVersion, sealedFacts, associatedData);
+        }
+
+        public void Release() => _released.Set();
+
+        public void Dispose()
+        {
+            _released.Set();
+            _released.Dispose();
+            Entered.Dispose();
+        }
     }
 
     // A protector whose first seal signals Entered and then blocks the sealing thread until Release; later seals do not.
@@ -1513,6 +1594,17 @@ public sealed class LedgerTests(SqlServerContainer sql)
         db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0), (2, 0);");
 
     private static bool Contains(byte[] value, byte[] needle) => value.AsSpan().IndexOf(needle) >= 0;
+
+    // How many placement locks other sessions hold or wait for in this database: any application lock (K, or a unit's
+    // other K-class locks), and any key lock on the activation row (F).
+    private static Task<int> PlacementLocksHeldAsync(TestDatabase db) =>
+        db.ScalarAsync<int>(
+            """
+            SELECT COUNT(*) FROM sys.dm_tran_locks l
+            LEFT JOIN sys.partitions p ON l.[resource_type] = 'KEY' AND p.hobt_id = l.resource_associated_entity_id
+            WHERE l.[resource_database_id] = DB_ID() AND l.[request_session_id] <> @@SPID
+              AND (l.[resource_type] = 'APPLICATION' OR p.[object_id] = OBJECT_ID(N'[unit].[Activation]'));
+            """);
 
     // Waits until some session in this database is blocked on an application lock (K): the observed state, not elapsed time.
     private static async Task WaitForAppLockWaitAsync(TestDatabase db)
