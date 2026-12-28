@@ -36,6 +36,10 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    // The unit scripts from the gate's on, which an upgrade from before the gate applies.
+    private static IEnumerable<string> FromTheGate =>
+        MigrationCatalog.Default.Sets.Single(set => set.Name == "unit").Scripts.Select(script => script.Id).SkipWhile(id => id != GateScript);
+
     // Every production script but the gate's: the database an upgrade to A3.4a starts from.
     private static MigrationCatalog BeforeTheGate => new(
         [
@@ -51,7 +55,7 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         await using TestDatabase db = await BeforeTheGateAsync();
         await OpenActivation.InsertBeforeTheGateAsync(db, Activation, LedgerFixture.KeyId);
 
-        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe(FromTheGate);
 
         (await ActivationAsync(db)).ShouldBe($"{Activation}|Closed|1|7|{LedgerFixture.KeyId}|True");
         (await TransitionsAsync(db)).ShouldBe([$"1|MigrationClose|{Activation}|NULL|NULL"]);
@@ -71,7 +75,7 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
             new SqlParameter("@activation", Activation),
             new SqlParameter("@keyId", LedgerFixture.KeyId));
 
-        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe(FromTheGate);
 
         (await ActivationAsync(db)).ShouldBe($"{Activation}|Closed|0|7|{LedgerFixture.KeyId}|True");
         (await TransitionsAsync(db)).ShouldBeEmpty();
@@ -83,7 +87,7 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
     {
         await using TestDatabase db = await BeforeTheGateAsync();
 
-        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe(FromTheGate);
 
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(0);
         (await TransitionsAsync(db)).ShouldBeEmpty();
