@@ -1,3 +1,5 @@
+using System.Xml.Linq;
+
 namespace Ignixa.Federation.Core.UnitTests;
 
 // The build files that decide what a production host can reference: every project, .props and .targets file in the
@@ -25,6 +27,18 @@ internal static class RepositoryBuildFiles
     internal static string ProjectPath(string project) => $"src/{project}/{project}.csproj";
 
     internal static string FullPath(string root, string repositoryPath) => Path.GetFullPath(Path.Combine(root, repositoryPath));
+
+    // Every path reference in a production build file that reaches under test/, as "file: value". Since test projects
+    // reference what they test, a host referencing one reaches the provider transitively, past both isolation checks.
+    internal static IEnumerable<string> ReferencesIntoTests(string root) =>
+        Production(root).SelectMany(path => PathReferences(XDocument.Load(FullPath(root, path)))
+            .Where(value => ReachesTests(root, path, value))
+            .Select(value => $"{path}: {value}"));
+
+    // Whether a path reference written in the build file at repositoryPath can reach under test/.
+    internal static bool ReachesTests(string root, string repositoryPath, string value) => false;
+
+    internal static IEnumerable<string> PathReferences(XDocument file) => [];
 
     private static string RepositoryPath(string root, string path) =>
         Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/');

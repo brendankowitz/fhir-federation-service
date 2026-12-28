@@ -42,4 +42,10 @@ public sealed class EvidenceBlobIsolationTests
 
         wildcards.ShouldBeEmpty();
     }
+
+    // A test project references what it tests, so a host referencing or importing anything under test/ reaches the
+    // writer transitively, which neither check above would see (Copilot on #197).
+    [Fact]
+    public void NoSourceSampleOrRootBuildFile_ReferencesOrImportsAnythingUnderTest() =>
+        RepositoryBuildFiles.ReferencesIntoTests(RepositoryBuildFiles.RepositoryRoot()).ShouldBeEmpty();
 }

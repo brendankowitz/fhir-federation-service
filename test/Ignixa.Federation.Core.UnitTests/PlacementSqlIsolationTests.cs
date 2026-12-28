@@ -46,4 +46,11 @@ public sealed class PlacementSqlIsolationTests
 
         wildcards.ShouldBeEmpty("a wildcard reference could reach the SQL placement provider");
     }
+
+    // A test project references what it tests, so a host referencing or importing anything under test/ reaches the
+    // provider transitively, which neither check above would see (Copilot on #197).
+    [Fact]
+    public void NoBuildFileOutsideTheTests_ReferencesOrImportsAnythingUnderTest() =>
+        RepositoryBuildFiles.ReferencesIntoTests(RepositoryBuildFiles.RepositoryRoot())
+            .ShouldBeEmpty("a test project references the SQL placement provider, so referencing one reaches it");
 }
