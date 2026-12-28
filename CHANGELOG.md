@@ -233,14 +233,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   once per attempt as the payload of the claim's `ClaimFacts` evidence record, under associated data that excludes the
   record's time and fact strings. `LedgerIntent.Create` takes them, `LedgerReplayFacts` carries `ClaimFactsHash`, and a
   restored `LedgerRecord` exposes them. A claim spends two counted encryptions per body run, appends `ClaimFacts` before
-  `Claimed`, and a read requires the stored ciphertext's hash to match both `Claimed` and the replay facts, or it is 503.
+  `Claimed`, and a read requires the stored payload hash to match both `Claimed` and the replay facts, or it is 503.
   Creates stay refused before any encryption. `ReplayFactSealing` takes a `refillTimeout`: the shared refill's own deadline.
   Every ledger read feeding a replay is `READCOMMITTEDLOCK`, so a claim in flight is waited for (bounded by the command
   timeout, then 503), never read as absent, and every command sets its own timeout, so a connection string's
   `Command Timeout` (`0` included) is never used. The ledger's read connection
   never enlists and is closed before any evidence read. A read requires the Claimed record's admission, fingerprint,
   caller scope, grant digest, interaction kind and target, and the ClaimFacts record's target, to match the replay facts
-  and the row; any difference is 503. A claim cannot yet be rebuilt from sealed evidence alone if SQL is lost (#152).
+  and the row; any difference is 503. Since #152 (below), a claim can be rebuilt from its sealed evidence alone if SQL is lost.
   `SqlMutationLedger` takes an `evidenceTimeout` (default 30 s) bounding each evidence read once the store returns its
   task (`IEvidenceWriter` implementations must return promptly, never block first); an abandoned read is observed. Only
   the caller's cancellation is cancellation, anything else (a protector cancelling itself included) is 503. `ClaimFacts`
@@ -277,6 +277,35 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   bounded evidence-call helper. The catalog now records each create pair it reserves, so the unit's freeze-time match sees
   it; no create claim can be won yet, so a unit with a reservation is refused at that match. A ledger claim in a unit of another key lineage is documented as what it is since #154,
   a foreign unit (`ArgumentException`, not doomed).
+- **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
+  claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
+  `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,
+  public) restores a `Claimed` update or delete claim from the unit's verified manifest and seal and the claim's two
+  records, with no SQL, no I/O and no encryption. It checks the seal and membership, genesis, activation, unit binding
+  and target, `claimFactsHash`, the canonical admission, both record keys (rebuilt from the image, which gives L), both
+  records' common ledger facts and the manifest's lock coverage, then finishes through `LedgerRecord.Restore` at version 0. Any
+  disagreement is a payload-free 503. So is an opener or key protector that cancels its own work during a rebuild, which
+  takes no token: the cancellation is never the caller's, and it leaves no message or inner exception. The claim-facts
+  associated data binds the activation instead of L, because a
+  rebuild cannot know L before opening; the record key fixes L instead. `ClaimFacts.Seal` takes the activation and the
+  replay facts whose image it embeds, and `ClaimFacts.Open` takes the activation and returns the claim facts with the
+  image. The ledger's derivations (`ClaimEvidence`: frame, record keys, chains, `ClaimLocks`) and `ClaimedFactNames`
+  move into Core, where `SqlMutationLedger` uses them. A read also requires the embedded image to match the row's
+  replay facts (`LedgerReplayFacts.IsImageOf`, public). `EvidenceRecord.CanAdopt` never adopts a record, stored or
+  candidate, in either stream, without a nonempty `unitBinding` (`EvidenceRecord.UnitBindingFact`), nor a ledger record
+  that lacks a common ledger fact (fingerprint, caller scope hash, grant digest, interaction kind).
+  **The v1 payload shape changes (no production evidence exists):** `protectedPayload` is an array of segments
+  (`scope`, `keyId`, `keyVersion`, `ciphertext`; addendum 11) instead of a two-member object. This build writes and
+  reads only one `service` segment and refuses a reserved `subject` segment or any other profile as unsupported.
+  `claimFactsHash` is the SHA-256 of the whole canonical payload, not of the ciphertext alone. Each segment's
+  associated data appends its frame (scope, key id, key version, index, count), and so does the SQL copy of the replay
+  facts (no schema change). A claim still spends two counted encryptions, one per segment of each copy (SQL and
+  evidence). The erasure gate (Unapproved by default) and its enforcement belong to the admission and recovery PRs.
+  A SQL container test now proves the acceptance end to end: an update and a delete are claimed and sealed through
+  `SqlMutationLedger`, every row each claim inserted is deleted (the encryption counter it advances and the activation
+  it reads remain), and each rebuilds from the evidence store's bytes and the protector to the same encoded replay
+  facts, claim facts, L, identity keys and locks.
+  See [Claim facts](docs/vnext/write-placement.md#claim-facts).
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
@@ -316,14 +345,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   unchanged. The record's content hash covers the
   ciphertext and key version. The payload is sealed once, before the freeze, and every retry within the attempt
   writes those frozen bytes; resealing requires a new attempt. The `Claimed` record's `claimFactsHash` is the SHA-256
-  of the frozen `ClaimFacts` draft's ciphertext, and the unit checks that equality before the first append. The SQL unit carries the payload the
+  of the frozen `ClaimFacts` draft's canonical payload, and the unit checks that equality before the first append. The SQL unit carries the payload the
   provider registered on its `UnitChange` through `Bind` to the appended record, refusing a draft whose payload differs
   byte for byte, and its read-back of each durable record compares the payload bytes too, never decrypting. In
   addition to every condition of the general adoption rule, `ProtectedPayload.CanAdoptClaimFacts` lets the payload of
   an existing blob adopt after a create-only conflict only when it equals the candidate (the same key version and
-  byte-identical ciphertext) and its ciphertext's SHA-256 matches the expected hash; differing ciphertexts never adopt,
+  byte-identical ciphertext) and the SHA-256 of its canonical payload matches the expected hash; differing ciphertexts never adopt,
   adoption decrypts nothing, and the stored bytes and receipt are kept. The writer takes the expected hash
-  from the candidate it is appending (`record.Payload.ComputeCiphertextHash()`), which equals the frozen `Claimed`
+  from the candidate it is appending (`record.Payload.ComputePayloadHash()`), which equals the frozen `Claimed`
   draft's `claimFactsHash`, so
   a resealed candidate never adopts a frozen blob. A resealed candidate that is created would break the binding to
   `Claimed`, which is why resealing within an attempt is forbidden; replay refuses that mismatch. Evidence format v1

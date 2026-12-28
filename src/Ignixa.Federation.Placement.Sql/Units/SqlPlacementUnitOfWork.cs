@@ -368,7 +368,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
-        // Each Claimed must name the ciphertext of the ClaimFacts record before it. Both come from the provider, so a
+        // Each Claimed must name the payload hash of the ClaimFacts record before it. Both come from the provider, so a
         // disagreement is the unit's fault: 503, nothing appended.
         if (!UnitChanges.ClaimFactsAgree(bound))
         {

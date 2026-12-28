@@ -28,12 +28,15 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </para>
 /// <para>
 /// A ledger <see cref="EvidenceTransitions.ClaimFacts"/> record, and no other, carries one more top-level member,
-/// <c>"protectedPayload": {"keyVersion": n, "ciphertext": "base64"}</c>, written by
-/// <see cref="ProtectedPayload.WriteTo"/>: the two members in that order, the key version as a positive integer and the
-/// ciphertext as padded standard base64 with no escapes. It is never written as null. The record's content hash is the
-/// SHA-256 of its canonical bytes, as for every record, so it covers both the ciphertext and the key version; there is
-/// no separate payload hash in the record. The <see cref="EvidenceTransitions.Claimed"/> record's
-/// <c>claimFactsHash</c> is the SHA-256 of the ciphertext bytes alone (<see cref="ProtectedPayload.ComputeCiphertextHash"/>).
+/// <c>"protectedPayload"</c>, written by <see cref="ProtectedPayload.WriteTo"/>: an array of segments, each
+/// <c>{"scope": s, "keyId": k, "keyVersion": n, "ciphertext": "base64"}</c> with the members in that order, the key
+/// version as a positive integer and the ciphertext as padded standard base64 with no escapes. This build writes and
+/// reads exactly one segment, scope and key ID <c>service</c>; a well-formed payload with any other segment profile is
+/// refused as unsupported, never ignored (addendum 11, T1). It is never written as null. The record's content hash is
+/// the SHA-256 of its canonical bytes, as for every record, so it covers the whole payload; there is no separate payload
+/// hash in the record. The <see cref="EvidenceTransitions.Claimed"/> record's <c>claimFactsHash</c> is the SHA-256 of
+/// the canonical payload bytes (<see cref="ProtectedPayload.ComputePayloadHash"/>), so it binds every segment's
+/// scope, key ID, key version and ciphertext.
 /// </para>
 /// <para>
 /// Version 1 is NOT FROZEN. The owner's pending decision on erasure of protected claim facts (crypto-shredding the
