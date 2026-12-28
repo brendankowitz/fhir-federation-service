@@ -23,10 +23,11 @@ namespace Ignixa.Federation.Core.Placement;
 /// </para>
 /// <para>
 /// The canonical content is a deterministic function of this record (the marker's resource type and id, the lineage's
-/// shard, token and generation, and the nonce) under the marker profile's codec, which adds only constants and the
-/// allowlisted server-managed metadata the digest excludes. A retry rebuilds the content from this record and writes
-/// it only if its digest equals <see cref="ContentDigest"/>; otherwise it refuses, writes nothing and the shard stays
-/// closed. A profile whose content needs any other variable field is not a valid marker profile under this contract.
+/// shard, token and generation, and the nonce) under the marker profile's codec, which adds only constants; the
+/// digest excludes only the allowlisted server-managed metadata the backend adds. A retry rebuilds the content from
+/// this record and writes it only if its digest equals <see cref="ContentDigest"/>; otherwise it refuses, writes
+/// nothing and the shard stays closed. A profile whose content needs any other variable field is not a valid marker
+/// profile under this contract.
 /// </para>
 /// </remarks>
 public sealed record RegisteredMarker
