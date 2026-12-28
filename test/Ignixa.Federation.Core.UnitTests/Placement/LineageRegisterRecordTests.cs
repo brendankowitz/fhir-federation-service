@@ -27,10 +27,10 @@ public sealed class LineageRegisterRecordTests
     }
 
     [Fact]
-    public void Position_StopsAtTheLargestHistoryCount()
+    public void Position_StopsAtMaxSequence()
     {
-        new RegisterPosition(int.MaxValue, Hash(1)).Sequence.ShouldBe(int.MaxValue);
-        Should.Throw<ArgumentOutOfRangeException>(() => new RegisterPosition(int.MaxValue + 1L, Hash(1)));
+        new RegisterPosition(RegisterPosition.MaxSequence, Hash(1)).Sequence.ShouldBe(1_000_000);
+        Should.Throw<ArgumentOutOfRangeException>(() => new RegisterPosition(RegisterPosition.MaxSequence + 1, Hash(1)));
     }
 
     [Fact]
@@ -60,7 +60,8 @@ public sealed class LineageRegisterRecordTests
     [InlineData(3, LineageRecoveryStep.WitnessVerified, 15)]
     [InlineData(3, LineageRecoveryStep.Sealed, 16)]
     [InlineData(3, LineageRecoveryStep.Reopened, 17)]
-    [InlineData(536_870_912, LineageRecoveryStep.Excluded, int.MaxValue)]
+    [InlineData(250_000, LineageRecoveryStep.Excluded, 999_999)]
+    [InlineData(249_999, LineageRecoveryStep.Sealed, 1_000_000)]
     public void Receipt_RequiresRoomForAllPriorRegisterEntries(long generation, LineageRecoveryStep step, long minimumSequence)
     {
         LineageRecovery recovery = AtStep(step, new BackendLineage(East, Token, generation));
@@ -80,13 +81,16 @@ public sealed class LineageRegisterRecordTests
     }
 
     [Theory]
-    [InlineData(int.MaxValue)]
+    [InlineData(250_001)]
+    [InlineData(536_870_913)]
     [InlineData(long.MaxValue)]
     public void Receipt_RefusesAnUnreachableGenerationWithoutOverflow(long generation)
     {
         LineageRecovery closure = LineageRecovery.Close(RecoveryId, new BackendLineage(East, Token, generation), Hash(1));
 
-        Should.Throw<ArgumentException>(() => new RecoveryReceipt(closure, new RegisterPosition(int.MaxValue, Hash(1))));
+        RegisterPosition position = new(RegisterPosition.MaxSequence, Hash(1));
+
+        Should.Throw<ArgumentException>(() => new RecoveryReceipt(closure, position));
     }
 
     [Fact]

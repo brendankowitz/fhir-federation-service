@@ -142,7 +142,7 @@ public sealed class LineageHistoryTests
     [Theory]
     [InlineData(2, 5)]
     [InlineData(3, 9)]
-    [InlineData(536_870_912, int.MaxValue - 2)]
+    [InlineData(250_000, 999_997)]
     public void Reading_RequiresRoomForEveryAdvance(long generation, long minimumSequence)
     {
         Should.Throw<ArgumentException>(() => Reading(minimumSequence - 1, generation));
@@ -150,11 +150,15 @@ public sealed class LineageHistoryTests
     }
 
     [Theory]
-    [InlineData(int.MaxValue)]
+    [InlineData(250_001)]
+    [InlineData(536_870_913)]
     [InlineData(long.MaxValue)]
     public void Reading_RefusesAnUnreachableGenerationWithoutOverflow(long generation)
     {
-        Should.Throw<ArgumentException>(() => Reading(int.MaxValue, generation));
+        BackendLineage lineage = new(East, Token, generation);
+        RegisterPosition position = Position(RegisterPosition.MaxSequence);
+
+        Should.Throw<ArgumentException>(() => new LineageReading(lineage, position));
     }
 
     [Fact]
