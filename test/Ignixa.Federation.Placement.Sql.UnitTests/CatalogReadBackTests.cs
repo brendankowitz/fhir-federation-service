@@ -272,15 +272,15 @@ public sealed class CatalogReadBackTests
     }
 
     [Fact]
-    public void ABatchsText_ReadsEachKindItHolds_LatestCommitted_WithoutRowLock()
+    public void ABatchsText_SeeksEachKindItHolds_LatestCommitted_WithoutRowLock()
     {
         string all = CatalogReadBack.Text(new ReadBatch([KeyId(0)], [KeyId(1), KeyId(2)], [KeyId(3)]));
 
         all.ShouldStartWith("SET ROWCOUNT 0;");
-        all.ShouldContain("(VALUES (@a0)) n([k]) JOIN [placement].[Assignment] a WITH (READCOMMITTEDLOCK)");
-        all.ShouldContain("(VALUES (@i0), (@i1)) n([k]) JOIN [placement].[Identity] i WITH (READCOMMITTEDLOCK)");
-        all.ShouldContain("(VALUES (@p0)) n([k]) JOIN [placement].[CreatePair] p WITH (READCOMMITTEDLOCK)");
-        all.ShouldNotContain("ROWLOCK", Case.Insensitive, "READCOMMITTEDLOCK is the only hint");
+        all.ShouldContain("(VALUES (@a0)) n([k]) JOIN [placement].[Assignment] a WITH (READCOMMITTEDLOCK, FORCESEEK)");
+        all.ShouldContain("(VALUES (@i0), (@i1)) n([k]) JOIN [placement].[Identity] i WITH (READCOMMITTEDLOCK, FORCESEEK)");
+        all.ShouldContain("(VALUES (@p0)) n([k]) JOIN [placement].[CreatePair] p WITH (READCOMMITTEDLOCK, FORCESEEK)");
+        all.ShouldNotContain("ROWLOCK", Case.Insensitive, "READCOMMITTEDLOCK is the only lock hint");
         all.Replace("READCOMMITTEDLOCK", string.Empty, StringComparison.Ordinal).ShouldNotContain("LOCK", Case.Insensitive);
 
         string identitiesOnly = CatalogReadBack.Text(new ReadBatch([], [KeyId(1)], []));
