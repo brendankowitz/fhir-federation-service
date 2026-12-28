@@ -319,7 +319,8 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
-            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
             GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];

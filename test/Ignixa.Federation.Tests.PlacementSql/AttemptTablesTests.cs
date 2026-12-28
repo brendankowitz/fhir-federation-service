@@ -79,8 +79,10 @@ public sealed class AttemptTablesTests(SqlServerContainer sql)
     }
 
     /// <summary>
-    /// The runtime identity holds SELECT and INSERT on the five tables and UPDATE only on the chain head's compare-and-set
-    /// columns. It can do everything the commit sequence does; every other UPDATE and every DELETE is denied.
+    /// The runtime identity holds SELECT on the five tables, INSERT on all but <c>[unit].[Attempt]</c> (an attempt is
+    /// inserted only through <c>[placement].[InsertAttempt]</c>, A3.3c-2a), and UPDATE only on the chain head's
+    /// compare-and-set columns. It can do everything the commit sequence does; a direct attempt insert, every other UPDATE
+    /// and every DELETE is denied.
     /// </summary>
     [Fact]
     public async Task TheRuntimeIdentity_CanDoExactlyTheGrantedDml()
@@ -90,7 +92,8 @@ public sealed class AttemptTablesTests(SqlServerContainer sql)
         await db.ExecuteAsync(
             $"""
             CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';
-            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
             GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
@@ -105,23 +108,25 @@ public sealed class AttemptTablesTests(SqlServerContainer sql)
         await TestDatabase.ExecuteAsync(
             connection,
             """
-            DECLARE @seq bigint;
-            INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
-            VALUES (@a, NEWID(), @key, @hash, 0, NULL);
-            SET @seq = (SELECT [AttemptSeq] FROM [unit].[Attempt] WHERE [AttemptId] = @a);
+            BEGIN TRANSACTION;
+            DECLARE @seq bigint, @first bigint, @activation uniqueidentifier = NEWID();
+            EXEC [placement].[InsertAttempt] @attemptId = @a, @activationId = @activation, @unitBinding = @key, @manifestContentHash = @hash,
+                @catalogCount = 0, @attemptSeq = @seq OUTPUT, @catalogFirst = @first OUTPUT;
             INSERT INTO [unit].[Receipt] VALUES (@a, 0, 1, @key, 1, @hash);
             INSERT INTO [unit].[ChainHead] VALUES (1, @key, 1, @hash, @a);
             INSERT INTO [unit].[PendingMembership] VALUES (1, @key, @seq, @a);
             INSERT INTO [unit].[Seal] VALUES (@a, @hash, @hash);
-            INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
-            VALUES (@b, NEWID(), @key, @hash, 0, NULL);
+            EXEC [placement].[InsertAttempt] @attemptId = @b, @activationId = @activation, @unitBinding = @key, @manifestContentHash = @hash,
+                @catalogCount = 0, @attemptSeq = @seq OUTPUT, @catalogFirst = @first OUTPUT;
             INSERT INTO [unit].[Receipt] VALUES (@b, 0, 1, @key, 2, @hash);
             UPDATE [unit].[ChainHead] SET [Sequence] = 2, [ContentHash] = @hash, [AttemptId] = @b WHERE [Stream] = 1 AND [RecordKey] = @key AND [Sequence] = 1;
+            COMMIT TRANSACTION;
             """,
             new SqlParameter("@a", Attempt), new SqlParameter("@b", second), Key(1), Hash(2));
 
         foreach (string statement in new[]
         {
+            "INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]) VALUES (NEWID(), NEWID(), 0x00, 0x00, 0, NULL);",
             "UPDATE [unit].[ChainHead] SET [RecordKey] = [RecordKey];",
             "UPDATE [unit].[ChainHead] SET [Stream] = 0;",
             "UPDATE [unit].[Attempt] SET [CatalogCount] = 0;",

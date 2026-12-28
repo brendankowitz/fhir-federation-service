@@ -1246,7 +1246,8 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             $"""
             CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';
             GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
-            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
             GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
