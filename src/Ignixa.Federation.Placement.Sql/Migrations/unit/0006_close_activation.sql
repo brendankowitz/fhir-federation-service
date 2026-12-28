@@ -7,7 +7,8 @@
 -- rolls the whole transaction back, and with ANSI_WARNINGS ON whatever the caller's session set. Its first statement
 -- after that check takes exclusive F, a locking read of the singleton row WITH (XLOCK, HOLDLOCK, ROWLOCK): being
 -- serializable it requests RangeX-X, an exclusive lock on the row's key plus its gap, which costs nothing in a one-row
--- table, so it waits for every open unit's shared F, every later unit waits behind it, and it holds the key until COMMIT. It takes no K and no C. The same read keeps every column the close does not set. Then, in order:
+-- table, so it waits for every open unit's shared F, every later unit waits behind it, and it holds the key until
+-- COMMIT. It takes no K and no C. The same read keeps every column the close does not set. Then, in order:
 --   * the database's delayed_durability, read from sys.databases for DB_ID() (visible to every user by metadata
 --     visibility), must be DISABLED or ALLOWED: FORCED, or a setting it cannot read, is refused (51039), before any
 --     retry is resolved and before any write. A forced delayed durability acknowledges a commit before its log is on
