@@ -1449,7 +1449,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
                 {
                     throw new IOException("A stale file handle.");
                 }
-            }).Read();
+            }).Read(new RevocationRecordSink());
 
         reading.Status.ShouldBe(name == "key" ? RevocationRecordStatus.Unavailable : RevocationRecordStatus.Invalid);
         reading.Problem.ShouldNotBeNull().ShouldContain(failing);
@@ -1475,7 +1475,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         string upper = "REVOKED-" + entry.FileName["revoked-".Length..];
         SharedFiles.WriteAllBytes(Path.Combine(directory.Path, upper), entry.Content.ToArray());
 
-        RevocationRecordReading reading = new ContinuationRevocationRecord(new DirectoryInfo(directory.Path)).Read();
+        RevocationRecordReading reading = new ContinuationRevocationRecord(new DirectoryInfo(directory.Path)).Read(new RevocationRecordSink());
 
         reading.Status.ShouldBe(RevocationRecordStatus.Invalid);
         reading.Problem.ShouldNotBeNull().ShouldContain(upper);
@@ -1504,7 +1504,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
                 {
                     throw new IOException("A stale file handle.");
                 }
-            }).Read();
+            }).Read(new RevocationRecordSink());
 
         first.ShouldNotBeNull();
         reading.Status.ShouldBe(RevocationRecordStatus.Unavailable);

@@ -101,6 +101,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private const int MaxOutstandingRecordCalls = 2;
     private int _outstandingRecordCalls;
     private bool _loggedRecordCallCap;
+
+    // Record reads given up on, each with what it has found so far (#176): each check takes in what they found, until the
+    // check after one returned. At most two, as for every record call.
+    private readonly List<(Task Call, RevocationRecordSink Found)> _stuckRecordReads = [];
     private RevocationRecordState _recordState;
 
     // Lag a probe showed in the cycle under way, before it published: a failure later in that cycle must keep it.
@@ -859,7 +863,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private bool ReadRecord(IContinuationRevocationRecord record, out IReadOnlyList<RevocationEntry> missing)
     {
         missing = [];
-        RevocationRecordReading reading = ReadBounded(record);
+        RevocationRecordReading reading = TakeInStuckRecordReads(ReadBounded(record));
         if (reading.Status != RevocationRecordStatus.Read && !string.Equals(reading.Problem, _recordState.Problem, StringComparison.Ordinal))
         {
             LogRecordRefused(_logger, reading.Problem!);
@@ -1010,6 +1014,39 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         PublishToGate();
     }
 
+    /// <summary>
+    /// Takes in what each record read given up on has found so far, this check's included (#176): every name in its listing
+    /// was judged before any file was touched, so a read hung at a file still has every entry its names give. Only refusals
+    /// are added, as for a read that failed: such a read never counts as a clean one, so nothing is written back on its
+    /// strength and it never reconciles the record. Its worst problem counts only when this check's own read didn't read
+    /// clean (a clean read, by a replacement, saw the record as it is now). A read that has returned is taken in once more,
+    /// with everything it found, and then let go.
+    /// </summary>
+    private RevocationRecordReading TakeInStuckRecordReads(RevocationRecordReading reading)
+    {
+        for (int i = _stuckRecordReads.Count - 1; i >= 0; i--)
+        {
+            (Task call, RevocationRecordSink found) = _stuckRecordReads[i];
+
+            // Before the snapshot: a call seen to have returned has put everything it found in the sink.
+            bool returned = call.IsCompleted;
+            RevocationRecordReading partial = found.Snapshot();
+            TakeIn(partial);
+            if (reading.Status != RevocationRecordStatus.Read
+                && ContinuationRevocationRecord.Rank(partial.Status) > ContinuationRevocationRecord.Rank(reading.Status))
+            {
+                reading = reading with { Status = partial.Status, Problem = partial.Problem };
+            }
+
+            if (returned)
+            {
+                _stuckRecordReads.RemoveAt(i);
+            }
+        }
+
+        return reading;
+    }
+
     private static string? DamagedProblem(IReadOnlyList<string> damaged) => damaged switch
     {
         [] => null,
@@ -1051,7 +1088,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 }
             }
 
-            return CallRecord(record.Read, out RevocationRecordReading reading) is { } problem
+            // What the read finds goes into a sink of its own as it goes: one that hangs at a file is given up on but kept,
+            // so this check and each later one take in what it found (every name, judged before any file is touched).
+            var found = new RevocationRecordSink();
+            return CallRecord(() => record.Read(found), out RevocationRecordReading reading, overrun: call => _stuckRecordReads.Add((call, found))) is { } problem
                 ? RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, problem)
                 : reading;
         }
@@ -1067,8 +1107,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// a restart; but never more than two calls are outstanding, the startup check included: past that the record stays
     /// unavailable until one returns or the host restarts.
     /// </summary>
+    /// <param name="call">The call, which touches no state of the cycle's.</param>
+    /// <param name="result">What it returned.</param>
+    /// <param name="timeout">How long to wait, if not the record timeout.</param>
+    /// <param name="overrun">Told, on the cycle's thread, of a call that was started and then given up on.</param>
     /// <returns><see langword="null"/> when the call returned (its exception, if any, propagates); otherwise why not.</returns>
-    private string? CallRecord<T>(Func<T> call, out T result, TimeSpan? timeout = null)
+    private string? CallRecord<T>(Func<T> call, out T result, TimeSpan? timeout = null, Action<Task>? overrun = null)
     {
         result = default!;
         if (_recordCall is { IsCompleted: false })
@@ -1107,6 +1151,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         if (!returned)
         {
+            overrun?.Invoke(task);
             return $"The revocation record ({RevocationsSetting}) didn't answer within {limit.TotalSeconds:0.#} s.";
         }
 

@@ -207,10 +207,10 @@ internal static class KeyRingRig
 
     private sealed class CountedRecord(IContinuationRevocationRecord inner, CheckCounter checks) : IContinuationRevocationRecord
     {
-        public RevocationRecordReading Read()
+        public RevocationRecordReading Read(RevocationRecordSink found)
         {
             checks.Start();
-            return inner.Read();
+            return inner.Read(found);
         }
 
         public void Write(RevocationEntry entry) => inner.Write(entry);
@@ -378,11 +378,11 @@ internal static class KeyRingRig
 
     private sealed class GatedRecord(IContinuationRevocationRecord inner, RecordGate gate) : IContinuationRevocationRecord
     {
-        public RevocationRecordReading Read()
+        public RevocationRecordReading Read(RevocationRecordSink found)
         {
             using (gate.Enter())
             {
-                RevocationRecordReading reading = inner.Read();
+                RevocationRecordReading reading = inner.Read(found);
                 return gate.AfterRead is { } after ? after(reading) : reading;
             }
         }

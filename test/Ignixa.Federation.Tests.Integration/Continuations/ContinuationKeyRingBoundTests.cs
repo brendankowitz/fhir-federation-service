@@ -377,6 +377,75 @@ public sealed class ContinuationKeyRingBoundTests
         }
     }
 
+    // 10. A record read that hangs at the first file it touches, whichever that is: every name in the listing was judged
+    // before any file was, so every entry's key is refused within that check, while the call is still stuck.
+    [Fact]
+    public async Task RecordReadHungAtTheFirstFile_RefusesEveryEntrysKey_WhileStuck()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        Guid[] keys = [.. Enumerable.Range(0, 4).Select(_ => Guid.NewGuid())];
+        foreach (Guid key in keys)
+        {
+            WriteEntry(ring.Record, RevocationEntry.ForKey(key, now));
+        }
+
+        using var hang = new HangOnFirstInspection();
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast, configureServices: hang.Install(ring));
+        await UntilAsync(() => Task.FromResult(hang.Hung), "a record read hangs at a file");
+        await UntilAsync(() => Task.FromResult(keys.All(k => Refuses(replica, k))), "every entry's key is refused", seconds: 15);
+        hang.Released.ShouldBeFalse("the read is still stuck");
+        replica.Services.GetRequiredService<ContinuationKeyGate>().State.Record.Status.ShouldNotBe(RevocationRecordStatus.Read, "a stuck read is never a clean one");
+    }
+
+    // 11. While a record read is stuck, new entries are seen only by a read that can start: the replacement once the stuck
+    // one has been stuck for the ceiling. A peer's entry written meanwhile is refused then.
+    [Fact]
+    public async Task PeersEntryWrittenWhileTheRecordReadIsStuck_IsRefusedOnceTheReplacementReads()
+    {
+        using var ring = new RingDirectory();
+        WriteEntry(ring.Record, RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow));
+        TimeSpan ceiling = TimeSpan.FromSeconds(4);
+        using var hang = new HangOnFirstInspection();
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast with { RecordStuckCeiling = ceiling }, configureServices: hang.Install(ring));
+        await UntilAsync(() => Task.FromResult(hang.Hung), "a record read hangs at a file");
+        var stuck = System.Diagnostics.Stopwatch.StartNew();
+
+        Guid peers = Guid.NewGuid();
+        WriteEntry(ring.Record, RevocationEntry.ForKey(peers, DateTimeOffset.UtcNow));
+        await UntilAsync(() => Task.FromResult(Refuses(replica, peers)), "the peer's entry is refused", seconds: 30);
+        stuck.Elapsed.ShouldBeGreaterThan(ceiling - TimeSpan.FromSeconds(1), "no read could start before the ceiling");
+        hang.Released.ShouldBeFalse("the first read is still stuck; the replacement read it");
+    }
+
+    // 12. A stuck record read that returns late: whatever it found is taken in, including what a damaged entry's content
+    // names besides its name (refused, never recorded), though no other read could have read that content.
+    [Fact]
+    public async Task RecordReadThatReturnsLate_TakesInTheDoubtfulEntriesItsContentNamed()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        Guid named = Guid.NewGuid();
+        Guid inContent = Guid.NewGuid();
+        SharedFiles.WriteAllBytes(Path.Combine(ring.Record.Path, RevocationEntry.ForKey(named, now).FileName), RevocationEntry.ForKey(inContent, now).Content.ToArray());
+
+        // The first read hangs at the file; every later one can't inspect it, so only the late read ever reads its content.
+        using var hang = new HangOnFirstInspection(thenFail: true);
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast, configureServices: hang.Install(ring));
+        await UntilAsync(() => Task.FromResult(hang.Hung), "a record read hangs at the file");
+        await UntilAsync(() => Task.FromResult(Refuses(replica, named)), "the key the entry's name gives is refused while stuck", seconds: 15);
+        Refuses(replica, inContent).ShouldBeFalse("its content isn't read yet");
+
+        hang.Release();
+        await UntilAsync(() => Task.FromResult(Refuses(replica, inContent)), "the key its content names is refused once the read returns", seconds: 15);
+        File.Exists(ring.Record.EntryFor(inContent)).ShouldBeFalse("a key read from a damaged entry's content is never recorded");
+        for (int check = 0; check < 3; check++)
+        {
+            await HealthAfterACheckAsync(replica);
+            Refuses(replica, inContent).ShouldBeTrue("it stays refused");
+        }
+    }
+
     private static Guid KeyOf(string keyFile) => Guid.Parse(Path.GetFileNameWithoutExtension(keyFile)["key-".Length..]);
 
     private static void WriteEntry(RecordDirectory record, RevocationEntry entry) =>
@@ -433,6 +502,41 @@ public sealed class ContinuationKeyRingBoundTests
         {
             guard.IsCancellationRequested.ShouldBeFalse($"timed out waiting until {what}");
             await Task.Delay(50, TestContext.Current.CancellationToken);
+        }
+    }
+
+    // The replica's record, whose first read hangs at the first file it inspects (whichever that is) until released; with
+    // thenFail, every later inspection of any file fails, so no other read ever reads a file's content.
+    private sealed class HangOnFirstInspection(bool thenFail = false) : IDisposable
+    {
+        private readonly ManualResetEventSlim _released = new(initialState: false);
+        private int _hung;
+
+        public bool Hung => Volatile.Read(ref _hung) == 1;
+
+        public bool Released => _released.IsSet;
+
+        public Action<IServiceCollection> Install(RingDirectory ring) => services =>
+            services.AddSingleton<IContinuationRevocationRecord>(new ContinuationRevocationRecord(new DirectoryInfo(ring.Record.Path), Inspecting));
+
+        public void Release() => _released.Set();
+
+        public void Dispose()
+        {
+            _released.Set();
+            _released.Dispose();
+        }
+
+        private void Inspecting(FileSystemInfo file)
+        {
+            if (Interlocked.CompareExchange(ref _hung, 1, 0) == 0)
+            {
+                _released.Wait();
+            }
+            else if (thenFail)
+            {
+                throw new IOException("A stale file handle.");
+            }
         }
     }
 

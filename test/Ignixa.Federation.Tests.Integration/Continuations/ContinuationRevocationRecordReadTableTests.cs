@@ -148,7 +148,7 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
         try
         {
             // The read itself: the status, and every acceptable subject, whatever else the record holds.
-            RevocationRecordReading reading = new ContinuationRevocationRecord(new DirectoryInfo(ring.Record.Path)).Read();
+            RevocationRecordReading reading = new ContinuationRevocationRecord(new DirectoryInfo(ring.Record.Path)).Read(new RevocationRecordSink());
             reading.Status.ShouldBe(status);
             if (kind != "file")
             {
