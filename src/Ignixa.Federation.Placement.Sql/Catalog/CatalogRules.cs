@@ -240,7 +240,7 @@ internal static class CatalogRules
     }
 
     // A row agrees with its own stored key's assignment: the same registered shard and the same epoch.
-    private static void RequireConsistent(CatalogIdentity row, ShardRegistry registry)
+    internal static void RequireConsistent(CatalogIdentity row, ShardRegistry registry)
     {
         Assignment assignment = row.KeyAssignment;
         if (assignment.ShardAlias != row.Record.Identity.ShardAlias

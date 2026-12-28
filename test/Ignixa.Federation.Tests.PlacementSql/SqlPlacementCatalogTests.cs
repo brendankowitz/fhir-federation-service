@@ -238,6 +238,32 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await held.RollbackAsync(Ct);
     }
 
+    // J2: a lookup trusts a row only if it agrees with its own key's assignment, as every locked read does: another shard
+    // or another epoch is a payload-free 503, standalone and in a unit (which it dooms).
+    [Theory]
+    [InlineData("shard", false)]
+    [InlineData("shard", true)]
+    [InlineData("epoch", false)]
+    [InlineData("epoch", true)]
+    public async Task ALookupOfARowThatDisagreesWithItsKeysAssignment_IsAPayloadFree503(string disagreement, bool enlisted)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, disagreement == "shard" ? West : East);
+        await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner, epoch: disagreement == "epoch" ? 2 : 1);
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        if (!enlisted)
+        {
+            (await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.FindIdentityAsync(Target, cancellationToken: Ct))).InnerException.ShouldBeNull();
+            return;
+        }
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(TransitionLocks(Target), Ct);
+        (await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.FindIdentityAsync(Target, unit, Ct))).InnerException.ShouldBeNull();
+        await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+    }
+
     [Fact]
     public async Task ATransitionWhoseRowChangedAfterItsRead_UpdatesNoRow_AndIsADoomAndA503()
     {

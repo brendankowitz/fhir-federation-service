@@ -211,6 +211,9 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     }
 
     /// <inheritdoc/>
+    /// <exception cref="PlacementUnavailableException">
+    /// Also when the row found disagrees with its own key's assignment: another shard or epoch, or an unregistered shard.
+    /// </exception>
     public async Task<IdentityRecord?> FindIdentityAsync(QualifiedIdentity identity, IPlacementUnitOfWork? unit = null, CancellationToken cancellationToken = default)
     {
         SqlPlacementUnitOfWork? owned = unit is null ? null : Own(unit);
@@ -343,7 +346,16 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         string keyed = IdentityKeyed(identity);
         CatalogRead read = await ReadRowsAsync(session, counter: false, key: null, ownerProbe: null, [keyed], head: null, cancellationToken).ConfigureAwait(false);
         await RequireSettledAsync(session, read, [new BarrierKey(PlacementLockClass.Identity, keyed)], cancellationToken).ConfigureAwait(false);
-        return Trust(read).SingleOrDefault(row => row.Record.Identity == identity)?.Record;
+
+        // A found row must agree with its own key's assignment (shard, epoch, registered shard), as every locked read
+        // requires; a create pair is no lookup's concern.
+        CatalogIdentity? row = Trust(read).SingleOrDefault(candidate => candidate.Record.Identity == identity);
+        if (row is not null)
+        {
+            CatalogRules.RequireConsistent(row, _registry);
+        }
+
+        return row?.Record;
     }
 
     private async Task<RoutingSnapshot> SnapshotAsync(Session session, PlacementInput input, Guid activation, CancellationToken cancellationToken)
