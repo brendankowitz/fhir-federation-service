@@ -82,7 +82,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         SqlPlacementUnits units = await UnitsAsync(db);
 
         (await ClaimSealedAsync(units, ledger, fixture.Intent())).ShouldBeTrue();
-        LedgerRecord? record = await ledger.ReadAsync(fixture.LedgerKey, Ct);
+        LedgerRecord? record = await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct);
 
         record.ShouldNotBeNull();
         record.State.Transition.ShouldBe(EvidenceTransitions.Claimed);
@@ -94,7 +94,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         record.Facts.StableCaller.ShouldBe(fixture.StableCaller);
         record.Facts.IdempotencyToken.ShouldBe(fixture.Token);
         record.IdentityKeys.ShouldBe(fixture.Intent().IdentityKeys);
-        (await ledger.ReadAsync(new LedgerFixture("absent").LedgerKey, Ct)).ShouldBeNull();
+        var absent = new LedgerFixture("absent");
+        (await ledger.ReadAsync(absent.StableCaller, absent.Interaction, absent.Token, Ct)).ShouldBeNull();
     }
 
     [Fact]
@@ -112,7 +113,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         (await ClaimSealedAsync(units, ledger, retry)).ShouldBeFalse();
         (await RowsAsync(db)).ShouldBe(before);
-        (await ledger.ReadAsync(fixture.LedgerKey, Ct))!.Binding.AdmissionId.ShouldBe(fixture.AdmissionId);
+        (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct))!.Binding.AdmissionId.ShouldBe(fixture.AdmissionId);
     }
 
     [Fact]
@@ -159,8 +160,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
             },
             key);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(first.LedgerKey, Ct));
-        (await ledger.ReadAsync(second.LedgerKey, Ct)).ShouldNotBeNull();
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(first.StableCaller, first.Interaction, first.Token, Ct));
+        (await ledger.ReadAsync(second.StableCaller, second.Interaction, second.Token, Ct)).ShouldNotBeNull();
     }
 
     // The barrier stores each exact identity as its identity lock's Keyed value, the one persisted index key.
@@ -523,12 +524,12 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var fixture = new LedgerFixture();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
         (await ClaimSealedAsync(await UnitsAsync(db), ledger, fixture.Intent())).ShouldBeTrue();
-        (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+        (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
 
         await db.ExecuteAsync(change);
 
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(rows);
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
     }
 
     // The store rebuilds L and the identity keys with its own federation and key protector before writing anything.
@@ -621,7 +622,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         Task<int> claim = units.RunAsync(ClaimLocks(intent), async (unit, token) =>
         {
             (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
-            replay = Ledger(db.ConnectionString).ReadAsync(fixture.LedgerKey, Ct);
+            replay = Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct);
             await Task.Delay(TimeSpan.FromSeconds(1), token);
             replay.IsCompleted.ShouldBeFalse("the replay waits on the claim in flight");
             if (!commits)
@@ -667,7 +668,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await Should.ThrowAsync<ClaimAbandonedException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
         {
             (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
-            await Should.ThrowAsync<PlacementUnavailableException>(() => impatient.ReadAsync(fixture.LedgerKey, Ct).WaitAsync(Long, Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => impatient.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct).WaitAsync(Long, Ct));
             throw new ClaimAbandonedException();
         }, Ct));
     }
@@ -686,7 +687,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var ledger = new SqlMutationLedger(
             db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence, evidenceTimeout: TimeSpan.FromMilliseconds(500));
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct).WaitAsync(Long, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct).WaitAsync(Long, Ct));
     }
 
     private sealed class ClaimAbandonedException : Exception
@@ -724,7 +725,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             await using var callers = new SqlConnection(enlisting);
             await callers.OpenAsync(Ct);
 
-            (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+            (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
             System.Transactions.Transaction.Current!.TransactionInformation.DistributedIdentifier.ShouldBe(Guid.Empty, "the read never joined the scope");
         }
     }
@@ -741,7 +742,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
         SqlMutationLedger ledger = Ledger(db.ConnectionString, new SelfCancellingOpener(Facts, claimFacts: envelope == "the claim facts"));
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
     }
 
     // #151 (Copilot JaJMm): a read closes its SQL connection before either evidence read, so an evidence store that stalls
@@ -758,7 +759,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var evidence = new SessionProbingEvidence(StoreFor(db.ConnectionString), db.ConnectionString, application);
         var ledger = new SqlMutationLedger(unpooled, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
-        (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+        (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
 
         evidence.Observed.ShouldBe([(0, 0), (0, 0)], "both evidence reads ran with the ledger's connection closed and no lock of it held");
     }
@@ -794,7 +795,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using var holding = new SqlConnection(onePooled);
         await holding.OpenAsync(Ct);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(new LedgerFixture().LedgerKey, Ct).WaitAsync(Long, Ct));
+        var fixture = new LedgerFixture();
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct).WaitAsync(Long, Ct));
     }
 
     // #118 follow-up (Juniper): the claim derives its locks inside the scope that dooms the unit and maps failures, so a key
@@ -949,7 +951,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         string claimed = LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Ledger, frame));
         (await ReceiptKeysInOrderAsync(db)).ShouldBe([claimFacts, claimed]);
 
-        LedgerRecord record = (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+        LedgerRecord record = (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
         record.ClaimFacts.AdmissionId.ShouldBe(fixture.AdmissionId);
         record.ClaimFacts.InteractionKind.ShouldBe(interactionKind);
         record.ClaimFacts.EntryIdentities.ShouldBe(fixture.Identities, ignoreOrder: true);
@@ -972,7 +974,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         (await ClaimSealedAsync(units, ledger, fixture.Intent())).ShouldBeTrue();
 
-        LedgerRecord record = (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+        LedgerRecord record = (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
         record.ClaimFacts.AdmissionId.ShouldBe(fixture.AdmissionId);
         EarlierClaimFactsWrite.Adopted.ShouldBeGreaterThan(0, "the unit's ClaimFacts append adopted the earlier write");
     }
@@ -990,7 +992,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var evidence = new ReplacingEvidence(StoreFor(db.ConnectionString), record => read[record.Transition] = record);
         var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
-        (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+        (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
 
         EvidenceRecord claimFacts = read[EvidenceTransitions.ClaimFacts];
         EvidenceRecord claimed = read[EvidenceTransitions.Claimed];
@@ -1039,10 +1041,10 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
         if (evidence != store)
         {
-            (await Ledger(db.ConnectionString).ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull("the stored evidence itself is intact");
+            (await Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull("the stored evidence itself is intact");
         }
     }
 
@@ -1079,8 +1081,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         });
         var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
-        (await Ledger(db.ConnectionString).ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull("the stored evidence itself is intact");
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
+        (await Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull("the stored evidence itself is intact");
     }
 
     // The pinned target sits in plain columns; it is authenticated with the sealed facts, so changing it is refused.
@@ -1097,7 +1099,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         await db.ExecuteAsync(tamper);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
     }
 
     [Fact]
@@ -1150,7 +1152,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         await PlacementSchema.VerifyAsync(runtime, Ct);
         (await ClaimSealedAsync(await UnitsAsync(db, connectionString: runtime), ledger, fixture.Intent())).ShouldBeTrue();
-        (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+        (await ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct)).ShouldNotBeNull();
         await using var connection = new SqlConnection(runtime);
         await connection.OpenAsync(Ct);
 

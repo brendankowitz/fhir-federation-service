@@ -700,10 +700,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var fixture = new LedgerFixture();
         Guid attempt = await CommitUnsealedAsync(db, units, store, fixture);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => Ledger(db, store).ReadAsync(fixture.LedgerKey, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Ledger(db, store).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
 
         (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.CommittedSealed);
-        LedgerRecord? record = await Ledger(db, store).ReadAsync(fixture.LedgerKey, Ct);
+        LedgerRecord? record = await Ledger(db, store).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct);
         record.ShouldNotBeNull();
         record.Binding.AdmissionId.ShouldBe(fixture.AdmissionId);
     }

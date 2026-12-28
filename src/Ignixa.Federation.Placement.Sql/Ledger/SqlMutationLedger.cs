@@ -450,15 +450,15 @@ internal sealed class SqlMutationLedger : IMutationLedger
     }
 
     /// <inheritdoc/>
-    public async Task<LedgerRecord?> ReadAsync(string ledgerKey, CancellationToken cancellationToken)
+    public async Task<LedgerRecord?> ReadAsync(string stableCaller, string interactionKind, string idempotencyToken, CancellationToken cancellationToken)
     {
-        if (!IsSha256Hex(ledgerKey))
-        {
-            throw new ArgumentException("Must be 64 lowercase hex characters.", nameof(ledgerKey));
-        }
-
+        // The frame from this store's configured federation, never the caller's: L and the frame's ledger lock are derived
+        // from it here, as a claim derives them. An invalid input is the caller's ArgumentException.
+        PlacementFrame frame = PlacementFrame.Ledger(_federation, stableCaller, interactionKind, idempotencyToken);
         try
         {
+            string ledgerKey = _keys.ProtectLedgerLookup(frame);
+
             // Every SQL read first, on a connection that is closed before either evidence read (#151): an evidence store that
             // stalls holds no pooled connection and no SQL lock, so stalled replays cannot exhaust the pool or block writers.
             ClaimRow? row = await ReadRowAsync(ledgerKey, cancellationToken).ConfigureAwait(false);
@@ -689,9 +689,6 @@ internal sealed class SqlMutationLedger : IMutationLedger
 #pragma warning restore CA2100
         return command;
     }
-
-    private static bool IsSha256Hex(string? value) =>
-        value is { Length: 64 } && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
     /// <summary>
     /// Opens a stored row's replay facts, after checking that its identity rows are all its admission's. A row that does
