@@ -1158,6 +1158,104 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         await UntilAsync(() => Task.FromResult(ring.IsRevokedOnTheShare(only)), "the restarted replica revokes the key on the share again");
     }
 
+    // Coordinator ruling: every check whose record read was usable ends with the bounded capture, whatever happened to
+    // the ring. A revocation seen while the record was down is written the moment the record answers, even while the ring
+    // is unmounted, so a later ring restore and restart can't lose it.
+    [Fact]
+    public async Task RevocationSeenWhileTheRecordWasDown_IsRecordedWhenItAnswers_EvenWithTheRingUnmounted()
+    {
+        using var ring = new RingDirectory();
+        Guid old;
+        string underOld;
+        Dictionary<string, byte[]> backup;
+        string hiddenMarker = ring.MarkerPath + ".hidden";
+        using (SearchHost replica = Replica(ring, timing: Fast))
+        {
+            old = KeyOf(ring.KeyFiles.Single());
+            underOld = await FirstNextAsync(replica);
+            Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+            await IssuedUnderAsync(replica, current);
+            backup = ring.KeyFiles.ToDictionary(f => Path.GetFileName(f), File.ReadAllBytes);
+
+            // The record is down; the revocation is seen and refused, but can't be recorded.
+            ring.Record.MakeUnreadable();
+            try
+            {
+                await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
+                ring.Revoke(old);
+                await UntilAsync(async () => await RefusedAsync(replica, underOld), "the replica refuses the revoked key");
+                File.Exists(ring.Record.EntryFor(old)).ShouldBeFalse();
+
+                // The ring goes away before the record comes back.
+                File.Move(ring.MarkerPath, hiddenMarker);
+                await WaitForHealthAsync(replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
+            }
+            finally
+            {
+                ring.Record.Restore();
+            }
+
+            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(old))), "the revocation is recorded while the ring is still unmounted");
+            File.Exists(ring.MarkerPath).ShouldBeFalse("the ring is still unmounted");
+        }
+
+        // The ring comes back restored from before the revocation, and a replica starts on it.
+        foreach (string file in Directory.GetFiles(ring.Path, "*.xml").Where(f => !backup.ContainsKey(Path.GetFileName(f))))
+        {
+            File.Delete(file);
+        }
+
+        foreach ((string name, byte[] content) in backup)
+        {
+            ring.WriteOwnerOnly(name, content);
+        }
+
+        File.Move(hiddenMarker, ring.MarkerPath);
+        ring.IsRevokedOnTheShare(old).ShouldBeFalse();
+        using SearchHost restarted = Replica(ring, timing: Fast);
+        (await restarted.FollowAsync(underOld)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+    }
+
+    // The same with a key found exposed (Linux only: the scan judges file modes): the check stops before the ring's work,
+    // and the capture still runs.
+    [Fact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public async Task RevocationSeenWhileTheRecordWasDown_IsRecordedWhenItAnswers_EvenWithAKeyExposed()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "An exposed key is judged by Linux file modes.");
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        Guid old = KeyOf(ring.KeyFiles.Single());
+        string underOld = await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(replica, current);
+
+        ring.Record.MakeUnreadable();
+        string currentFile = Path.Combine(ring.Path, $"key-{current:D}.xml");
+        try
+        {
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
+            ring.Revoke(old);
+            await UntilAsync(async () => await RefusedAsync(replica, underOld), "the replica refuses the revoked key");
+            File.SetUnixFileMode(currentFile, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead);
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        }
+        finally
+        {
+            ring.Record.Restore();
+        }
+
+        try
+        {
+            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(old))), "the revocation is recorded while a key is exposed");
+            (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy, "the exposed key is still reported");
+        }
+        finally
+        {
+            File.SetUnixFileMode(currentFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
     // Round 4, 1: a power loss can't be simulated here; what can be checked is that an entry is complete under its final
     // name, no temporary file is left, and an existing file (even a damaged one) is never overwritten.
     [Fact]

@@ -363,6 +363,35 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             return;
         }
 
+        // Every check whose record read was usable ends with the bounded capture of everything known but not yet recorded,
+        // whatever happened to the ring (unmounted, an exposed key, a failure, success): a revocation seen while the record
+        // was down is written the moment the record answers, even while the ring is unmounted, so a ring restore and a
+        // restart can't lose it after that. A check that gets that far captures before reporting, so its warnings reach
+        // readiness; the ring's outcome is never changed by the capture.
+        bool captured = false;
+        List<string> Capture()
+        {
+            captured = true;
+            return RecordRevocations(missing);
+        }
+
+        try
+        {
+            CheckRing(Capture);
+        }
+        finally
+        {
+            if (!captured)
+            {
+                _ = RecordRevocations(missing);
+            }
+        }
+    }
+
+    /// <summary>The ring's part of a check: everything after the record read.</summary>
+    /// <param name="capture">Records what is known but unrecorded, once; returns warnings for readiness.</param>
+    private void CheckRing(Func<List<string>> capture)
+    {
         ContinuationKeyRingRepository repository = _services.GetRequiredService<SharedRing>().Repository;
         if (!repository.IsProvisioned)
         {
@@ -386,82 +415,69 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         IDefaultKeyResolver resolver = _services.GetRequiredService<IDefaultKeyResolver>();
         bool writable = CanWrite();
 
-        Need need;
-        IKey? current;
-        string? clock;
-        IReadOnlyCollection<IKey> all;
-        string? noUsableKey = null;
-        bool successorWaiting = false;
+        Need need = Assess(keys, resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all);
+        Observe(all);
+
+        // The revoked set this check published holds the ring's revocations and the record's; this check read both, so the
+        // record is reconciled. The ring's own work comes first (revoking recorded keys on the share, then any key that is
+        // needed), so the record's storage, however slow, never delays it.
+        if (_record is not null)
+        {
+            _reconciled = true;
+            _recordState = _recordState with { ReconciledSinceStart = true };
+        }
+
         var reconciliation = new List<string>();
-        try
+        if (ReRevoke(keys, all, writable, reconciliation))
         {
             need = Assess(keys, resolver, out current, out clock, out all);
             Observe(all);
+        }
 
-            // The revoked set this check published holds the ring's revocations and the record's; this check read both, so
-            // the record is reconciled. The ring's own work comes first (revoking recorded keys on the share, then any key
-            // that is needed), so the record's storage, however slow, never delays it.
-            if (_record is not null)
+        // Every key created while a revoke-all is dated after the clock would be revoked at once, and the next check would
+        // create another: no key, first or successor, is created meanwhile.
+        string? noUsableKey = null;
+        string? futureRevokeAll = need != Need.Nothing && clock is null && FutureRevokeAll(DateTimeOffset.UtcNow) is { } future
+            ? $"A revoke-all in the continuation key ring or its revocation record ({RevocationsSetting}) is dated {future:O}, after this replica's clock ({DateTimeOffset.UtcNow:O}): it revokes every key created before then, so no key is created until it passes. Remove it, or check clock synchronisation."
+            : null;
+        if (futureRevokeAll is not null)
+        {
+            if (need == Need.First)
             {
-                _reconciled = true;
-                _recordState = _recordState with { ReconciledSinceStart = true };
+                noUsableKey = futureRevokeAll;
+            }
+            else
+            {
+                reconciliation.Add(futureRevokeAll);
+            }
+        }
+
+        bool successorWaiting = false;
+        if (futureRevokeAll is null && need != Need.Nothing && clock is null && writable)
+        {
+            switch (TryCreateUnderLock(keys, resolver))
+            {
+                case Created.Busy when need == Need.First:
+                    noUsableKey = "Waiting for another replica to create the first continuation key.";
+                    break;
+                case Created.Busy:
+                    successorWaiting = true;
+                    break;
+                case Created.Unwritable:
+                    writable = false;
+                    break;
             }
 
-            if (ReRevoke(keys, all, writable, reconciliation))
+            if (noUsableKey is null)
             {
                 need = Assess(keys, resolver, out current, out clock, out all);
                 Observe(all);
             }
-
-            // Every key created while a revoke-all is dated after the clock would be revoked at once, and the next check
-            // would create another: no key, first or successor, is created meanwhile.
-            string? futureRevokeAll = need != Need.Nothing && clock is null && FutureRevokeAll(DateTimeOffset.UtcNow) is { } future
-                ? $"A revoke-all in the continuation key ring or its revocation record ({RevocationsSetting}) is dated {future:O}, after this replica's clock ({DateTimeOffset.UtcNow:O}): it revokes every key created before then, so no key is created until it passes. Remove it, or check clock synchronisation."
-                : null;
-            if (futureRevokeAll is not null)
-            {
-                if (need == Need.First)
-                {
-                    noUsableKey = futureRevokeAll;
-                }
-                else
-                {
-                    reconciliation.Add(futureRevokeAll);
-                }
-            }
-
-            if (futureRevokeAll is null && need != Need.Nothing && clock is null && writable)
-            {
-                switch (TryCreateUnderLock(keys, resolver))
-                {
-                    case Created.Busy when need == Need.First:
-                        noUsableKey = "Waiting for another replica to create the first continuation key.";
-                        break;
-                    case Created.Busy:
-                        successorWaiting = true;
-                        break;
-                    case Created.Unwritable:
-                        writable = false;
-                        break;
-                }
-
-                if (noUsableKey is null)
-                {
-                    need = Assess(keys, resolver, out current, out clock, out all);
-                    Observe(all);
-                }
-            }
-        }
-        catch
-        {
-            // The ring's work failed (a key write the share refused, a read that broke): what this check saw revoked is
-            // recorded all the same, within the same budget, and the check then fails as it would have.
-            _ = RecordRevocations(missing);
-            throw;
         }
 
-        // Last of the check's work: the record's writes, under one time budget; what doesn't fit waits for the next check.
-        reconciliation.AddRange(RecordRevocations(missing));
+        // Last of the ring's work, before reporting: the record's writes, under one time budget; what doesn't fit waits for
+        // the next check.
+        reconciliation.AddRange(capture());
         if (noUsableKey is not null)
         {
             NoUsableKey(noUsableKey);
