@@ -200,9 +200,9 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
     public async Task ATransitionKind_IsOneOfA34a(string kind, bool accepted)
     {
         await using TestDatabase db = await MigratedAsync();
-        Task Insert() => db.ExecuteAsync(
-            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 1, @kind, NULL, NEWID(), NULL);",
-            new SqlParameter("@kind", kind));
+
+        // Each row carries the recovery its kind requires, so only the kind CHECK can refuse it.
+        Task Insert() => InsertTransitionAsync(db, kind, withRecovery: kind is not ("MigrationClose" or "Bootstrap"));
 
         if (accepted)
         {
@@ -213,6 +213,41 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
             SqlException error = await Should.ThrowAsync<SqlException>(Insert);
             error.Number.ShouldBe(ConstraintViolation);
             error.Message.ShouldContain("CK_GateTransition_Kind");
+        }
+    }
+
+    // RecoveryId is NULL exactly for MigrationClose and Bootstrap; every other kind is a recovery act. Both directions,
+    // for every A3.4a kind.
+    [Theory]
+    [InlineData("MigrationClose", false, true)]
+    [InlineData("MigrationClose", true, false)]
+    [InlineData("Bootstrap", false, true)]
+    [InlineData("Bootstrap", true, false)]
+    [InlineData("Close", true, true)]
+    [InlineData("Close", false, false)]
+    [InlineData("Rekey", true, true)]
+    [InlineData("Rekey", false, false)]
+    [InlineData("Repin", true, true)]
+    [InlineData("Repin", false, false)]
+    [InlineData("RaiseSealKeyFloor", true, true)]
+    [InlineData("RaiseSealKeyFloor", false, false)]
+    [InlineData("RaiseCatalogCounter", true, true)]
+    [InlineData("RaiseCatalogCounter", false, false)]
+    public async Task ATransitionCarriesARecovery_ExactlyWhenItIsARecoveryAct(string kind, bool withRecovery, bool accepted)
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        if (accepted)
+        {
+            await InsertTransitionAsync(db, kind, withRecovery);
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(1);
+        }
+        else
+        {
+            SqlException error = await Should.ThrowAsync<SqlException>(() => InsertTransitionAsync(db, kind, withRecovery));
+            error.Number.ShouldBe(ConstraintViolation);
+            error.Message.ShouldContain("CK_GateTransition_Recovery");
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(0);
         }
     }
 
@@ -244,6 +279,12 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(Publication));
         await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync("UPDATE [unit].[Publication] SET [Watermark] = -1;"));
     }
+
+    private static Task InsertTransitionAsync(TestDatabase db, string kind, bool withRecovery) =>
+        db.ExecuteAsync(
+            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 1, @kind, @recovery, NEWID(), NULL);",
+            new SqlParameter("@kind", kind),
+            new SqlParameter("@recovery", System.Data.SqlDbType.UniqueIdentifier) { Value = withRecovery ? Guid.NewGuid() : DBNull.Value });
 
     private static async Task RefusedByTheGateCheckAsync(Func<Task> write)
     {
