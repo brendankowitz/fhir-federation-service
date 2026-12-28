@@ -29,6 +29,7 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     /// <inheritdoc />
     public override IReadOnlyCollection<XElement> GetAllElements()
     {
+        t_lastRead = null;
         RequireProvisioned();
 
         // Any file that can't be read fails the whole read, as in the framework: it may hold a revocation.
@@ -39,8 +40,15 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
             elements.Add(XElement.Load(stream));
         }
 
-        return elements.AsReadOnly();
+        IReadOnlyCollection<XElement> read = elements.AsReadOnly();
+        t_lastRead = (this, read);
+        return read;
     }
+
+    // The elements the last read on this thread returned, so the key ring cycle can tell its keys' revocations apart from
+    // the very read Data Protection made its keys from (GetAllKeys reads synchronously, on the caller's thread).
+    [ThreadStatic]
+    private static (ContinuationKeyRingRepository Ring, IReadOnlyCollection<XElement> Elements)? t_lastRead;
 
     /// <inheritdoc />
     public override void StoreElement(XElement element, string friendlyName)
@@ -113,17 +121,21 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     }
 
     /// <summary>
-    /// The ring's revocation elements, which <see cref="IKey"/> doesn't tell apart: the dates of its revoke-alls (Data
-    /// Protection's <c>RevokeAllKeys</c>, a <c>revocation</c> naming key <c>*</c>, which revokes every key created before
-    /// it) and the keys revoked one by one.
+    /// The ring's revocation elements, which <see cref="IKey"/> doesn't tell apart (the dates of its revoke-alls, Data
+    /// Protection's <c>RevokeAllKeys</c>: a <c>revocation</c> naming key <c>*</c>, which revokes every key created before
+    /// it; and the keys revoked one by one), as the last read of this ring on the calling thread returned them, without
+    /// reading the ring again: what the keys that read returned were revoked by.
     /// </summary>
-    /// <exception cref="IOException">The ring can't be read.</exception>
+    /// <returns><see langword="null"/> when this thread's last read of the ring failed, or there was none.</returns>
     /// <exception cref="FormatException">A revocation is malformed.</exception>
-    public RingRevocations Revocations()
+    public RingRevocations? RevocationsOfLastRead() =>
+        t_lastRead is { } last && ReferenceEquals(last.Ring, this) ? RevocationsIn(last.Elements) : null;
+
+    private static RingRevocations RevocationsIn(IEnumerable<XElement> elements)
     {
         var all = new List<DateTimeOffset>();
         var keys = new HashSet<Guid>();
-        foreach (XElement revocation in GetAllElements().Where(e => e.Name.LocalName == "revocation"))
+        foreach (XElement revocation in elements.Where(e => e.Name.LocalName == "revocation"))
         {
             string id = (string?)revocation.Elements().FirstOrDefault(k => k.Name.LocalName == "key")?.Attribute("id")
                 ?? throw new FormatException("A revocation names no key.");

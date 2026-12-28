@@ -386,64 +386,78 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         IDefaultKeyResolver resolver = _services.GetRequiredService<IDefaultKeyResolver>();
         bool writable = CanWrite();
 
-        Need need = Assess(keys, resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all);
-        Observe(all);
-
-        // The revoked set this check published holds the ring's revocations and the record's; this check read both, so the
-        // record is reconciled. The ring's own work comes first (revoking recorded keys on the share, then any key that is
-        // needed), so the record's storage, however slow, never delays it.
+        Need need;
+        IKey? current;
+        string? clock;
+        IReadOnlyCollection<IKey> all;
+        string? noUsableKey = null;
+        bool successorWaiting = false;
         var reconciliation = new List<string>();
-        if (ReRevoke(keys, all, writable, reconciliation))
+        try
         {
             need = Assess(keys, resolver, out current, out clock, out all);
             Observe(all);
-        }
 
-        if (_record is not null)
-        {
-            _reconciled = true;
-            _recordState = _recordState with { ReconciledSinceStart = true };
-        }
-
-        // Every key created while a revoke-all is dated after the clock would be revoked at once, and the next check would
-        // create another: no key, first or successor, is created meanwhile.
-        string? noUsableKey = null;
-        string? futureRevokeAll = need != Need.Nothing && clock is null && FutureRevokeAll(repository, DateTimeOffset.UtcNow) is { } future
-            ? $"A revoke-all in the continuation key ring or its revocation record ({RevocationsSetting}) is dated {future:O}, after this replica's clock ({DateTimeOffset.UtcNow:O}): it revokes every key created before then, so no key is created until it passes. Remove it, or check clock synchronisation."
-            : null;
-        if (futureRevokeAll is not null)
-        {
-            if (need == Need.First)
+            // The revoked set this check published holds the ring's revocations and the record's; this check read both, so
+            // the record is reconciled. The ring's own work comes first (revoking recorded keys on the share, then any key
+            // that is needed), so the record's storage, however slow, never delays it.
+            if (_record is not null)
             {
-                noUsableKey = futureRevokeAll;
-            }
-            else
-            {
-                reconciliation.Add(futureRevokeAll);
-            }
-        }
-
-        bool successorWaiting = false;
-        if (futureRevokeAll is null && need != Need.Nothing && clock is null && writable)
-        {
-            switch (TryCreateUnderLock(keys, resolver))
-            {
-                case Created.Busy when need == Need.First:
-                    noUsableKey = "Waiting for another replica to create the first continuation key.";
-                    break;
-                case Created.Busy:
-                    successorWaiting = true;
-                    break;
-                case Created.Unwritable:
-                    writable = false;
-                    break;
+                _reconciled = true;
+                _recordState = _recordState with { ReconciledSinceStart = true };
             }
 
-            if (noUsableKey is null)
+            if (ReRevoke(keys, all, writable, reconciliation))
             {
                 need = Assess(keys, resolver, out current, out clock, out all);
                 Observe(all);
             }
+
+            // Every key created while a revoke-all is dated after the clock would be revoked at once, and the next check
+            // would create another: no key, first or successor, is created meanwhile.
+            string? futureRevokeAll = need != Need.Nothing && clock is null && FutureRevokeAll(DateTimeOffset.UtcNow) is { } future
+                ? $"A revoke-all in the continuation key ring or its revocation record ({RevocationsSetting}) is dated {future:O}, after this replica's clock ({DateTimeOffset.UtcNow:O}): it revokes every key created before then, so no key is created until it passes. Remove it, or check clock synchronisation."
+                : null;
+            if (futureRevokeAll is not null)
+            {
+                if (need == Need.First)
+                {
+                    noUsableKey = futureRevokeAll;
+                }
+                else
+                {
+                    reconciliation.Add(futureRevokeAll);
+                }
+            }
+
+            if (futureRevokeAll is null && need != Need.Nothing && clock is null && writable)
+            {
+                switch (TryCreateUnderLock(keys, resolver))
+                {
+                    case Created.Busy when need == Need.First:
+                        noUsableKey = "Waiting for another replica to create the first continuation key.";
+                        break;
+                    case Created.Busy:
+                        successorWaiting = true;
+                        break;
+                    case Created.Unwritable:
+                        writable = false;
+                        break;
+                }
+
+                if (noUsableKey is null)
+                {
+                    need = Assess(keys, resolver, out current, out clock, out all);
+                    Observe(all);
+                }
+            }
+        }
+        catch
+        {
+            // The ring's work failed (a key write the share refused, a read that broke): what this check saw revoked is
+            // recorded all the same, within the same budget, and the check then fails as it would have.
+            _ = RecordRevocations(missing);
+            throw;
         }
 
         // Last of the check's work: the record's writes, under one time budget; what doesn't fit waits for the next check.
@@ -608,6 +622,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private void PublishRevoked(IReadOnlyCollection<IKey> all)
     {
         _onlyThisCheck.Clear();
+        _ringRevocations = RevocationsOfTheKeyRead();
         if (_record is null)
         {
             _revoked.Clear();
@@ -621,7 +636,6 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             _created[key.KeyId] = key.CreationDate;
         }
 
-        _ringRevocations = ReadRingRevocations();
         DateTimeOffset latest = DateTimeOffset.UtcNow + MaxClockSkew;
         if (_ringRevocations is { } ring)
         {
@@ -651,14 +665,19 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         PublishToGate();
     }
 
-    /// <summary>The ring's revocation elements, or <see langword="null"/> when they can't be read this check.</summary>
-    private RingRevocations? ReadRingRevocations()
+    /// <summary>
+    /// The ring's revocation elements as the read that just returned the keys saw them: no second read of the share, so
+    /// nothing this check found revoked waits behind one (a hung share), and the keys and their causes come from one
+    /// snapshot (a restore between two reads can't make a revoked key look temporary).
+    /// </summary>
+    /// <returns><see langword="null"/> when they can't be told apart; every revoked key then counts as lasting.</returns>
+    private RingRevocations? RevocationsOfTheKeyRead()
     {
         try
         {
-            return _services.GetRequiredService<SharedRing>().Repository.Revocations();
+            return _services.GetRequiredService<SharedRing>().Repository.RevocationsOfLastRead();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or System.Xml.XmlException)
+        catch (FormatException)
         {
             return null;
         }
@@ -783,8 +802,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private static string? DamagedProblem(IReadOnlyList<string> damaged) => damaged switch
     {
         [] => null,
-        [var one] => $"Revocation record entry {one} (in {RevocationsSetting}) is damaged: it is honoured from its name, and this replica doesn't repair it. Rebuild its content from its name; see the recovery runbook.",
-        _ => $"Revocation record entries {string.Join(", ", damaged.Take(5))}{(damaged.Count > 5 ? ", ..." : string.Empty)} (in {RevocationsSetting}) are damaged: each is honoured from its name, and this replica doesn't repair them. Rebuild their content from their names; see the recovery runbook.",
+        [var one] => $"Revocation record entry {one} (in {RevocationsSetting}) is damaged or can't be read: it is honoured from its name, and this replica doesn't repair it. Rebuild its content from its name, or let this replica read it; see the recovery runbook.",
+        _ => $"Revocation record entries {string.Join(", ", damaged.Take(5))}{(damaged.Count > 5 ? ", ..." : string.Empty)} (in {RevocationsSetting}) are damaged or can't be read: each is honoured from its name, and this replica doesn't repair them. Rebuild their content from their names, or let this replica read them; see the recovery runbook.",
     };
 
     /// <summary>
@@ -1026,9 +1045,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// A revoke-all, in the ring or the record, dated after this replica's clock: it revokes every key created before
     /// then, so a key created now would be revoked at once, and the next check would create another.
     /// </summary>
-    /// <exception cref="IOException">The ring's revocation elements can't be read.</exception>
-    private DateTimeOffset? FutureRevokeAll(ContinuationKeyRingRepository repository, DateTimeOffset now) =>
-        repository.Revocations().RevokeAll.Concat(_known.Values.Select(e => e.Before).OfType<DateTimeOffset>()).Concat(_doubtfulBefore)
+    /// <exception cref="IOException">The ring's revocation elements couldn't be told apart in the latest read of its keys.</exception>
+    private DateTimeOffset? FutureRevokeAll(DateTimeOffset now) =>
+        (_ringRevocations ?? throw new IOException("The continuation key ring's revocation elements can't be read."))
+            .RevokeAll.Concat(_known.Values.Select(e => e.Before).OfType<DateTimeOffset>()).Concat(_doubtfulBefore)
             .Where(d => d > now).Max(d => (DateTimeOffset?)d);
 
     /// <summary>Judges where the record sits at startup; one that can't be judged in time is left to the cycle.</summary>
@@ -1104,7 +1124,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
         // A revoke-all a peer dated after the clock since the first look would revoke the new key at once.
-        if (need != Need.Nothing && FutureRevokeAll(_services.GetRequiredService<SharedRing>().Repository, now) is not null)
+        if (need != Need.Nothing && FutureRevokeAll(now) is not null)
         {
             return Created.Done;
         }

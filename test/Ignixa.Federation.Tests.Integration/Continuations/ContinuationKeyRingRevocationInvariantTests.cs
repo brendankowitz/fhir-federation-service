@@ -101,7 +101,9 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
 
             foreach ((string name, byte[] content) in backup)
             {
-                await File.WriteAllBytesAsync(Path.Combine(ring.Path, name), content, TestContext.Current.CancellationToken);
+                // Owner-only, as the ring wrote them: a key file the event removed comes back as a new file, which a plain
+                // write would leave readable by others on Linux, and the replica would rightly refuse it as exposed.
+                ring.WriteOwnerOnly(name, content);
             }
 
             await NeverAcceptedAsync(first, underOld, "running replica during the outage, after the restore");
@@ -130,8 +132,8 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         }
     }
 
-    // C1: the ring's elements are read after its keys, and may not show what the keys did (a restore between the reads,
-    // or a failed read). A revoked key counts as lasting unless a revoke-all dated beyond the clock explains it.
+    // C1: the revocation file may go right after the key read (a restore). Its cause is told from that read itself, and a
+    // revoked key counts as lasting unless a revoke-all dated beyond the clock explains it.
     [Fact]
     public async Task RevocationGoneBetweenTheKeyReadAndTheElementRead_StaysRefused()
     {
@@ -162,6 +164,54 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         await NeverAcceptedAsync(replica, underOld, "after the revocation file went");
         await Until(() => Task.FromResult(ring.IsRevokedOnTheShare(old)), "the replica revokes the key on the share again");
         (await replica.FollowAsync(underOld)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+    }
+
+    // Copilot on 2f2d22b, 1: a key the check's key read showed revoked is told apart (lasting, or only a mistaken future
+    // revoke-all's) from that same read, never from a second read of the share, which could hang with the revocation not
+    // yet published, or see a different ring. Here the ring changes right after the key read: the key's own revocation is
+    // replaced by a revoke-all dated beyond the clock. The key was revoked for good; removing that revoke-all leaves it
+    // refused, and recorded.
+    [Fact]
+    public async Task RevokedKey_IsJudgedFromTheKeyReadItself_NotFromALaterReadOfTheShare()
+    {
+        using var ring = new RingDirectory();
+        const string Future = "revocation-future.xml";
+        int armed = 0;
+        string[] before = [];
+        Guid old = Guid.Empty;
+        void SwapTheRevocation(IReadOnlyCollection<IKey> keys)
+        {
+            if (keys.Any(k => k.KeyId == old && k.IsRevoked) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                foreach (string file in Directory.GetFiles(ring.Path, "*.xml").Except(before))
+                {
+                    File.Delete(file);
+                }
+
+                ring.WriteOwnerOnly(Future, System.Text.Encoding.UTF8.GetBytes(
+                    $"<revocation version=\"1\"><revocationDate>{System.Xml.XmlConvert.ToString(DateTimeOffset.UtcNow + TimeSpan.FromDays(1))}</revocationDate><key id=\"*\" /><reason>test</reason></revocation>"));
+            }
+        }
+
+        using var open = new ManualResetEventSlim(initialState: true);
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, afterCycleKeys: SwapTheRevocation));
+        old = KeyOf(ring.KeyFiles.Single());
+        string underOld = await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+
+        before = Directory.GetFiles(ring.Path, "*.xml");
+        Volatile.Write(ref armed, 1);
+        ring.Revoke(old);
+        await Until(() => Task.FromResult(Volatile.Read(ref armed) == 0), "a check reads the revoked key, then the ring changes");
+        await Until(async () => await Refused(replica, underOld), "the key the check read as revoked is refused");
+
+        File.Delete(Path.Combine(ring.Path, Future));
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+        await NeverAcceptedAsync(replica, underOld, "after the mistaken revoke-all is removed");
+        (await replica.FollowAsync(underOld)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await Until(() => Task.FromResult(File.Exists(ring.Record.EntryFor(old))), "the revocation is recorded");
     }
 
     // C2: an entry whose name can't be read keeps the gate closed until a complete, clean read of the record; an outage

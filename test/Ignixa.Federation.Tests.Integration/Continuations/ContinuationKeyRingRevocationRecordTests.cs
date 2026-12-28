@@ -1086,6 +1086,78 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         ring.KeyFiles.Length.ShouldBe(1);
     }
 
+    // Copilot on 2f2d22b, 3: an entry whose name reads but whose content can't (access denied, an I/O error on that file)
+    // is damaged like unparseable content: honoured from its name, and the rest of the record still applies.
+    [Fact]
+    public async Task EntryWhoseContentCantBeRead_IsHonouredFromItsName_AndTheRestOfTheRecordApplies()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        Guid first = KeyOf(ring.KeyFiles.Single());
+        string underFirst = await FirstNextAsync(replica);
+        Guid second = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underSecond = await IssuedUnderAsync(replica, second);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+
+        RevocationEntry unreadable = RevocationEntry.ForKey(first, DateTimeOffset.UtcNow);
+        string path = Path.Combine(ring.Record.Path, unreadable.FileName);
+        WriteEntry(ring.Record, unreadable);
+        Action giveBack = DenyReading(path);
+        try
+        {
+            WriteEntry(ring.Record, RevocationEntry.ForKey(second, DateTimeOffset.UtcNow));
+
+            HealthCheckResult health = await WaitForHealthAsync(
+                replica, h => h.Status == HealthStatus.Degraded && h.Description?.Contains(unreadable.FileName, StringComparison.Ordinal) == true);
+            health.Description.ShouldNotBeNull().ShouldContain("honoured from its name");
+            health.Description.ShouldNotContain(ring.Record.Path);
+            await UntilAsync(async () => await RefusedAsync(replica, underFirst), "the key the unreadable entry's name gives is refused");
+            await UntilAsync(async () => await RefusedAsync(replica, underSecond), "the record's other entry is applied");
+            (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+            await replica.WaitForReadinessAsync();
+        }
+        finally
+        {
+            giveBack();
+        }
+    }
+
+    // Copilot on 2f2d22b, 2: a key write the share refuses fails the check, but what the check saw revoked is recorded all
+    // the same; after the ring is restored to before the revocation, a restarted replica still refuses the key.
+    [Fact]
+    public async Task RevocationIsRecorded_WhenTheKeyWriteThatFollowsItFails()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        int failWrites = 0;
+        string underOnly;
+        Guid only;
+        using (SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, failWrites: () => Volatile.Read(ref failWrites) == 1)))
+        {
+            only = KeyOf(ring.KeyFiles.Single());
+            underOnly = await FirstNextAsync(replica);
+            string[] before = Directory.GetFiles(ring.Path, "*.xml");
+
+            // The only key is revoked, so the check needs a new one, and writing it fails every time.
+            Volatile.Write(ref failWrites, 1);
+            ring.Revoke(only);
+            await UntilAsync(() => Task.FromResult(File.Exists(ring.Record.EntryFor(only))), "the revocation is recorded though the key write fails");
+            ring.KeyFiles.Length.ShouldBe(1);
+            (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+
+            // A restore to before the revocation.
+            foreach (string file in Directory.GetFiles(ring.Path, "*.xml").Except(before))
+            {
+                File.Delete(file);
+            }
+        }
+
+        using SearchHost restarted = Replica(ring, timing: Fast);
+        (await restarted.FollowAsync(underOnly)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        await UntilAsync(() => Task.FromResult(ring.IsRevokedOnTheShare(only)), "the restarted replica revokes the key on the share again");
+    }
+
     // Round 4, 1: a power loss can't be simulated here; what can be checked is that an entry is complete under its final
     // name, no temporary file is left, and an existing file (even a damaged one) is never overwritten.
     [Fact]

@@ -107,7 +107,7 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
                 }
 
                 writableByOthers |= !OperatingSystem.IsWindows() && (file.UnixFileMode & WritableByOthers) != 0;
-                RevocationEntry? content = RevocationEntry.ParseContent(File.ReadAllBytes(file.FullName));
+                RevocationEntry? content = ReadContent(file);
                 bool intact = content is not null && string.Equals(content.FileName, file.Name, StringComparison.Ordinal);
                 RevocationEntry entry = intact ? content! : named;
                 RevocationEntry? other = intact ? null : content;
@@ -144,6 +144,21 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return Failed(RevocationRecordStatus.Unavailable, $"The revocation record ({Setting}) can't be read.");
+        }
+    }
+
+    // An entry's name has already been read, and says what it revokes; content that can't be read (access denied, an I/O
+    // error on that file) is damaged like content that can't be parsed, so the entry is honoured from its name and the
+    // rest of the record still applies.
+    private static RevocationEntry? ReadContent(FileInfo file)
+    {
+        try
+        {
+            return RevocationEntry.ParseContent(File.ReadAllBytes(file.FullName));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 

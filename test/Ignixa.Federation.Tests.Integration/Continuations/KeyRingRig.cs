@@ -24,6 +24,44 @@ internal static class KeyRingRig
     /// <summary>A cycle fast enough for a test to watch several passes.</summary>
     public static readonly ContinuationKeyRingTiming Fast = new(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100)) { RecordTimeout = TimeSpan.FromSeconds(2) };
 
+    /// <summary>Takes away this process's right to read a file's content (its name stays listed); returns how to give it back.</summary>
+    public static Action DenyReading(string file)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var info = new FileInfo(file);
+            FileSecurity security = info.GetAccessControl();
+            security.AddAccessRule(ReadingDenied());
+            info.SetAccessControl(security);
+        }
+        else
+        {
+            Assert.SkipWhen(Environment.UserName == "root", "Root ignores file permissions.");
+            File.SetUnixFileMode(file, UnixFileMode.UserWrite);
+        }
+
+        return () => GiveBackReading(file);
+    }
+
+    private static void GiveBackReading(string file)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var info = new FileInfo(file);
+            FileSecurity security = info.GetAccessControl();
+            security.RemoveAccessRule(ReadingDenied());
+            info.SetAccessControl(security);
+        }
+        else
+        {
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static FileSystemAccessRule ReadingDenied() =>
+        new(WindowsIdentity.GetCurrent().User!, FileSystemRights.ReadData, AccessControlType.Deny);
+
     public static SearchHost Replica(
         RingDirectory ring,
         CertificateFile? certificate = null,
@@ -186,11 +224,12 @@ internal static class KeyRingRig
         ManualResetEventSlim? frameworkRefreshesOpen = null,
         Func<bool>? failFrameworkRefreshes = null,
         TimeSpan? frameworkRefreshDelay = null,
-        Action? afterCycleRead = null) => services =>
+        Action? afterCycleRead = null,
+        Action<IReadOnlyCollection<IKey>>? afterCycleKeys = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
         services.AddSingleton<IKeyManager>(sp => new GatedKeyManager(
-            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay, afterCycleRead));
+            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay, afterCycleRead, afterCycleKeys));
     };
 
     /// <summary>
@@ -235,7 +274,8 @@ internal static class KeyRingRig
         ManualResetEventSlim? frameworkRefreshesOpen,
         Func<bool>? failFrameworkRefreshes,
         TimeSpan? frameworkRefreshDelay,
-        Action? afterCycleRead) : IKeyManager
+        Action? afterCycleRead,
+        Action<IReadOnlyCollection<IKey>>? afterCycleKeys) : IKeyManager
     {
         public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate)
         {
@@ -265,9 +305,10 @@ internal static class KeyRingRig
             }
 
             IReadOnlyCollection<IKey> keys = inner.GetAllKeys();
-            if (afterCycleRead is not null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            if ((afterCycleRead is not null || afterCycleKeys is not null) && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
             {
-                afterCycleRead();
+                afterCycleRead?.Invoke();
+                afterCycleKeys?.Invoke(keys);
             }
 
             return keys;
@@ -480,6 +521,17 @@ internal sealed class RingDirectory : TemporaryDirectory
 
     public string[] KeyFiles => Directory.GetFiles(Path, "key-*.xml");
 
+    /// <summary>
+    /// Writes a file into the ring as the ring's own writes create one: owner-only, so on Linux a replica doesn't refuse
+    /// it as exposed (a plain write takes the umask, typically 0644). A file that already exists keeps its mode.
+    /// </summary>
+    public void WriteOwnerOnly(string name, ReadOnlySpan<byte> content)
+    {
+        using FileStream stream = ContinuationKeyRingRepository.CreateOwnerOnly(
+            System.IO.Path.Combine(Path, name), FileMode.Create, FileAccess.Write, FileShare.None);
+        stream.Write(content);
+    }
+
     /// <summary>A separate Data Protection instance over the ring, standing in for another replica or an old backup.</summary>
     public ServiceProvider Writer(X509Certificate2? certificate = null)
     {
@@ -531,8 +583,24 @@ internal sealed class RingDirectory : TemporaryDirectory
         key.Save(file);
     }
 
-    /// <summary>Takes the ring lock in this process, as a peer creating a key would.</summary>
-    public FileStream HoldLock() => new(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    /// <summary>
+    /// Takes the ring lock in this process, as a peer creating a key would. Each check briefly opens the lock file to see
+    /// that it can write (on Windows an exclusive open fails meanwhile), so this waits for it, as a peer would, within a bound.
+    /// </summary>
+    public FileStream HoldLock()
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return new(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException) when (attempt < 100)
+            {
+                Thread.Sleep(20);
+            }
+        }
+    }
 
     public override void Dispose()
     {
