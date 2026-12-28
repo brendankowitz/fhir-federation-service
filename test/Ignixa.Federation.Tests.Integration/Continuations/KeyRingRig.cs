@@ -649,7 +649,10 @@ internal abstract class TemporaryDirectory : IDisposable
             }
         }
 
-        // A replica released by the test may still be finishing a cycle on these files.
+        // A replica released by the test may still be finishing a cycle on these files, and a call it abandoned (a hung read
+        // the test lets go at the end) may still hold one: under load, for seconds. A file in use is waited out for up to
+        // 10 s; any other failure is retried briefly, as before.
+        long started = Stopwatch.GetTimestamp();
         for (int attempt = 1; ; attempt++)
         {
             try
@@ -657,7 +660,7 @@ internal abstract class TemporaryDirectory : IDisposable
                 Info.Delete(recursive: true);
                 return;
             }
-            catch (IOException) when (attempt < 20)
+            catch (IOException ex) when (attempt < 20 || (SharedFiles.InUse(ex) && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(10)))
             {
                 Thread.Sleep(100);
             }
@@ -962,6 +965,9 @@ internal static class SharedFiles
             }
         }
     }
+
+    /// <summary>Whether an I/O failure means another handle holds the file (a sharing or lock violation).</summary>
+    public static bool InUse(IOException ex) => InUse(ex, movingOver: null);
 
     private static bool InUse(Exception ex, string? movingOver) => ex switch
     {

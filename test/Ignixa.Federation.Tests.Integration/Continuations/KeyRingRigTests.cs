@@ -156,4 +156,26 @@ public sealed class KeyRingRigTests
         File.Exists(path).ShouldBeFalse();
         Directory.GetFiles(directory.Path, "*.tmp").ShouldBeEmpty();
         Directory.GetFiles(directory.Path, "revoked-*").ShouldBeEmpty();
+    }
+
+    // #191, under load: a replica's call abandoned at teardown can still hold a ring file for longer than the 2 s the
+    // directory's delete used to wait, failing the test after it passed. The delete rides through a file held for 3 s.
+    [Fact]
+    public async Task TemporaryDirectory_Dispose_RidesThroughAFileHeldForSeconds()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows refuses to delete a file another handle holds.");
+        var ring = new RingDirectory();
+        await using var holder = new FileStream(Path.Combine(ring.Path, "key-held.xml"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        Task release = Task.Run(
+            async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3));
+                await holder.DisposeAsync();
+            },
+            TestContext.Current.CancellationToken);
+
+        ring.Dispose();
+
+        await release;
+        Directory.Exists(ring.Path).ShouldBeFalse();
     }}
