@@ -266,6 +266,8 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         SqlPlacementCatalog catalog = Catalog(units);
 
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(target, sentinel), Ct);
+        ISqlUnitContext context = unit;
+        (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
         Exception? refusal = await Record.ExceptionAsync(() => catalog.ReserveCreateAsync(target, Sid, KeyA, Owner, unit, Ct));
 
         if (expected == "503")
@@ -277,8 +279,9 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             refusal.ShouldBeOfType<PlacementConflictException>().Reason.ShouldBe(Enum.Parse<PlacementRejectReason>(expected));
         }
 
-        (await InUnitCountAsync(unit, "Identity")).ShouldBe(identities);
-        (await InUnitCountAsync(unit, "CreatePair")).ShouldBe(pairs);
+        // The refusal doomed the unit, so count through the transaction captured before it.
+        (await CountInAsync(connection, transaction, "Identity")).ShouldBe(identities);
+        (await CountInAsync(connection, transaction, "CreatePair")).ShouldBe(pairs);
         await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
     }
 
@@ -498,9 +501,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
         // K holds the target and sentinel and their heads, not KeyA's placement lock: R6.1 covers the assignment anyway.
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct);
+        ISqlUnitContext context = unit;
+        (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
         (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct)))
             .PredecessorAttemptId.ShouldBe(attempt);
-        (await InUnitCountAsync(unit, "Identity")).ShouldBe(0);
+        (await CountInAsync(connection, transaction, "Identity")).ShouldBe(0);
         await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
     }
 
@@ -1036,10 +1041,16 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     }
 
     // Counts through the unit's own transaction, so a row it wrote and has not committed is visible.
-    private static async Task<int> InUnitCountAsync(ISqlUnitContext unit, string table)
+    private static Task<int> InUnitCountAsync(ISqlUnitContext unit, string table) => CountInAsync(unit.Connection, unit.Transaction, table);
+
+    // Counts through a unit's connection and transaction captured while it was open. A doomed unit refuses its accessors,
+    // but Doom only marks it: its transaction stays open until dispose, so this still sees whatever a refused call wrote.
+    // Never count after dispose, when everything has rolled back and the count would pass vacuously.
+    private static async Task<int> CountInAsync(SqlConnection connection, SqlTransaction transaction, string table)
     {
+        transaction.Connection.ShouldBeSameAs(connection, "the unit's transaction must still be open, or the count proves nothing");
 #pragma warning disable CA2100 // The table name is one of this class's literals, quoted.
-        await using var count = new SqlCommand($"SELECT COUNT(*) FROM [placement].[{table}];", unit.Connection, unit.Transaction);
+        await using var count = new SqlCommand($"SELECT COUNT(*) FROM [placement].[{table}];", connection, transaction);
 #pragma warning restore CA2100
         return (int)(await count.ExecuteScalarAsync(Ct))!;
     }
