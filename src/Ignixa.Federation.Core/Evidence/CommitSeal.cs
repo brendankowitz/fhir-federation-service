@@ -77,7 +77,8 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
     /// </exception>
     public static CommitSeal? FromCommitted(EvidenceManifest manifest, ManifestReceipt receipt, int catalogCount, long? catalogFirst)
     {
-        _ = ReceiptOf(manifest, receipt);
+        // Checked once; both seals below are built on the verified receipt, so the manifest is hashed once.
+        ManifestReceipt verified = ReceiptOf(manifest, receipt);
         int n = manifest.CatalogMutations.Count;
         if (catalogCount != n)
         {
@@ -86,7 +87,7 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
 
         if (n == 0)
         {
-            return catalogFirst is null ? new CommitSeal(manifest, receipt, VersionRange.Empty(manifest.ActivationId)) : null;
+            return catalogFirst is null ? new CommitSeal(verified, manifest, VersionRange.Empty(manifest.ActivationId)) : null;
         }
 
         // The range's last version must not overflow: Last = First + n - 1.
@@ -95,7 +96,7 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
             return null;
         }
 
-        return new CommitSeal(manifest, receipt, new VersionRange(manifest.ActivationId, first, n));
+        return new CommitSeal(verified, manifest, new VersionRange(manifest.ActivationId, first, n));
     }
 
     /// <summary>Gets the exact manifest name and hash, including the physical attempt.</summary>
