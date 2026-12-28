@@ -677,13 +677,14 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         ["an assignment claim", "an identity transition", "a create reservation", "an effective change with no evidence"];
 
     // A3.3c-2a (parent Q2): no catalog change commits while R2 stands, whatever its kind; each is refused with no SQL row
-    // left and no catalog version consumed. An assignment claim and an identity transition pass the freeze-time match,
-    // append their evidence, insert their attempt with its range allocated (version 1) and are refused by R2 just before
-    // COMMIT: the rollback undoes the attempt, the catalog row and the counter, and the appended records and manifest stay
-    // in the store as orphans, noncanonical because no attempt row refers to them. A create reservation with no create
-    // claim beside it is refused earlier, at the match (no claim in the unit names its pair; a create claim with its
-    // reservation reaches R2, below), and an effective change registered with no evidence by the freeze guard; neither
-    // appends anything.
+    // left and no catalog version consumed. An identity transition passes the freeze-time checks, appends its evidence,
+    // inserts its attempt with its range allocated (version 1) and is refused by R2 just before COMMIT: the rollback undoes
+    // the attempt, the catalog row and the counter, and the appended records and manifest stay in the store as orphans,
+    // noncanonical because no attempt row refers to them. A standalone assignment claim is refused at freeze since
+    // A3.3c-2c-1, by the placement coverage (no pair the unit owes places by its key), before any append and with no range.
+    // A create reservation with no create claim beside it is refused earlier, at the match (no claim in the unit names its
+    // pair; a create claim with its reservation reaches R2, below), and an effective change registered with no evidence by
+    // the freeze guard; none of these appends anything.
     [Theory]
     [MemberData(nameof(CatalogChangeKinds))]
     public async Task ACatalogChange_IsRefused_LeavesNoRow_AndConsumesNoVersion(string kind)
@@ -722,9 +723,10 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
 
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
-            bool reachesR2 = kind is "an assignment claim" or "an identity transition";
+            bool reachesR2 = kind is "an identity transition";
             unit.RefusedAt.ShouldBe(kind switch
             {
+                "an assignment claim" => SqlUnitStage.PlacementCoverage,
                 "a create reservation" => SqlUnitStage.PairMatch,
                 "an effective change with no evidence" => SqlUnitStage.EffectiveChangeWithoutEvidence,
                 _ => SqlUnitStage.CatalogCommitRefusal,
@@ -732,6 +734,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
             unit.CatalogRowsVerified.ShouldBe(true, "every row the unit wrote reads back as recorded");
             unit.AllocatedCatalogFirst.ShouldBe(reachesR2 ? 1L : null, "a unit that reaches R2 allocated version 1 first");
             store.Count(Boundary.Record).ShouldBe(reachesR2 ? unit.Changes.Count : 0, "the orphan records R2 leaves behind");
+            store.Count(Boundary.Manifest).ShouldBe(reachesR2 ? 1 : 0, "a refusal at freeze appends no manifest");
         }
 
         (await CatalogRowsAsync(db)).ShouldBe(before);

@@ -74,11 +74,13 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             (await InUnitCountAsync(unit, "Assignment")).ShouldBe(1);
             (await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct)).Assignments.ShouldBe([claimed]);
 
-            // R2: the commit refuses, payload-free. Since A3.3c-2a it does so just before COMMIT, after the unit appended its
-            // evidence and allocated its range: the rollback leaves no row and the counter unchanged, and the appended
-            // evidence stays in the store as orphans (asserted in CommitSequenceTests.ACatalogChange_IsRefused_...).
+            // A standalone assignment: the commit refuses, payload-free, at freeze (A3.3c-2c-1). No pair the unit owes places
+            // by its key, so the placement coverage refuses it before any append and before the attempt insert allocates a
+            // range: the rollback leaves no row and the counter unchanged (nothing appended is asserted in
+            // CommitSequenceTests.ACatalogChange_IsRefused_...).
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
-            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal);
+            unit.RefusedAt.ShouldBe(SqlUnitStage.PlacementCoverage);
+            unit.AllocatedCatalogFirst.ShouldBeNull("refused at freeze, before the attempt insert");
         }
 
         (await CountAsync(db, "Assignment")).ShouldBe(0);
@@ -1332,13 +1334,13 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             }
 
             // The write succeeded and left the unit usable, and its commit is refused, at a stage that depends on the write:
-            // the claim by R2 just before COMMIT (after its appends and attempt insert), the reservation at the freeze-time
+            // the claim by the placement coverage at freeze (a standalone assignment, nothing appended), the reservation at the freeze-time
             // match (its pair has no create claim; nothing appended), and the transition at the head read (its seeded chain
             // head has no receipt row; nothing appended). The rows and the counter are as the unit found them.
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
             unit.RefusedAt.ShouldBe(write switch
             {
-                "claim" => SqlUnitStage.CatalogCommitRefusal,
+                "claim" => SqlUnitStage.PlacementCoverage,
                 "reserve" => SqlUnitStage.PairMatch,
                 _ => SqlUnitStage.ChainHeadRead,
             });
@@ -1428,8 +1430,9 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         QualifiedIdentity created = new(East, Patient, ResourceId.Parse("p2"));
 
         // Every operation runs, and each mutating unit is refused at a named stage, never by a grant (a denied statement
-        // would fail at an earlier stage): the claim by R2 just before COMMIT, after its appends and its attempt insert
-        // (which these grants allow), the reservation at the freeze-time match, and the transition at the head read, its
+        // would fail at an earlier stage): the claim by the placement coverage at freeze (a standalone assignment; the attempt
+        // insert under these grants is shown by UnitOfWorkTests.TheRuntimeIdentity_OpensAndCommitsUnits_WithTheDocumentedGrants),
+        // the reservation at the freeze-time match, and the transition at the head read, its
         // seeded chain head having no receipt row. Each leaves the rows and the counter as it found them.
         (await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), cancellationToken: Ct)).Identities.ShouldBe([committed]);
         (await catalog.FindIdentityAsync(Target, cancellationToken: Ct)).ShouldBe(committed);
@@ -1438,8 +1441,8 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         {
             await catalog.ClaimAsync(KeyB, East, 0, unit, Ct);
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
-            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "the claim reaches R2 under exactly these grants");
-            unit.AllocatedCatalogFirst.ShouldBe(1L);
+            unit.RefusedAt.ShouldBe(SqlUnitStage.PlacementCoverage, "a standalone assignment, refused at freeze under exactly these grants");
+            unit.AllocatedCatalogFirst.ShouldBeNull();
         }
 
         (await SqlStateAsync(db)).ShouldBe(before);
