@@ -164,6 +164,13 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// </summary>
     internal bool? CreatePairsMatched { get; private set; }
 
+    /// <summary>
+    /// Gets the first catalog version <c>[placement].[InsertAttempt]</c> allocated to this unit's attempt: <see langword="null"/>
+    /// until the attempt is inserted, and for an attempt with no catalog member. A unit refused by the catalog commit refusal
+    /// (R2) after its insert rolls the allocation back, so this tells that refusal apart from one before the insert.
+    /// </summary>
+    internal long? AllocatedCatalogFirst { get; private set; }
+
     /// <summary>Gets what happened to COMMIT; <see cref="SqlUnitCommit.NotSent"/> until <see cref="CommitAsync"/> decides.</summary>
     internal SqlUnitCommit Commit { get; private set; }
 

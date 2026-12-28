@@ -74,7 +74,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             (await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct)).Assignments.ShouldBe([claimed]);
 
             // C1: the catalog version range this change needs is A3.3c's; the commit refuses, payload-free.
-            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
 
         (await CountAsync(db, "Assignment")).ShouldBe(0);
@@ -635,7 +635,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
             retired.ShouldBe(new IdentityRecord(Target, KeyA, 1, IdentityState.Retired, Owner));
             (await catalog.FindIdentityAsync(Target, unit, Ct)).ShouldBe(retired);
-            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
 
         (await catalog.FindIdentityAsync(Target, cancellationToken: Ct)).ShouldBe(expected);
@@ -1184,7 +1184,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             }
 
             // The write succeeded and left the unit usable; C1 refuses its commit.
-            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
     }
 
@@ -1274,7 +1274,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyB), Ct))
         {
             await catalog.ClaimAsync(KeyB, East, 0, unit, Ct);
-            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(created, Sid.For(created)), Ct))
@@ -1286,7 +1286,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(TransitionLocks(Target), Ct))
         {
             await catalog.TransitionAsync(committed, IdentityState.Retired, unit, Ct);
-            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
 
         await using var connection = new SqlConnection(runtime);

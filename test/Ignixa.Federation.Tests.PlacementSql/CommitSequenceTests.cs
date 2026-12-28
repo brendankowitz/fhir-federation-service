@@ -462,27 +462,61 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Record).ShouldBe(0);
     }
 
-    // The other side of the stage: a catalog change with no reserved pair passes the freeze-time match and is then refused
-    // by the catalog commit refusal (Addendum 9 R2), which stays in this slice.
-    [Fact]
-    public async Task ACatalogChangeWithNoReservedPair_PassesTheMatch_AndIsRefusedByR2()
+    public static TheoryData<string> CatalogChangeKinds =>
+        ["an assignment claim", "an identity transition", "a create reservation", "an effective change with no evidence"];
+
+    // A3.3c-2a (parent Q2): no catalog change commits while R2 stands, whatever its kind; each is refused with no SQL row
+    // left and no catalog version consumed. An assignment claim and an identity transition pass the freeze-time match,
+    // append their evidence, insert their attempt with its range allocated (version 1) and are refused by R2 just before
+    // COMMIT: the rollback undoes the attempt, the catalog row and the counter, and the appended records and manifest stay
+    // in the store as orphans, noncanonical because no attempt row refers to them. A create reservation is refused earlier,
+    // at the match (no create claim can be won yet), and an effective change registered with no evidence by the freeze
+    // guard; neither appends anything.
+    [Theory]
+    [MemberData(nameof(CatalogChangeKinds))]
+    public async Task ACatalogChange_IsRefused_LeavesNoRow_AndConsumesNoVersion(string kind)
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
         SqlPlacementUnits units = Units(db, store);
         SqlPlacementCatalog catalog = Catalog(units);
+        var committed = new IdentityRecord(CatalogTarget, CatalogKey, 1, IdentityState.Committed, ReservationOwner.Parse(new string('a', 64)));
+        if (kind == "an identity transition")
+        {
+            await SeedCommittedIdentityAsync(db, committed);
+        }
+
+        (int Attempts, int Assignments, string States) before = await CatalogRowsAsync(db);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct))
         {
-            await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
+            switch (kind)
+            {
+                case "an assignment claim":
+                    await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
+                    break;
+                case "an identity transition":
+                    await catalog.TransitionAsync(committed, IdentityState.Retired, unit, Ct);
+                    break;
+                case "a create reservation":
+                    await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
+                    await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
+                    break;
+                default:
+                    unit.RecordEffectiveChange();
+                    break;
+            }
 
-            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
-            unit.CreatePairsMatched.ShouldBe(true, "no pair to match");
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+            bool reachesR2 = kind is "an assignment claim" or "an identity transition";
+            unit.CreatePairsMatched.ShouldBe(kind != "a create reservation");
+            unit.AllocatedCatalogFirst.ShouldBe(reachesR2 ? 1L : null, "a unit that reaches R2 allocated version 1 first");
+            store.Count(Boundary.Record).ShouldBe(reachesR2 ? unit.Changes.Count : 0, "the orphan records R2 leaves behind");
         }
 
-        (await RowsAsync(db)).ShouldBe(NoRows);
-        store.Count(Boundary.Record).ShouldBe(0);
+        (await CatalogRowsAsync(db)).ShouldBe(before);
+        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(0);
     }
 
     // #161 (Copilot): settlement reads a ledger-only attempt's empty range and later inserts its seal, in one transaction.
@@ -1415,6 +1449,50 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(sentinel))),
         ]);
     }
+
+    // Seeds a committed identity at CatalogTarget, placed by CatalogKey (whose assignment is seeded too), with a canonical
+    // chain head at sequence 1: an attempt row, its receipt and the head, as a committed and sealed reservation left them.
+    private static async Task SeedCommittedIdentityAsync(TestDatabase db, IdentityRecord identity)
+    {
+        PlacementFrame placement = PlacementFrame.Placement(CatalogKey);
+        string placementKeyed = LedgerFixture.Keys.ProtectLock(PlacementLockClass.Placement, placement).Keyed;
+        await db.ExecuteAsync(
+            "INSERT INTO [placement].[Assignment] ([PlacementKeyId], [PlacementKey], [ShardAlias], [PlacementEpoch], [Version]) VALUES (@id, @key, @alias, 1, 1);",
+            new SqlParameter("@id", Convert.FromHexString(placementKeyed)),
+            new SqlParameter("@key", Convert.FromHexString(CatalogKey.Value)),
+            new SqlParameter("@alias", CatalogShard.Value));
+        await db.ExecuteAsync(
+            """
+            INSERT INTO [placement].[Identity] ([IdentityKeyId], [ShardAlias], [ResourceType], [ResourceId], [PlacementKeyId], [PlacementEpoch], [State], [ReservationOwner])
+            VALUES (@keyed, @alias, @type, @id, @key, 1, @state, @owner);
+            """,
+            new SqlParameter("@keyed", Convert.FromHexString(LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity.Identity)).Keyed)),
+            new SqlParameter("@alias", identity.Identity.ShardAlias.Value),
+            new SqlParameter("@type", identity.Identity.Type.Value),
+            new SqlParameter("@id", identity.Identity.Id.Value),
+            new SqlParameter("@key", Convert.FromHexString(placementKeyed)),
+            new SqlParameter("@state", (byte)identity.State),
+            new SqlParameter("@owner", Convert.FromHexString(identity.ReservationOwner.Value)));
+        byte[] recordKey = Convert.FromHexString(
+            LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(identity.Identity))));
+        await db.ExecuteAsync(
+            """
+            INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
+            VALUES (@attempt, @activation, @hash, @hash, 0, NULL);
+            INSERT INTO [unit].[Receipt] ([AttemptId], [Ordinal], [Stream], [RecordKey], [Sequence], [ContentHash]) VALUES (@attempt, 0, 0, @key, 1, @hash);
+            INSERT INTO [unit].[ChainHead] ([Stream], [RecordKey], [Sequence], [ContentHash], [AttemptId]) VALUES (0, @key, 1, @hash, @attempt);
+            """,
+            new SqlParameter("@attempt", Guid.NewGuid()),
+            new SqlParameter("@activation", Activation),
+            new SqlParameter("@key", recordKey),
+            new SqlParameter("@hash", Enumerable.Repeat((byte)0x5a, 32).ToArray()));
+    }
+
+    // The attempt and assignment counts and every identity's state: what a refused catalog unit must leave as it was.
+    private static async Task<(int Attempts, int Assignments, string States)> CatalogRowsAsync(TestDatabase db) =>
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];"),
+         await db.ScalarAsync<int>("SELECT COUNT(*) FROM [placement].[Assignment];"),
+         await db.ScalarAsync<string>("SELECT CONCAT('', STRING_AGG(CONVERT(varchar(3), [State]), ',') WITHIN GROUP (ORDER BY [IdentityKeyId])) FROM [placement].[Identity];"));
 
     private static PlacementLockSet ClaimLocks(LedgerIntent intent)
     {
