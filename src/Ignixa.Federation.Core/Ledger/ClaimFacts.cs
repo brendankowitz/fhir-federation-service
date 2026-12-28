@@ -429,8 +429,10 @@ public sealed class ClaimFacts
         }
     }
 
+    // A list's count is refused above MaxEntries as soon as it is read, before any item is parsed: the constructor refuses
+    // every larger list anyway, so an oversized payload costs nothing to refuse.
     private static uint Count(ReadOnlySpan<byte> field) =>
-        field.Length == sizeof(uint) && BinaryPrimitives.ReadUInt32BigEndian(field) is var count and <= (uint)MaxEntries * 64
+        field.Length == sizeof(uint) && BinaryPrimitives.ReadUInt32BigEndian(field) is var count and <= MaxEntries
             ? count
             : throw new InvalidDataException(Malformed);
 
