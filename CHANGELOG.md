@@ -9,6 +9,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Placement.Sql: bootstrap and close the activation gate (vNext A3.4a-2).** `unit/0005_bootstrap_activation` and
+  `unit/0006_close_activation` add `[unit].[BootstrapActivation]`, which creates the activation row `Closed` at
+  `GateVersion` 1 with the platform incarnation, and `[unit].[CloseActivation]`, which closes the gate under a new
+  recovery by compare-and-set on `GateVersion` and clears the approval. Both take exclusive F first, run only inside the
+  caller's transaction, record a `GateTransition` keyed by a caller-chosen `TransitionId`, and resolve a lost reply only
+  by an exact match of that transition. A recorded `RecoveryId` never closes again. Only the recovery identity holds
+  `EXECUTE` on them; the runtime and the publisher get nothing. Neither opens the gate.
 - **Placement.Sql: the activation gate's schema, closed on upgrade (vNext A3.4a-1).** `unit/0004_activation_gate` adds
   the gate version, the global pins, the seal key floor, the active recovery and phase, the approval and the incarnation
   to `[unit].[Activation]`, and creates the insert-only `[unit].[GateTransition]` history and an empty
