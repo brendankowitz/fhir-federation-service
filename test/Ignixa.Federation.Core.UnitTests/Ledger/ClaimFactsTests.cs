@@ -51,6 +51,18 @@ public sealed class ClaimFactsTests
         facts.IdentityMap[0].ShouldBe(first);
     }
 
+    // #118 follow-up (Copilot Ja9qD): no record of the claim facts prints a value it protects. An expectation's version id
+    // is redacted; an identity map entry prints its identity through QualifiedIdentity's redacted form.
+    [Fact]
+    public void TheClaimFactsRecords_NeverPrintAProtectedValue()
+    {
+        ClaimExpectation.IfMatch(3, "secret-version.7").ToString().ShouldNotContain("secret-version.7");
+        ClaimExpectation.IfMatch(3, "secret-version.7").ToString().ShouldContain("<redacted>");
+        ClaimExpectation.None(3).ToString().ShouldContain("Kind = None");
+        Map(0, 1, "secret-patient-id").ToString().ShouldNotContain("secret-patient-id");
+        Facts(entries: 2).ToString().ShouldNotContain("p0");
+    }
+
     [Fact]
     public void TheFraming_IsStrict()
     {
