@@ -935,6 +935,31 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await RowsAsync(db)).ShouldBe(SealedClaim);
     }
 
+    // 34 (PR #160): the member cap through the real freeze. A unit with one change more than a manifest has members is
+    // refused when it binds its drafts, before the first append: ArgumentException, rolled back, nothing appended. The
+    // changes share one chain, since a lock set cannot hold a head lock for each of that many chains.
+    [Fact]
+    public async Task AUnitWithMoreChangesThanTheMemberCap_IsRefusedAtFreeze_RollsBack_AndAppendsNothing()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        Target target = new LedgerFixture().Target;
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        (long, string)[] records = [.. Enumerable.Range(1, EvidenceManifest.MaxMembers + 1).Select(s => ((long)s, EvidenceTransitions.Dispatched))];
+
+        await Should.ThrowAsync<ArgumentException>(() => AppendSyntheticAsync(units, locks, headLock, target, recordKey, records));
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Writes(Boundary.Record).ShouldBe(0);
+        store.Writes(Boundary.Manifest).ShouldBe(0);
+        store.Writes(Boundary.Seal).ShouldBe(0);
+
+        // Rolled back, not left open: the same locks are free and the chain still starts at genesis.
+        (await AppendSyntheticAsync(units, locks, headLock, target, recordKey, (1, EvidenceTransitions.Dispatched)))
+            .ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+    }
+
     // Commits a winning claim whose own seal write fails: the attempt is committed and pending, and returned.
     private static async Task<Guid> CommitUnsealedAsync(TestDatabase db, SqlPlacementUnits units, DurableEvidenceStore store, LedgerFixture fixture)
     {
