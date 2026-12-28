@@ -484,6 +484,68 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Record).ShouldBe(0);
     }
 
+    // #161 (Copilot): settlement reads a ledger-only attempt's empty range and later inserts its seal, in one transaction.
+    // An advance on that attempt in between must not give it a range under a seal that says it has none. Through the
+    // real settler, paused at its seal append (after its attempt read, before its seal insert): the advance blocks on the
+    // attempt row settlement holds, and once settlement commits its seal the advance is refused as 51004, consuming no
+    // version, and the attempt keeps its empty range.
+    [Fact]
+    public async Task AnAdvanceDuringSettlement_WaitsForIt_ThenIsRefused_AndTheSealedRangeStaysEmpty()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        Guid attempt = await CommitSyntheticAttemptAsync(db, store, n: 0, catalogCount: 0, catalogFirst: null);
+        var atSeal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.BeforeAppend = async boundary =>
+        {
+            if (boundary == Boundary.Seal)
+            {
+                atSeal.TrySetResult();
+                await release.Task;
+            }
+        };
+
+        Task<AttemptOutcome> settling = Units(db, store).Settler.SettleAsync(attempt, Ct);
+        await atSeal.Task.WaitAsync(Long, Ct);
+
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct);
+        await using var advance = new SqlCommand("EXEC [placement].[AdvanceCatalogCounter] @attemptId = @a, @catalogCount = 1;", connection, transaction);
+        advance.Parameters.Add(new SqlParameter("@a", SqlDbType.UniqueIdentifier) { Value = attempt });
+        Task<object?> advancing = advance.ExecuteScalarAsync(Ct);
+        await WaitForAttemptRowLockWaitAsync(db);
+        advancing.IsCompleted.ShouldBeFalse("the advance waits on the attempt row settlement holds");
+
+        release.SetResult();
+        (await settling.WaitAsync(Long, Ct)).ShouldBe(AttemptOutcome.CommittedSealed);
+        (await Should.ThrowAsync<SqlException>(() => advancing.WaitAsync(Long, Ct))).Number.ShouldBe(51004);
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempt))).ShouldBe(1);
+        (await db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM [unit].[Attempt] WHERE [AttemptId] = @a AND [CatalogCount] = 0 AND [CatalogFirst] IS NULL;", new SqlParameter("@a", attempt)))
+            .ShouldBe(1, "the sealed attempt keeps its empty range");
+        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(0);
+    }
+
+    // Waits until some session is blocked on a [unit].[Attempt] row: the observed lock wait, not elapsed time.
+    private static async Task WaitForAttemptRowLockWaitAsync(TestDatabase db)
+    {
+        var waited = Stopwatch.StartNew();
+        while (await db.ScalarAsync<int>(
+            """
+            SELECT COUNT(*) FROM sys.dm_tran_locks l
+            JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+            WHERE l.[resource_type] = 'KEY' AND l.[request_status] IN ('WAIT', 'CONVERT') AND l.[resource_database_id] = DB_ID()
+              AND p.[object_id] = OBJECT_ID(N'[unit].[Attempt]');
+            """) == 0)
+        {
+            waited.Elapsed.ShouldBeLessThan(Long, "a session should be waiting on the attempt row");
+            await Task.Delay(50, Ct);
+        }
+    }
+
     public static TheoryData<string> SpentUnitStates => ["doomed", "disposed"];
 
     // 16b (#154): a claim first asks the unit whether it can run, usability before settlement, outside the scope in which
