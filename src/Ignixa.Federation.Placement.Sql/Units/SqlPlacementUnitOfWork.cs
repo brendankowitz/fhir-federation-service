@@ -105,7 +105,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     // A3.3c-2b: every catalog write the unit made, as the catalog recorded it, read back at freeze.
     private readonly List<CatalogWrite> _catalogWrites = [];
     private State _state = State.Open;
-    private bool _hasEffectiveChange;
+
+    // A3.3c-2c-2: the record key each registered effective change named, or null for one registered with none.
+    private readonly List<string?> _effectiveChanges = [];
     private bool _deadlockVictim;
     private bool _commitStarted;
 
@@ -213,16 +215,29 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
     /// <summary>
     /// Records an effective change a provider sharing this unit makes through it, a catalog row it inserts or changes or
-    /// an identity it reserves, that this slice cannot seal, so <see cref="CommitAsync"/> then refuses the unit. The
-    /// provider records it by the rules of <see cref="RecordChange"/>: after a locked read decides to write and before the
-    /// statement runs, or, for a write that can lose at execution, after its <c>OUTPUT</c> confirms the win.
+    /// an identity it reserves, naming the record key of each placement record it registers for the change
+    /// (<see cref="RecordChange"/>). At freeze the effective changes and the unit's placement drafts must match one to one
+    /// by record key; a change recorded with no key matches nothing. The provider records it by the rules of
+    /// <see cref="RecordChange"/>: after a locked read decides to write and before the statement runs, or, for a write
+    /// that can lose at execution, after its <c>OUTPUT</c> confirms the win.
     /// </summary>
+    /// <param name="recordKeys">The record key of each placement record the change registers.</param>
     /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
-    internal void RecordEffectiveChange()
+    internal void RecordEffectiveChange(params string[] recordKeys)
     {
         _ = Usable();
-        _hasEffectiveChange = true;
+        if (recordKeys.Length == 0)
+        {
+            _effectiveChanges.Add(null);
+        }
+        else
+        {
+            _effectiveChanges.AddRange(recordKeys);
+        }
     }
+
+    /// <summary>Gets the record keys the registered effective changes named, in order; null for a change that named none.</summary>
+    internal IReadOnlyList<string?> EffectiveChanges => _effectiveChanges;
 
     /// <summary>Gets the changes registered so far, in order; a provider builds its drafts from its own.</summary>
     internal IReadOnlyList<UnitChange> Changes => _changes;
@@ -443,7 +458,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
-        if (_hasEffectiveChange && _changes.Count == 0)
+        if (_effectiveChanges.Count != 0 && _changes.Count == 0)
         {
             // A permanent guard, not the catalog commit refusal: an effective change registered without its evidence
             // would otherwise take the no-change commit path below and commit unsealed.
@@ -693,7 +708,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         // attempt row refers to them. A3.3c-2c replaces this check with one by member kind: only what RebuildUnit can
         // rebuild commits (Assigned and Reserved members explained by a winning single create), and transitions and
         // standalone assignments stay refused individually (Addendum 9 R2).
-        if (manifest.CatalogMutations.Count != 0 || _hasEffectiveChange)
+        if (manifest.CatalogMutations.Count != 0 || _effectiveChanges.Count != 0)
         {
             throw new PlacementUnavailableException();
         }

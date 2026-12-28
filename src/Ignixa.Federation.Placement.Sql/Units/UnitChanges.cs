@@ -150,7 +150,61 @@ internal static class UnitChanges
     /// registered with none.
     /// </param>
     /// <returns><see langword="true"/> when the unit may commit.</returns>
-    public static bool CatalogCommitAllowed(IReadOnlyList<EvidenceDraft> bound, IReadOnlyList<string?> effectiveChanges) => true;
+    public static bool CatalogCommitAllowed(IReadOnlyList<EvidenceDraft> bound, IReadOnlyList<string?> effectiveChanges)
+    {
+        ArgumentNullException.ThrowIfNull(bound);
+        ArgumentNullException.ThrowIfNull(effectiveChanges);
+        if (effectiveChanges.Count == 0 && !bound.Any(draft => draft.Stream == EvidenceStream.Placement))
+        {
+            return true;
+        }
+
+        var unmatched = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string? key in effectiveChanges)
+        {
+            if (key is null)
+            {
+                return false;
+            }
+
+            unmatched[key] = unmatched.GetValueOrDefault(key) + 1;
+        }
+
+        foreach (EvidenceDraft draft in bound)
+        {
+            if (draft.Sequence != 1)
+            {
+                return false;
+            }
+
+            if (draft.Stream == EvidenceStream.Placement)
+            {
+                if (draft.Transition is not (EvidenceTransitions.Assigned or EvidenceTransitions.Reserved)
+                    || !unmatched.TryGetValue(draft.RecordKey, out int count))
+                {
+                    return false;
+                }
+
+                if (count == 1)
+                {
+                    unmatched.Remove(draft.RecordKey);
+                }
+                else
+                {
+                    unmatched[draft.RecordKey] = count - 1;
+                }
+            }
+            else if (draft.Stream != EvidenceStream.Ledger
+                || draft.Transition is not (EvidenceTransitions.ClaimFacts or EvidenceTransitions.Claimed)
+                || (draft.Facts.TryGetValue(ClaimedFactNames.InteractionKind, out string? kind)
+                    && string.Equals(kind, AdministeredClaims.CensusKind, StringComparison.Ordinal)))
+            {
+                return false;
+            }
+        }
+
+        return unmatched.Count == 0;
+    }
 
     /// <summary>
     /// Matches <paramref name="drafts"/> one to one, in order, to <paramref name="changes"/> and returns them with their

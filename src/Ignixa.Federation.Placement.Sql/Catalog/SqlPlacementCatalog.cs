@@ -460,9 +460,10 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
         // Decided to write: record first, so no row this claim writes can reach a commit unrecorded.
         var assignment = new Assignment(key, proposedShard, 1, 1);
-        unit.RecordEffectiveChange();
+        GenesisChange assigned = CreateEvidence.Assigned(_keys, key, proposedShard);
+        unit.RecordEffectiveChange(assigned.RecordKey);
         unit.RecordClaimedAssignment(assignment, placementLock.Keyed);
-        unit.RecordChange(Genesis(CreateEvidence.Assigned(_keys, key, proposedShard), headLock));
+        unit.RecordChange(Genesis(assigned, headLock));
         await WriteAsync(
                 session,
                 InsertAssignment,
@@ -520,9 +521,9 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         // Decided to write: record first, so no row this reservation writes can reach a commit unrecorded. The pair is
         // recorded with the change, so the unit's freeze-time match (Addendum 9 R3) sees every pair the unit reserved, and
         // its freeze-time read-back checks that pair's rows under the keyed ids this reservation already holds.
-        unit.RecordEffectiveChange();
-        unit.RecordReservedCreate(reserved, new CreateKeyIds(keyed, targetLock.Keyed, sentinelLock.Keyed));
         (GenesisChange targetGenesis, GenesisChange sentinelGenesis) = CreateEvidence.Reserved(_keys, reserved);
+        unit.RecordEffectiveChange(targetGenesis.RecordKey, sentinelGenesis.RecordKey);
+        unit.RecordReservedCreate(reserved, new CreateKeyIds(keyed, targetLock.Keyed, sentinelLock.Keyed));
         unit.RecordChange(Genesis(targetGenesis, locks.TargetHead));
         unit.RecordChange(Genesis(sentinelGenesis, locks.SentinelHead));
         await WriteAsync(
@@ -564,7 +565,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         // row means the row changed under K, which is inconsistent: a doom and a 503, never a quiet loss.
         string placementKeyed = PlacementKeyed(expected.PlacementKey);
         var written = new IdentityRecord(identity, expected.PlacementKey, expected.PlacementEpoch, next, expected.ReservationOwner);
-        unit.RecordEffectiveChange();
+        unit.RecordEffectiveChange(recordKey);
         unit.RecordIdentityTransition(written, identityLock.Keyed, placementKeyed);
         unit.RecordChange(new UnitChange(
             EvidenceStream.Placement, recordKey, head + 1, transition, new Target(identity.ShardAlias, 1, expected.PlacementEpoch), NoFacts, headLock));

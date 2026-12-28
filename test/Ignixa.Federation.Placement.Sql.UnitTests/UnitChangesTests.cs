@@ -255,7 +255,7 @@ public sealed class UnitChangesTests
             "a Registered genesis" => ([.. CreateDrafts(), Draft(KeyB, 1, EvidenceTransitions.Registered, stream: EvidenceStream.Placement)], [KeyC, KeyD, KeyE, KeyB]),
             "a ledger record after genesis" => ([.. CreateDrafts(), Draft(KeyB, 2, EvidenceTransitions.Dispatched)], [KeyC, KeyD, KeyE]),
             "a ledger genesis that is not a claim" => ([.. CreateDrafts(), Draft(KeyC, 1, EvidenceTransitions.Dispatched)], [KeyC, KeyD, KeyE]),
-            "an Administered" => ([.. CreateDrafts(), Draft(KeyC, 1, EvidenceTransitions.Administered)], [KeyC, KeyD, KeyE]),
+            "an Administered" => ([.. CreateDrafts(), Draft(KeyB, 2, EvidenceTransitions.Administered)], [KeyC, KeyD, KeyE]),
             "a census claim" => (CreateDrafts(new Dictionary<string, string> { [ClaimedFactNames.InteractionKind] = AdministeredClaims.CensusKind }), [KeyC, KeyD, KeyE]),
             "an effective change no draft matches" => (CreateDrafts(), [KeyC, KeyD, KeyE, KeyA]),
             "a keyless effective change" => (CreateDrafts(), [KeyC, KeyD, KeyE, null]),
