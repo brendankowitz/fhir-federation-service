@@ -211,20 +211,25 @@ public sealed class EvidenceRecordCodecTests
         decoded.Payload.ShouldBe(record.Payload);
     }
 
+    // Record-level placement of the payload only; the payload's own text belongs to ProtectedPayload's codec, whose shape
+    // may change before version 1 freezes, so these cases take it from CanonicalBytes rather than spelling it out.
     [Theory]
-    [InlineData("whitespace inside the payload", "{\"keyVersion\":", "{ \"keyVersion\":")]
-    [InlineData("a non-canonical key version", "{\"keyVersion\":1,", "{\"keyVersion\":1.0,")]
-    [InlineData("a zero key version", "{\"keyVersion\":1,", "{\"keyVersion\":0,")]
-    [InlineData("reordered payload members", "{\"keyVersion\":1,\"ciphertext\":\"AQID\"}", "{\"ciphertext\":\"AQID\",\"keyVersion\":1}")]
-    [InlineData("an unknown payload member", "\"AQID\"}", "\"AQID\",\"extra\":1}")]
-    [InlineData("non-canonical base64 padding bits", "\"AQID\"", "\"AQJ=\"")]
-    [InlineData("an escaped ciphertext", "\"AQID\"", "\"AQI\\u0044\"")]
-    [InlineData("a null payload", "{\"keyVersion\":1,\"ciphertext\":\"AQID\"}", "null")]
-    [InlineData("a missing payload", ",\"protectedPayload\":{\"keyVersion\":1,\"ciphertext\":\"AQID\"}", "")]
-    [InlineData("a payload before the facts", ",\"facts\":{},\"protectedPayload\":{\"keyVersion\":1,\"ciphertext\":\"AQID\"}", ",\"protectedPayload\":{\"keyVersion\":1,\"ciphertext\":\"AQID\"},\"facts\":{}")]
-    public void Decode_RefusesAMalformedClaimFactsPayload(string reason, string find, string replace)
+    [InlineData("a null payload")]
+    [InlineData("a missing payload")]
+    [InlineData("a payload before the facts")]
+    public void Decode_RefusesAMisplacedClaimFactsPayload(string reason)
     {
-        string text = Encoding.UTF8.GetString(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3)).Encode());
+        EvidenceRecord record = ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3));
+        string payload = Encoding.UTF8.GetString(record.Payload!.CanonicalBytes());
+        string member = ",\"protectedPayload\":" + payload;
+        (string find, string replace) = reason switch
+        {
+            "a null payload" => (member, ",\"protectedPayload\":null"),
+            "a missing payload" => (member, string.Empty),
+            "a payload before the facts" => (",\"facts\":{}" + member, member + ",\"facts\":{}"),
+            _ => throw new ArgumentOutOfRangeException(nameof(reason)),
+        };
+        string text = Encoding.UTF8.GetString(record.Encode());
         text.ShouldContain(find);
         byte[] bytes = Encoding.UTF8.GetBytes(text.Replace(find, replace, StringComparison.Ordinal));
 
