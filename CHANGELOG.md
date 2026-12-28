@@ -299,7 +299,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   The embedded schema manifest is regenerated for it. A unit's evidence call abandoned at its bound is now observed, so
   a late fault never surfaces as an unobserved task exception; the unit and the ledger's evidence reads share one
   bounded evidence-call helper. The catalog now records each create pair it reserves, so the unit's freeze-time match sees
-  it; no create claim can be won yet, so a unit with a reservation is refused at that match. A ledger claim in a unit of another key lineage is documented as what it is since #154,
+  it; no create claim could be won then, so a unit with a reservation was refused at that match (since #164 a single
+  standalone create can be claimed, and its own pair passes the match). A ledger claim in a unit of another key lineage is documented as what it is since #154,
   a foreign unit (`ArgumentException`, not doomed).
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
@@ -500,9 +501,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   binding's frozen interaction is create, as well as update and delete. The create's claim facts carry its one
   `CreatePair` in the `placements` list added in place to claim facts format v1 (above), so evidence sealed before
   that change does not decode. A transaction, which may create more than one resource, is still refused before any SQL
-  (#170). Nothing with a create commits yet: a unit that does not reserve exactly the pair its claim names is refused
-  at the freeze-time match, and one that does has a catalog change, which the catalog commit refusal still refuses.
-  Both roll back with `503` and leave no rows.
+  (#170). Nothing with a create commits yet. A unit that does not reserve exactly the pair its claim names is refused
+  at the freeze-time match, before anything is appended. One that does has a catalog change: it appends its evidence
+  and inserts its attempt, allocating its catalog range, and the catalog commit refusal then refuses it just before
+  COMMIT, leaving its appended records and manifest as noncanonical orphans. Both roll back with `503`, leave no SQL row
+  and consume no catalog version.
 - **Placement: the facts of transitions after genesis are pinned, contract only (#168).**
   [Write placement](docs/vnext/write-placement.md#replay-facts) pins, as a contract only (not implemented), the
   plaintext facts each placement transition after genesis must carry: `Committed` names its create proof's ledger
