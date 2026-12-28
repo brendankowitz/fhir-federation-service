@@ -61,6 +61,24 @@ public sealed class SqlMutationLedgerTests
         _ = new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence);
     }
 
+    // #151 (Copilot JagkD): an evidence timeout outside the placement timeout bound (above zero, at most ten minutes) is
+    // refused at construction, never when a read first uses it, where TimeSpan.MaxValue would escape as
+    // ArgumentOutOfRangeException instead of the 503.
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(6_000_000_001L)]
+    [InlineData(long.MaxValue)]
+    public void AnEvidenceTimeoutOutsideTheBound_IsRefused(long ticks)
+    {
+        var sealing = new ReplayFactSealing(new NoProtector(), new NoCounter());
+
+        Should.Throw<ArgumentOutOfRangeException>(
+            () => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence, TimeSpan.FromTicks(ticks)))
+            .ParamName.ShouldBe("evidenceTimeout");
+        _ = new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence, PlacementTimeouts.Max);
+    }
+
     private static readonly IEvidenceWriter Evidence = new NoEvidence();
 
     // Construction never touches these.

@@ -424,6 +424,22 @@ public sealed class ReplayFactSealingTests
             () => new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), blockSize));
     }
 
+    // #151 (Copilot Jagjr): a refill timeout outside the placement timeout bound (above zero, at most ten minutes) is refused
+    // at construction, never when a refill first uses it, where TimeSpan.MaxValue would escape as ArgumentOutOfRangeException
+    // instead of the 503.
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(6_000_000_001L)]
+    [InlineData(long.MaxValue)]
+    public void ARefillTimeoutOutsideTheBound_IsRefused(long ticks)
+    {
+        Should.Throw<ArgumentOutOfRangeException>(
+            () => new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), refillTimeout: TimeSpan.FromTicks(ticks)))
+            .ParamName.ShouldBe("refillTimeout");
+        _ = new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), refillTimeout: PlacementTimeouts.Max);
+    }
+
     [Theory]
     [InlineData(ReplayFactSealing.MinBlockSize)]
     [InlineData(ReplayFactSealing.DefaultBlockSize)]
