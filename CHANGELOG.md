@@ -390,6 +390,24 @@ All notable changes to Ignixa Federation are recorded here. The format follows
     them, A `Assigned` geneses): 4 for a standalone create of a new key, none for a unit that owes no pair (#159).
 
   No migration and no grant change; R2 stays.
+- **Placement SQL: a standalone create commits and seals; the per-kind rule replaces R2 (vNext A3.3c-2c-2).**
+  - **The rule.** In the catalog commit refusal's slot, still the last staging rule before COMMIT
+    (`RefusedAt = CatalogCommitRefusal`), `UnitChanges.CatalogCommitAllowed` decides for a unit with a placement member
+    or a registered effective change. Every placement member must be a genesis `Assigned` or `Reserved`, and every
+    ledger member a genesis `ClaimFacts` or `Claimed` of no census claim. The effective changes and the placement
+    members must match one to one by record key. That is what `RebuildUnit` restores, so a standalone create, its
+    claim, the key's assignment (new or existing) and its pair now commit and seal with their catalog range.
+  - **Still refused there.** Transitions and every other member after genesis, census, `Registered`, and any
+    unmatched effective change, each rolled back with no version consumed. Their appended evidence stays as orphans
+    until #168 decides whether the rule moves to freeze.
+  - **Keyed effective changes.** `SqlPlacementUnitOfWork.RecordEffectiveChange` takes the record keys of the placement
+    records each change registers, and the catalog passes them, with no new protector call.
+  - **Freeze.** `ClaimFactsAgree` also refuses two claims naming one `ClaimFacts` payload hash, which `RebuildUnit`
+    refuses.
+  - **Isolation tests.** They compare paths ordinally, and also fail on any build file outside `test/` that references
+    or imports anything under it.
+
+  No migration and no grant change.
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
   `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,

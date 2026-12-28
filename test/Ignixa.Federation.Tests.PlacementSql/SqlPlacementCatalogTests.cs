@@ -21,10 +21,10 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// The A3.3b SQL placement catalog against a real SQL Server: every mutation decided from its locked read before it
 /// writes, a decided loss recording nothing, the effective change recorded before the write and any later failure
 /// dooming the unit (R6.2), the pending-membership barrier on every row a read consumes, inside K or not (R6.1), and C1:
-/// a unit with an effective catalog change never commits until A3.3c allocates its catalog version range.
+/// a unit with an effective catalog change commits only as a standalone create (the per-kind rule, A3.3c-2c-2).
 /// </summary>
 /// <remarks>
-/// C1 refuses every catalog commit, so the rows a test starts from are seeded directly as the database owner. Waits are
+/// The rows a test starts from are seeded directly as the database owner. Waits are
 /// observed through <c>sys.dm_tran_locks</c> and <c>sys.dm_exec_requests</c>, never inferred from elapsed time.
 /// </remarks>
 public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)

@@ -295,8 +295,10 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     /// <para>
     /// <b>The pair row's owner is provisional (R3).</b> <c>[CreatePair].[ExpectedOwner]</c> is
     /// <paramref name="reservationOwner"/> as supplied. The owner a pair expects is derived from the winning
-    /// <c>Claimed</c> binding and checked bijectively at freeze; that check is an A3.3c obligation, and it blocks enabling
-    /// create commits, which C1 refuses until then. Restore and reconciliation rebuild pairs from the frozen sentinel map,
+    /// <c>Claimed</c> binding and checked bijectively at freeze (<c>CreatePairs.MatchAtFreeze</c>, A3.3c-1), before any
+    /// append; a create commits only past that check and the per-kind rule (A3.3c-2c-2), which requires each of the two
+    /// <c>Reserved</c> records to match the effective change this reservation records, by record key. Restore and
+    /// reconciliation rebuild pairs from the frozen sentinel map,
     /// never by grouping identity rows with equal owners.
     /// </para>
     /// </remarks>

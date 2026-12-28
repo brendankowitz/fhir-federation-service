@@ -16,8 +16,8 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 
 // A3.3c-2c-2, tests a to e: a standalone create through every fault boundary a ledger-only claim already crosses (the
 // numbered tests 8, 9 and 10 in CommitSequenceTests.cs), now with its catalog rows and its range. Each runs the create as
-// production would (CreateAsync). Until the per-kind rule replaces R2 every one of them is red: R2 refuses the create
-// before COMMIT, so nothing commits.
+// production would (CreateAsync). Each was red while R2 refused every catalog commit; the per-kind rule that replaced it
+// lets the create commit.
 public sealed partial class CommitSequenceTests
 {
     // a (the create's test 10): the create COMMITs, its seal fails, and the unit is a 503 that is never reported sealed.

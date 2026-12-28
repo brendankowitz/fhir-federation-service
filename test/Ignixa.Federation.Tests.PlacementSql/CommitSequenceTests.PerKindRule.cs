@@ -16,7 +16,7 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 // refuses. Each unit passes every earlier freeze step, appends its evidence and inserts its attempt with its range, and is
 // refused just before COMMIT: every SQL write rolls back, the counter is unchanged, and the appended records and manifest
 // stay in the store as orphans (noncanonical: no attempt row refers to them; under WORM they cannot be removed, #168).
-// R2 refused each of these too, at the same stage; they hold once the rule replaces it.
+// R2 refused each of these too, at the same stage; they held before the rule replaced it and hold after.
 public sealed partial class CommitSequenceTests
 {
     public static TheoryData<IdentityState> CommittedSuccessors => [IdentityState.Retired, IdentityState.Quarantined];
