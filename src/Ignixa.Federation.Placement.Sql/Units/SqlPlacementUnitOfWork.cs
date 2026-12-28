@@ -157,6 +157,13 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
     }
 
+    /// <summary>
+    /// Gets the freeze-time create pair match's result (Addendum 9 R3): <see langword="null"/> until <see cref="CommitAsync"/>
+    /// reaches it, then whether every reserved pair matched a create entry of the unit's winning claims. Both a mismatch and
+    /// the later catalog commit refusal are the same payload-free 503, so this tells which one refused the unit.
+    /// </summary>
+    internal bool? CreatePairsMatched { get; private set; }
+
     /// <summary>Gets what happened to COMMIT; <see cref="SqlUnitCommit.NotSent"/> until <see cref="CommitAsync"/> decides.</summary>
     internal SqlUnitCommit Commit { get; private set; }
 
@@ -317,7 +324,8 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         // At freeze, before any evidence append (Addendum 9 R3): every newly reserved create pair matches exactly one create
         // entry of the claims this unit won, with the owner derived from that claim's ledger key. Anything missing,
         // ambiguous or differing aborts the unit.
-        if (!CreatePairs.MatchAtFreeze(_winningClaims, _reservedCreates))
+        CreatePairsMatched = CreatePairs.MatchAtFreeze(_winningClaims, _reservedCreates);
+        if (!CreatePairsMatched.Value)
         {
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();

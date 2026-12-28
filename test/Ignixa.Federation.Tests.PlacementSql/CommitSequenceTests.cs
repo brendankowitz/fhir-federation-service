@@ -1,5 +1,6 @@
 using System.Data;
 using System.Diagnostics;
+using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Ledger;
@@ -8,6 +9,7 @@ using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Core.UnitTests.Evidence;
 using Ignixa.Federation.Core.UnitTests.Ledger;
 using Ignixa.Federation.Placement.Sql;
+using Ignixa.Federation.Placement.Sql.Catalog;
 using Ignixa.Federation.Placement.Sql.Ledger;
 using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
@@ -414,6 +416,72 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }
 
         (await RowsAsync(db)).ShouldBe(UnsealedClaim);
+    }
+
+    public static TheoryData<string> ReservedPairOwners => ["no claim", "the winning claim's owner", "another claim's owner"];
+
+    // A3.3c-1 (Addendum 9 R3), through the real catalog: a reservation records its pair in the unit before it writes, so
+    // the freeze-time match sees it. The ledger admits only update and delete claims, which bind no sentinel, so no
+    // winning claim in this slice has a create entry for a pair to match: a reserved pair is unmatched whatever its owner,
+    // with no claim, beside a winning update claim whose owner it carries, or beside one with another claim's owner. The
+    // unit is refused at the match (CreatePairsMatched false), before the catalog refusal (R2) is reached. A pair that
+    // matches becomes reachable only once creates can be claimed (#118's catalog slice).
+    [Theory]
+    [MemberData(nameof(ReservedPairOwners))]
+    public async Task AReservationThroughTheCatalog_WithNoCreateClaimToMatch_IsRefusedAtFreeze(string owner)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = IntentFor(fixture, fixture.Identities);
+        ReservationOwner reservationOwner = ReservationOwners.OfLedgerEntry(
+            owner == "another claim's owner" ? new LedgerFixture("2").LedgerKey : fixture.LedgerKey);
+        PlacementLockSet locks = owner == "no claim" ? CatalogLocks() : CatalogLocks().Union(ClaimLocks(intent));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
+        {
+            if (owner != "no claim")
+            {
+                (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
+            }
+
+            await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
+            await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, reservationOwner, unit, Ct);
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            unit.CreatePairsMatched.ShouldBe(false, "the reserved pair has no create entry to match");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Record).ShouldBe(0);
+    }
+
+    // The other side of the stage: a catalog change with no reserved pair passes the freeze-time match and is then refused
+    // by the catalog commit refusal (Addendum 9 R2), which stays in this slice.
+    [Fact]
+    public async Task ACatalogChangeWithNoReservedPair_PassesTheMatch_AndIsRefusedByR2()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct))
+        {
+            await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            unit.CreatePairsMatched.ShouldBe(true, "no pair to match");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Record).ShouldBe(0);
     }
 
     public static TheoryData<string> SpentUnitStates => ["doomed", "disposed"];
@@ -1036,6 +1104,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             new IdentityRecord(targetIdentity, key, 1, IdentityState.Reserved, owner),
             new IdentityRecord(SentinelId.New().For(targetIdentity), key, 1, IdentityState.Reserved, owner));
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
+        bool? matched = null;
 
         Task<int> run = Units(db, store).RunAsync(SyntheticChain().Locks, async (unit, token) =>
         {
@@ -1051,6 +1120,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             finally
             {
                 commit = unit.Commit;
+                matched = unit.CreatePairsMatched;
             }
 
             return 0;
@@ -1060,6 +1130,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         {
             await Should.ThrowAsync<PlacementUnavailableException>(() => run);
             commit.ShouldBe(SqlUnitCommit.RolledBack);
+            matched.ShouldBe(false, "refused at the freeze-time match");
         }
         else
         {
@@ -1149,6 +1220,45 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
     private static PlacementFrame LedgerFrame(LedgerFixture fixture) =>
         PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, LedgerFixture.InteractionKind, fixture.Token);
+
+    // The catalog over the test's units, with the ledger's key protector (one per deployment) and one registered shard,
+    // the fixtures' target shard.
+    private static readonly ShardAlias CatalogShard = ShardAlias.Parse(LedgerFixture.Alias);
+    private static readonly PlacementKey CatalogKey = PlacementKey.CreatePartition(PlacementScope.Parse("reserve"));
+    private static readonly QualifiedIdentity CatalogTarget = new(CatalogShard, ResourceType.Parse("Patient"), ResourceId.Parse("reserved-create"));
+    private static readonly SentinelId CatalogSentinel = SentinelId.New();
+
+    private static readonly ShardRegistry CatalogRegistry = ShardRegistry.Create(
+        [
+            new ShardOptions
+            {
+                Id = "east",
+                Alias = LedgerFixture.Alias,
+                BaseUrl = "https://east.example/fhir",
+                Profile = "MicrosoftFhirServer",
+                Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example" },
+            },
+        ],
+        [new BackendProfile("MicrosoftFhirServer", SupportsPostSearch: true, MaxCount: 1000, NextLinkRedemption.RepostToSearch, null)]);
+
+    private static SqlPlacementCatalog Catalog(SqlPlacementUnits units) => new(units, LedgerFixture.Keys, CatalogRegistry, 1);
+
+    // The catalog claim's and the reservation's locks: CatalogKey's placement lock and assignment chain head, and the
+    // target's and its sentinel's identity locks and chain heads.
+    private static PlacementLockSet CatalogLocks()
+    {
+        QualifiedIdentity sentinel = CatalogSentinel.For(CatalogTarget);
+        PlacementFrame placement = PlacementFrame.Placement(CatalogKey);
+        return PlacementLockSet.Create(
+        [
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Placement, placement),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Assignment, placement)),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(CatalogTarget)),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(sentinel)),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(CatalogTarget))),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(sentinel))),
+        ]);
+    }
 
     private static PlacementLockSet ClaimLocks(LedgerIntent intent)
     {
