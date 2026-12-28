@@ -17,6 +17,7 @@ For the alert rules themselves, see [observability](observability.md#alerts-and-
 | Item | Back up? | Why |
 | --- | --- | --- |
 | The continuation key ring directory (`Federation:KeyRing:Path`), **with its marker** `ignixa-keyring.id` | **Yes** | The only gateway state. A link is redeemable only while a replica holds the key that protected it. Without the marker, a restored directory is never written to. |
+| The revocation record (`Federation:KeyRing:RevocationsPath`) | **Separately from the ring, or not at all** | It keeps keys revoked after the ring is restored from an older backup. A copy restored with the ring, or an older copy restored on its own, loses the revocations made since it was taken. |
 | The private keys of `Federation:KeyRing:Certificate` and every `PreviousCertificates` entry | **Yes** | The key files are encrypted to them. A ring restored without its certificate is a lost ring (drilled). |
 | Gateway configuration (`Federation` settings, shard rows, role grants, and the names of the secrets and environment variables they reference) | **Yes** | Needed to rebuild a replica. The secrets themselves belong to their own store (Key Vault, mounted secrets). |
 | The continuation store (Redis) | **No** | A cache. Losing it costs outstanding cached links only. |
@@ -103,6 +104,7 @@ See [configure the key ring](server-paging.md#configure-the-key-ring) for the se
 **Detection.**
 - Rotation raises no alert. A replica creates the successor 3 days before the current key expires, and every replica issues under it once it becomes current.
 - A lost, unreadable or unprovisioned ring makes the `continuation-keys` check Unhealthy (or Degraded while a loaded key is still valid). `FederationReplicaNotReady` fires with `check="continuation-keys"`.
+- A revocation record (`RevocationsPath`) that a replica hasn't read since it started, or that holds an entry it can't parse, makes the check Unhealthy; one it can't read after that is Degraded. The health description names the record and its setting.
 - Clients start getting 400 `invalid` on `next` links that worked before.
 
 **Impact.**
@@ -112,22 +114,24 @@ See [configure the key ring](server-paging.md#configure-the-key-ring) for the se
 - **Restored ring missing a key.** Links under the missing key are 400. Links under keys it holds still redeem, and new searches work. If the restored keys are still valid, the replica uses them and creates none.
 - **Restored ring holding only an expired key.** The replica creates a new usable key under the ring's lock and is ready, and new searches work. Links under the expired key **still redeem** while their own continuation deadline holds: Data Protection decrypts with expired keys, and only revocation or removal stops them.
 - **Restored ring without its certificate.** Every key is undecryptable, so this is a lost ring: all outstanding links are 400 and a new key is created. That replica took 5–6 s to become ready, against under 0.5 s for the others.
-- **Restored from a backup taken before a revocation.** The backup **reinstates the revoked key**, and its links redeem again on the restored replica. This is today's behaviour, not the intended one: [#134](https://github.com/brendankowitz/fhir-federation-service/issues/134) adds a revocation record kept outside the backups, reconciled before a replica is ready.
+- **Restored from a backup taken before a revocation.** With a [revocation record](server-paging.md#keep-a-revocation-record-outside-the-ring) kept outside the ring's backups, the revoked key **stays refused**: every running replica refuses it throughout, a replica that starts on the restored ring refuses it from its first check, and a replica revokes it on the share again. A replica that hasn't read the record since it started isn't ready until it has. The record can't catch a revocation made and rolled back by the restore before any replica's next check (about 60 s), or, for a replica that can't read the record at the time, before that replica's next check. **Without a record** (no `RevocationsPath`), the backup reinstates the revoked key and its links redeem again on the restored replica.
 
 **Operator's steps.**
 1. **Compromise.** Follow the [compromise procedure](server-paging.md#configure-the-key-ring): a new directory and a new certificate, then restart every replica.
 2. **Revoking one key.** Revoke it on the share (Data Protection's `IKeyManager.RevokeKey`, as a peer would). Every replica refuses its links within one check. Keys are never deleted.
 3. **Restoring from backup.**
-   1. Restore the directory **with its marker**.
+   1. Restore the directory **with its marker**. Leave the revocation record as it is: don't restore it with the ring.
    2. Supply the certificate, and any `PreviousCertificates`, the keys were encrypted to.
-   3. **Repeat every revocation made since the backup was taken.**
+   3. **Repeat every revocation made since the backup was taken.** The record covers every revocation a replica saw, but not one made and rolled back before any replica's next check.
    4. Start replicas. If the restored keys are all expired, revoked or undecryptable, one replica creates a new key under the lock and the others take it.
 4. **No backup.** Provision a new directory and its marker, and start the replicas. Tell clients to restart their searches.
+5. **Removing a mistaken revocation record entry.** Running replicas write a deleted entry back, which is the safe direction. To remove one: stop every replica, delete the entry file (`revoked-<key id>.json` or `revoked-before-<ticks>.json`), then start them. If the key was also revoked on the share, that revocation stays.
+6. **Revocation record unreadable** (marker missing, storage unmounted or denied). Running replicas stay ready (Degraded) and keep refusing what they know; a replica that restarts meanwhile stays not ready. Restore access to the record; no restart is needed. A corrupt or misnamed entry makes every replica not ready: fix or remove that one file.
 
 **Verification.**
 - `continuation-keys` is Healthy on every replica, and `/health/ready` is 200.
 - A link issued by one replica redeems on another.
-- A link under a revoked key is 400.
+- A link under a revoked key is 400, including after a restore.
 
 **Measured** (in-process replicas, one machine, not a production RTO; every run):
 

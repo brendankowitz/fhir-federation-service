@@ -764,6 +764,10 @@ public sealed class ContinuationKeyRingRecoveryTests
             writer.GetRequiredService<IKeyManager>().RevokeKey(older, "test");
         }
 
+        // The revocation is recorded under the ring lock; a lock never released would leave the replica Degraded.
+        await peer.DisposeAsync();
+        await UntilExistsAsync(ring.Record.EntryFor(older));
+
         // Revocation takes effect within one check: let the cycle read the ring a few times first.
         int revokedAt = Volatile.Read(ref reads);
         using (var cycled = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
@@ -808,6 +812,9 @@ public sealed class ContinuationKeyRingRecoveryTests
         {
             writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
         }
+
+        // The revocation is recorded under the ring lock; a lock never released would leave the replica Degraded.
+        await peer.DisposeAsync();
 
         // Seeing the replacement alone already makes the replica lag (not ready, gate open); wait for the revocation.
         await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("no longer usable", StringComparison.Ordinal) == true);

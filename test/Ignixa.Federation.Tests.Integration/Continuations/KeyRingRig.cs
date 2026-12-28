@@ -30,11 +30,12 @@ internal static class KeyRingRig
         bool waitForReadiness = true,
         ContinuationKeyRingTiming? timing = null,
         CertificateFile[]? previous = null,
-        Action<IServiceCollection>? configureServices = null) =>
+        Action<IServiceCollection>? configureServices = null,
+        RecordDirectory? record = null) =>
         SearchHost.Start(setup =>
         {
             setup.WaitForReadiness = waitForReadiness;
-            Shared(setup, ring, certificate, previous);
+            Shared(setup, ring, certificate, previous, record);
             setup.ConfigureServices = services =>
             {
                 if (timing is not null)
@@ -46,11 +47,17 @@ internal static class KeyRingRig
             };
         });
 
-    public static void Shared(SearchHostSetup setup, RingDirectory ring, CertificateFile? certificate = null, CertificateFile[]? previous = null)
+    /// <summary>
+    /// Configures the shared ring, with its revocation record: the ring's own unless another is given (a restored ring
+    /// keeps the live ring's record, which isn't in the ring's backups).
+    /// </summary>
+    public static void Shared(
+        SearchHostSetup setup, RingDirectory ring, CertificateFile? certificate = null, CertificateFile[]? previous = null, RecordDirectory? record = null)
     {
         string section = ContinuationKeyRingSettings.SectionName;
         setup.UseConfiguredKeyRing = setup.Protection is null;
         setup.Settings[$"{section}:Path"] = ring.Path;
+        setup.Settings[$"{section}:RevocationsPath"] = (record ?? ring.Record).Path;
         if (certificate is null)
         {
             setup.Settings[$"{section}:AllowUnencryptedKeys"] = "true";
@@ -110,6 +117,17 @@ internal static class KeyRingRig
             }
 
             await Task.Delay(100, guard.Token);
+        }
+    }
+
+    /// <summary>Waits, bounded, until a file exists: a revocation record entry a replica writes, for example.</summary>
+    public static async Task UntilExistsAsync(string path, int seconds = 30)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(seconds));
+        while (!File.Exists(path))
+        {
+            await Task.Delay(50, guard.Token);
         }
     }
 
@@ -248,10 +266,9 @@ internal sealed class LogCapture : Microsoft.Extensions.Logging.ILoggerProvider,
     }
 }
 
-/// <summary>A temporary ring directory, provisioned with the operator's marker unless asked not to be.</summary>
-internal sealed class RingDirectory : IDisposable
+/// <summary>A temporary directory whose permissions a test can take away and give back.</summary>
+internal abstract class TemporaryDirectory : IDisposable
 {
-    private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("ignixa-shared-ring-");
     // FileSystemRights values (Windows only): ListDirectory, CreateFiles (also WriteData), CreateDirectories (also AppendData).
     private const int ListDirectory = 1;
     private const int CreateFiles = 2;
@@ -259,61 +276,11 @@ internal sealed class RingDirectory : IDisposable
 
     private FileSystemAccessRule? _deny;
 
-    public RingDirectory(bool provisioned = true)
-    {
-        if (provisioned)
-        {
-            File.WriteAllText(MarkerPath, "test ring");
-        }
-    }
+    protected TemporaryDirectory(string prefix) => Info = Directory.CreateTempSubdirectory(prefix);
 
-    public string Path => _directory.FullName;
+    public string Path => Info.FullName;
 
-    public string MarkerPath => System.IO.Path.Combine(Path, ContinuationKeyRingRepository.MarkerFileName);
-
-    public string LockPath => System.IO.Path.Combine(Path, ContinuationKeyRing.LockFileName);
-
-    public string[] KeyFiles => Directory.GetFiles(Path, "key-*.xml");
-
-    /// <summary>A separate Data Protection instance over the ring, standing in for another replica or an old backup.</summary>
-    public ServiceProvider Writer(X509Certificate2? certificate = null)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        IDataProtectionBuilder builder = services.AddDataProtection()
-            .SetApplicationName(ContinuationKeyRing.ApplicationName)
-            .PersistKeysToFileSystem(_directory)
-            .DisableAutomaticKeyGeneration();
-        if (certificate is not null)
-        {
-            builder.ProtectKeysWithCertificate(certificate);
-        }
-
-        return services.BuildServiceProvider();
-    }
-
-    public IKey CreateKey(DateTimeOffset activation, DateTimeOffset expiration, X509Certificate2? certificate = null)
-    {
-        using ServiceProvider writer = Writer(certificate);
-        return writer.GetRequiredService<IKeyManager>().CreateNewKey(activation, expiration);
-    }
-
-    /// <summary>
-    /// Writes the key a replica whose clock runs <paramref name="ahead"/> would create on an empty ring: created and
-    /// activated at that replica's time.
-    /// </summary>
-    public void CreateKeyFromAClockAhead(TimeSpan ahead)
-    {
-        DateTimeOffset then = DateTimeOffset.UtcNow + ahead;
-        Guid id = CreateKey(then, then + TimeSpan.FromDays(90)).KeyId;
-        string file = System.IO.Path.Combine(Path, $"key-{id:D}.xml");
-        var key = System.Xml.Linq.XDocument.Load(file);
-        key.Root!.Element("creationDate")!.Value = System.Xml.XmlConvert.ToString(then);
-        key.Save(file);
-    }
-
-    /// <summary>Takes the ring lock in this process, as a peer creating a key would.</summary>
-    public FileStream HoldLock() => new(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    protected DirectoryInfo Info { get; }
 
     public void MakeUnreadable() => Deny(ListDirectory | CreateFiles, UnixFileMode.None);
 
@@ -330,9 +297,9 @@ internal sealed class RingDirectory : IDisposable
         {
             if (_deny is not null)
             {
-                DirectorySecurity security = _directory.GetAccessControl();
+                DirectorySecurity security = Info.GetAccessControl();
                 security.RemoveAccessRule(_deny);
-                _directory.SetAccessControl(security);
+                Info.SetAccessControl(security);
                 _deny = null;
             }
         }
@@ -342,7 +309,7 @@ internal sealed class RingDirectory : IDisposable
         }
     }
 
-    public void Dispose()
+    public virtual void Dispose()
     {
         Restore();
         foreach (string file in Directory.GetFiles(Path))
@@ -362,7 +329,7 @@ internal sealed class RingDirectory : IDisposable
         {
             try
             {
-                _directory.Delete(recursive: true);
+                Info.Delete(recursive: true);
                 return;
             }
             catch (IOException) when (attempt < 20)
@@ -378,9 +345,9 @@ internal sealed class RingDirectory : IDisposable
         {
             _deny = new FileSystemAccessRule(
                 WindowsIdentity.GetCurrent().User!, (FileSystemRights)windows, InheritanceFlags.None, PropagationFlags.None, AccessControlType.Deny);
-            DirectorySecurity security = _directory.GetAccessControl();
+            DirectorySecurity security = Info.GetAccessControl();
             security.AddAccessRule(_deny);
-            _directory.SetAccessControl(security);
+            Info.SetAccessControl(security);
         }
         else
         {
@@ -390,6 +357,109 @@ internal sealed class RingDirectory : IDisposable
     }
 }
 
+/// <summary>
+/// A temporary ring directory, provisioned with the operator's marker unless asked not to be, with its own provisioned
+/// revocation record in a separate directory.
+/// </summary>
+internal sealed class RingDirectory : TemporaryDirectory
+{
+    public RingDirectory(bool provisioned = true)
+        : base("ignixa-shared-ring-")
+    {
+        if (provisioned)
+        {
+            File.WriteAllText(MarkerPath, "test ring");
+        }
+    }
+
+    /// <summary>Gets the revocation record replicas on this ring use unless a test gives them another.</summary>
+    public RecordDirectory Record { get; } = new();
+
+    public string MarkerPath => System.IO.Path.Combine(Path, ContinuationKeyRingRepository.MarkerFileName);
+
+    public string LockPath => System.IO.Path.Combine(Path, ContinuationKeyRing.LockFileName);
+
+    public string[] KeyFiles => Directory.GetFiles(Path, "key-*.xml");
+
+    /// <summary>A separate Data Protection instance over the ring, standing in for another replica or an old backup.</summary>
+    public ServiceProvider Writer(X509Certificate2? certificate = null)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        IDataProtectionBuilder builder = services.AddDataProtection()
+            .SetApplicationName(ContinuationKeyRing.ApplicationName)
+            .PersistKeysToFileSystem(Info)
+            .DisableAutomaticKeyGeneration();
+        if (certificate is not null)
+        {
+            builder.ProtectKeysWithCertificate(certificate);
+        }
+
+        return services.BuildServiceProvider();
+    }
+
+    public IKey CreateKey(DateTimeOffset activation, DateTimeOffset expiration, X509Certificate2? certificate = null)
+    {
+        using ServiceProvider writer = Writer(certificate);
+        return writer.GetRequiredService<IKeyManager>().CreateNewKey(activation, expiration);
+    }
+
+    /// <summary>Revokes a key on the share, as an operator or a peer would.</summary>
+    public void Revoke(Guid key)
+    {
+        using ServiceProvider writer = Writer();
+        writer.GetRequiredService<IKeyManager>().RevokeKey(key, "test");
+    }
+
+    /// <summary>Whether the ring's own files revoke the key, read afresh as a new replica would.</summary>
+    public bool IsRevokedOnTheShare(Guid key)
+    {
+        using ServiceProvider reader = Writer();
+        return reader.GetRequiredService<IKeyManager>().GetAllKeys().Single(k => k.KeyId == key).IsRevoked;
+    }
+
+    /// <summary>
+    /// Writes the key a replica whose clock runs <paramref name="ahead"/> would create on an empty ring: created and
+    /// activated at that replica's time.
+    /// </summary>
+    public void CreateKeyFromAClockAhead(TimeSpan ahead)
+    {
+        DateTimeOffset then = DateTimeOffset.UtcNow + ahead;
+        Guid id = CreateKey(then, then + TimeSpan.FromDays(90)).KeyId;
+        string file = System.IO.Path.Combine(Path, $"key-{id:D}.xml");
+        var key = System.Xml.Linq.XDocument.Load(file);
+        key.Root!.Element("creationDate")!.Value = System.Xml.XmlConvert.ToString(then);
+        key.Save(file);
+    }
+
+    /// <summary>Takes the ring lock in this process, as a peer creating a key would.</summary>
+    public FileStream HoldLock() => new(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+    public override void Dispose()
+    {
+        base.Dispose();
+        Record.Dispose();
+    }
+}
+
+/// <summary>A temporary revocation record directory, provisioned with the operator's marker unless asked not to be.</summary>
+internal sealed class RecordDirectory : TemporaryDirectory
+{
+    public RecordDirectory(bool provisioned = true)
+        : base("ignixa-revocations-")
+    {
+        if (provisioned)
+        {
+            File.WriteAllText(MarkerPath, "test record");
+        }
+    }
+
+    public string MarkerPath => System.IO.Path.Combine(Path, ContinuationRevocationRecord.MarkerFileName);
+
+    public string[] Entries => Directory.GetFiles(Path, "revoked-*.json");
+
+    public string EntryFor(Guid key) => System.IO.Path.Combine(Path, $"revoked-{key:N}.json");
+}
 /// <summary>A PKCS #12 file and its password variable, as an operator would supply them.</summary>
 internal sealed class CertificateFile : IDisposable
 {

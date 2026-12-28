@@ -256,6 +256,7 @@ Shared directory:
   - When a cycle fails, the host keeps running and retries. Failures include an unreachable share, a missing marker and a malformed element in the ring.
   - It reports Degraded while the keys it last loaded are usable, because Data Protection still serves from that ring. A share outage therefore doesn't take every replica out of readiness at once.
   - Otherwise it reports Unhealthy.
+- **Revocation record (#134):** `RevocationsPath` names a directory outside the ring and its backups (marker `ignixa-revocations.id`, refused at startup when it is the ring or inside it after resolving links, warned on the ring's mount, Degraded when unset) holding one owner-only entry per revocation or revoke-all (keys created strictly before its date, as Data Protection compares); each check reads it before the ring, refuses the union of both (a set that then only grows), records the ring's new revocations, writes back deleted entries and re-revokes recorded keys on the share under the lock, and a replica is not ready until it has read the record once since start (afterwards an unreadable record is Degraded, a corrupt or misnamed entry is always Unhealthy); behaviour and limits in the paging guide.
 - **Rotation, backup and compromise:**
   - Keys are never deleted, so outstanding links stay redeemable until they expire.
   - Back up the directory and every certificate's private key together. Anyone who can read both can forge continuation links for this deployment.

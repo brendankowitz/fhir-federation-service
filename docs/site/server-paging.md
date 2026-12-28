@@ -34,7 +34,7 @@ Every replica that can receive a next GET must hold the key that protected the l
 
 | Settings | Ring | `continuation-keys` |
 | --- | --- | --- |
-| `Path` | A directory every replica mounts | Healthy; Degraded when read-only or a certificate is near expiry; Unhealthy (not ready) without a usable key |
+| `Path` | A directory every replica mounts | Healthy; Degraded when read-only, a certificate is near expiry, `RevocationsPath` isn't set, or the revocation record can't be read after the replica has reconciled it; Unhealthy (not ready) without a usable key, or until the revocation record has been read since start |
 | `Mode` = `Ephemeral` | In memory, one replica | Healthy. Links die with the process. |
 | None, and your host configures Data Protection itself | Yours | Healthy |
 | None | Data Protection's per-replica defaults | Degraded, with a startup warning: another replica, or a restart, answers 400 |
@@ -48,6 +48,7 @@ A shared directory, encrypted at rest with a certificate (PKCS #12, RSA, with it
   "Federation": {
     "KeyRing": {
       "Path": "/keys/continuation",
+      "RevocationsPath": "/revocations/continuation",
       "Certificate": {
         "Path": "/certs/keyring.pfx",
         "PasswordEnvironmentVariable": "FEDERATION_KEYRING_CERT_PASSWORD"
@@ -71,6 +72,36 @@ A shared directory, encrypted at rest with a certificate (PKCS #12, RSA, with it
 | Azure Container Apps (Azure Files share mounted at `/keys`) | `az storage directory create --account-name <account> --share-name <share> --name continuation && az storage file upload --account-name <account> --share-name <share> --path continuation/ignixa-keyring.id --source ./ignixa-keyring.id` (any file content) |
 
 If the marker disappears later, for example because the share was unmounted, replicas keep serving with the keys they loaded (Degraded) and never write a key until it's back.
+
+### Keep a revocation record outside the ring
+
+A ring restored from a backup taken before a revocation holds the revoked key unrevoked. `RevocationsPath` names a second directory, the **revocation record**, where replicas record every revocation they see in the ring, so a restore can't bring a revoked key back ([#134](https://github.com/brendankowitz/fhir-federation-service/issues/134)).
+
+- **Provision it once, like the ring:** create the directory and, once, the marker `ignixa-revocations.id` in it, owned by the gateway's user, mode `0700`. Without the marker a replica never writes there and never mistakes an unmounted path for an empty record.
+- **Keep it out of the ring's backups.** Startup refuses a `RevocationsPath` that is the ring directory or inside it, judged after resolving symbolic links in both paths. On the same mount as the ring it is allowed, with a startup warning: restoring that whole share rolls the record back with the ring and defeats it. Put it on separate storage.
+- **Not set:** a shared ring without `RevocationsPath` is Degraded, with a startup warning, and a restored backup reinstates revoked keys.
+- **Entries:** one file per revocation, `revoked-<key id>.json`, or `revoked-before-<UTC ticks>.json` for a revoke-all (Data Protection's `RevokeAllKeys`, which revokes every key created strictly before its date). Each is written owner-only (`0600`) to a temporary file and renamed into place. The gateway refuses an entry that is a symbolic link or that other users can read, as it does a key. The record's directory may be reached through a link: it is used where it really is.
+
+What each check does with it, before the ring is read and before readiness is decided:
+
+- **Read the record.** A replica that hasn't read it since it started, and finds the marker missing, the directory unreadable or an entry refused, is **not ready** and refuses every link: it can't know which keys a restored ring has reinstated. It retries every 2 seconds.
+- **After that first read**, the same failures are an outage: the replica stays ready (**Degraded**), keeps refusing every key it already knows is revoked, and still learns new revocations from the ring. Revocations it can't record yet are retried every check.
+- **An entry that can't be parsed, or whose name doesn't match its content,** makes every replica not ready, whether it has read the record before or not, until the entry is fixed.
+- **Refused keys** are the ring's revoked keys, every recorded key, and every key created before a recorded revoke-all. A running replica's set only grows.
+- **Record** each revocation the ring shows that the record lacks, under the ring lock. If the record can't be written, the key is still refused, the check is Degraded, and the write is retried every check.
+- **Write back** an entry that disappears from the record: a running replica remembers every entry it has read.
+- **Revoke again on the share** each recorded key the ring holds unrevoked, under the ring lock. A replica whose ring is read-only skips this and only refuses the key itself. A failure is logged and retried; it never makes the key acceptable.
+- If the key Data Protection serves is recorded as revoked, the replica creates a successor under the lock, or is not ready and refuses every link if it can't. It never issues a link under a revoked key.
+
+Restarting and restoring are the same path: a replica that starts on a ring restored from before a revocation finds the entry, refuses the key from its first check, revokes it on the share again, and isn't ready until it has read the record.
+
+**Limits of the record:**
+
+- **Capture window.** A revocation that is made and then rolled back by a ring restore before any replica's next check (about 60 seconds) is never recorded. Keep the runbook step: repeat every revocation made since the backup.
+- **Record outage.** While a replica that has already read the record can't read it, a revocation made and then undone by a ring restore before that replica's next check is missed in the same way.
+- **A hand-deleted entry** is written back by any running replica that read it, but a replica that never saw it (one started after the deletion, with no other replica running) can't tell it was there.
+- **A mistaken entry can't be removed while any replica runs**, because the running replicas write it back. That is the safe direction. To remove one: stop every replica, delete the entry file, then start them.
+- **Restoring the record itself** to an older copy loses the entries made since. Back it up separately from the ring, or not at all.
 
 ### What the gateway enforces
 
@@ -103,10 +134,11 @@ If the marker disappears later, for example because the share was unmounted, rep
   - If the share becomes unreadable, holds a malformed file, or a call to it hangs, replicas keep running and retrying. They stay ready (Degraded) while the key they already loaded is valid, and become not ready the moment it expires.
   - A replica that can't read the share doesn't see a rotation either, so while it stays Degraded it can't redeem links its peers issue under a new key. A normal successor is written 3 days before the current key expires, so a replica misses it only if its outage began before the successor was written and lasts until peers start issuing under it, 5 minutes before the handover. The shorter case is a key revoked and replaced during the outage: peers issue under the replacement at once. Degraded raises `FederationReplicaDegraded` after 15 minutes, so an operator is told long before a normal rotation is at risk; fix the share, or take the replica out of rotation, when it fires. A replica that has seen the new key but hasn't loaded it is not ready, as above.
   - Neither startup nor shutdown waits for a hung share call: Data Protection's own startup loader is replaced by the background check.
-- **Revocation:** a key revoked on the share stops working on every replica within one check, about 60 seconds. The gateway refuses a link under a revoked key itself, from the key id in the link, whatever ring Data Protection has cached, so a share outage or a failed Data Protection refresh doesn't bring it back. While a replica has no usable key at all, for example because its only key was revoked and no replacement can be written, it refuses every link itself and is not ready.
+- **Revocation:** a key revoked on the share stops working on every replica within one check, about 60 seconds. The gateway refuses a link under a revoked key itself, from the key id in the link, whatever ring Data Protection has cached, so a share outage or a failed Data Protection refresh doesn't bring it back. With a [revocation record](#keep-a-revocation-record-outside-the-ring), restoring the ring from an older backup doesn't bring it back either. While a replica has no usable key at all, for example because its only key was revoked and no replacement can be written, it refuses every link itself and is not ready.
 - **Rotation and backup:**
   - Keys are never deleted.
   - Back up the directory, including its marker, together with every certificate's private key. Restrict who can read both: anyone who holds them can forge continuation links for this deployment.
+  - Don't back up the revocation record with the ring.
 - **Compromise:**
   1. Replace the directory with a new, provisioned one, and the certificate with a new one.
   2. Restart every replica.

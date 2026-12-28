@@ -91,7 +91,9 @@ public sealed class KeyRingRotationDrill
             (await CheckAsync(second, RingCheck)).ShouldBe(HealthStatus.Healthy);
         }
 
-        await RestoreFromBackupAsync(backup, certificate, oldLink, successorLink, [first, second]);
+        // The revocation record, kept outside the ring's backups, holds the revocation before the ring is restored.
+        await UntilExistsAsync(ring.Record.EntryFor(oldKey));
+        await RestoreFromBackupAsync(backup, ring.Record, certificate, oldKey, oldLink, successorLink, [first, second]);
     }
 
     [Fact]
@@ -143,20 +145,21 @@ public sealed class KeyRingRotationDrill
         KeyIdOf(olderLink).ShouldBe(older);
     }
 
-    // A fresh replica on the backup redeems the links the backup's keys protected, including a key revoked on the live
-    // ring after the backup was taken; one without the backup's certificate cannot.
+    // A fresh replica on the backup, sharing the live ring's revocation record, redeems the links the backup's keys
+    // protected, except a key revoked on the live ring after the backup was taken; one without the backup's certificate
+    // redeems none.
     private static async Task RestoreFromBackupAsync(
-        RingDirectory backup, CertificateFile certificate, string oldLink, string successorLink, SearchHost[] live)
+        RingDirectory backup, RecordDirectory record, CertificateFile certificate, Guid oldKey, string oldLink, string successorLink, SearchHost[] live)
     {
         var log = new DrillLog(Drill, "restore from backup");
         using var restored = new RingDirectory(provisioned: false);
         SearchHost replica;
         TimeSpan ready;
-        using (log.Phase(DrillPhase.Detect, "the ring is restored from the backup (keys and marker) and a fresh replica starts on it"))
+        using (log.Phase(DrillPhase.Detect, "the ring is restored from the backup (keys and marker), the revocation record is left as it is, and a fresh replica starts on them"))
         {
             Copy(backup.Path, restored.Path);
             long started = Stopwatch.GetTimestamp();
-            replica = Replica(restored, certificate, timing: Fast);
+            replica = Replica(restored, certificate, timing: Fast, record: record);
             ready = Stopwatch.GetElapsedTime(started);
         }
 
@@ -167,12 +170,17 @@ public sealed class KeyRingRotationDrill
             {
                 (await replica.FollowAsync(successorLink)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
-                // The backup predates the revocation, so restoring it reinstates the revoked key.
-                (await replica.FollowAsync(oldLink)).StatusCode.ShouldBe(HttpStatusCode.OK);
+                // The backup predates the revocation, but the record doesn't: the key stays refused, and is revoked on the
+                // restored share again.
+                ShouldBeOutcome(await replica.FollowAsync(oldLink), HttpStatusCode.BadRequest, "invalid");
+                await UntilAsync(
+                    () => Task.FromResult(IsRevoked(restored, certificate, oldKey)),
+                    "the restored replica revokes the recorded key on the restored share again");
                 restored.KeyFiles.Length.ShouldBe(2, "the restored keys are used as they are; no key is created");
             }
 
-            log.Note("Restoring a backup taken before a revocation reinstates the revoked key: repeat every revocation made since the backup before serving from it.");
+            log.Note("A ring restored from a backup taken before a revocation doesn't reinstate the revoked key while the revocation record is kept outside the ring's backups. "
+                + "Still repeat every revocation made since the backup: one made and rolled back before any replica's next check is never recorded.");
             using (log.Phase(DrillPhase.Recover, "the restored replica's own links redeem on the live replicas, and theirs on it"))
             {
                 string issued = await FirstNextAsync(replica);
@@ -244,6 +252,13 @@ public sealed class KeyRingRotationDrill
     }
 
     private static Guid KeyOf(string keyFile) => Guid.Parse(Path.GetFileNameWithoutExtension(keyFile)["key-".Length..]);
+
+    private static bool IsRevoked(RingDirectory ring, CertificateFile certificate, Guid key)
+    {
+        using X509Certificate2 decrypting = certificate.Load();
+        using ServiceProvider reader = ring.Writer(decrypting);
+        return reader.GetRequiredService<IKeyManager>().GetAllKeys().Single(k => k.KeyId == key).IsRevoked;
+    }
 
     private static void Backup(RingDirectory ring, RingDirectory backup)
     {

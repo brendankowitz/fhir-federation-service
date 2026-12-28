@@ -80,6 +80,30 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
         return new FileStream(path, options);
     }
 
+    /// <summary>
+    /// Judges one file by the ring's rules, on the file alone wherever it sits: a symbolic link could live anywhere with any
+    /// permissions and the gateway never writes one; otherwise, on Linux, who besides the owner may read it.
+    /// </summary>
+    /// <param name="file">A fresh <see cref="FileInfo"/>, so a mode changed since an earlier look is seen.</param>
+    /// <returns>The widest exposure found.</returns>
+    public static FileExposure ExposureOf(FileInfo file)
+    {
+        if (file.LinkTarget is not null)
+        {
+            return FileExposure.Link;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            return FileExposure.None;
+        }
+
+        UnixFileMode mode = file.UnixFileMode;
+        return (mode & UnixFileMode.OtherRead) != 0 ? FileExposure.Others
+            : (mode & UnixFileMode.GroupRead) != 0 ? FileExposure.Group
+            : FileExposure.None;
+    }
+
     private void RequireProvisioned()
     {
         if (!IsProvisioned)
@@ -87,6 +111,35 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
             throw new IOException(NotProvisioned);
         }
     }
+
+    /// <summary>
+    /// The dates of the ring's revoke-alls (Data Protection's <c>RevokeAllKeys</c>: a <c>revocation</c> element naming key
+    /// <c>*</c>), which <see cref="IKey"/> doesn't expose: each revokes every key created before it.
+    /// </summary>
+    /// <exception cref="IOException">The ring can't be read.</exception>
+    /// <exception cref="FormatException">A revoke-all's date is malformed.</exception>
+    public IReadOnlyList<DateTimeOffset> RevokeAllDates() =>
+        [.. GetAllElements()
+            .Where(e => e.Name.LocalName == "revocation"
+                && e.Elements().Any(k => k.Name.LocalName == "key" && (string?)k.Attribute("id") == "*"))
+            .Select(e => System.Xml.XmlConvert.ToDateTimeOffset(
+                (string?)e.Elements().FirstOrDefault(d => d.Name.LocalName == "revocationDate") ?? throw new FormatException("A revoke-all has no date.")))];
+}
+
+/// <summary>Who besides its owner can reach a file in the ring or the revocation record (Linux modes; links everywhere).</summary>
+internal enum FileExposure
+{
+    /// <summary>Owner-only, or on Windows, a real file.</summary>
+    None,
+
+    /// <summary>The group may read it.</summary>
+    Group,
+
+    /// <summary>Other users may read it.</summary>
+    Others,
+
+    /// <summary>It is a symbolic link.</summary>
+    Link,
 }
 
 /// <summary>Data Protection's key manager, with a cache expiration the key ring cycle can trigger.</summary>
@@ -210,12 +263,12 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
             : null;
 
     /// <summary>
-    /// Replaces the revoked key ids with those of a ring the cycle has just read in full. Only a successful read calls this,
-    /// so an outage never shrinks the set.
+    /// Replaces the revoked key ids with those a check has just established from a full read of the ring (and of the
+    /// revocation record, when there is one). Only such a check calls this, so an outage never shrinks the set.
     /// </summary>
-    /// <param name="all">Every key the read found.</param>
-    public void ObserveRevocations(IEnumerable<IKey> all) =>
-        Volatile.Write(ref _revoked, all.Where(k => k.IsRevoked).Select(k => k.KeyId).ToFrozenSet());
+    /// <param name="revoked">Every key id the check found revoked.</param>
+    public void ObserveRevocations(IEnumerable<Guid> revoked) =>
+        Volatile.Write(ref _revoked, revoked.ToFrozenSet());
 
     private bool IsRevoked(ReadOnlySpan<byte> payload) =>
         KeyId(payload) is { } id && Volatile.Read(ref _revoked).Contains(id);
