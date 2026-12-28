@@ -25,7 +25,9 @@
 -- [unit].[GateTransition]: insert-only, one row per transition, keyed by the TransitionId the actor chooses before it
 -- sends anything, with GateVersion unique. A lost reply is resolved by an exact match on TransitionId, Kind, RecoveryId,
 -- ActivationId and EvidenceDigest, a NULL matching only a NULL, never by GateVersion alone. Kind lists A3.4a's
--- transitions only; A3.4c widens it in its own script. RecoveryId is NULL on a MigrationClose row.
+-- transitions only; A3.4c widens it in its own script. RecoveryId is NULL exactly for MigrationClose and Bootstrap,
+-- which no recovery performs; every other kind is a recovery act and carries its RecoveryId (CK_GateTransition_Recovery,
+-- written over those two kinds only, so widening Kind leaves it unchanged; Kind is NOT NULL, so NOT IN is never UNKNOWN).
 -- EvidenceDigest is the digest of evidence the transition commits with, so it is NULL wherever the evidence is written
 -- after COMMIT or not at all. In A3.4a every kind may be NULL, so no CHECK constrains it: MigrationClose and Bootstrap
 -- have no evidence; Close's closure record is written after its COMMIT; RaiseSealKeyFloor's and RaiseCatalogCounter's
@@ -66,7 +68,8 @@ CREATE TABLE [unit].[GateTransition]
     CONSTRAINT [PK_GateTransition] PRIMARY KEY CLUSTERED ([TransitionId]),
     CONSTRAINT [UQ_GateTransition_GateVersion] UNIQUE ([GateVersion]),
     CONSTRAINT [CK_GateTransition_GateVersion] CHECK ([GateVersion] >= 1),
-    CONSTRAINT [CK_GateTransition_Kind] CHECK ([Kind] IN ('MigrationClose', 'Bootstrap', 'Close', 'Rekey', 'Repin', 'RaiseSealKeyFloor', 'RaiseCatalogCounter'))
+    CONSTRAINT [CK_GateTransition_Kind] CHECK ([Kind] IN ('MigrationClose', 'Bootstrap', 'Close', 'Rekey', 'Repin', 'RaiseSealKeyFloor', 'RaiseCatalogCounter')),
+    CONSTRAINT [CK_GateTransition_Recovery] CHECK (([Kind] IN ('MigrationClose', 'Bootstrap') AND [RecoveryId] IS NULL) OR ([Kind] NOT IN ('MigrationClose', 'Bootstrap') AND [RecoveryId] IS NOT NULL))
 );
 
 CREATE TABLE [unit].[Publication]
