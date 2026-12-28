@@ -164,10 +164,10 @@ public interface IBackendLineageAuthority
 
     /// <summary>
     /// Durably records <paramref name="recovery"/> at <see cref="LineageRecoveryStep.Closed"/> and consumes
-    /// <paramref name="authority"/> in the same entry. The recovery has a new id and starts from the shard's current
-    /// lineage; if it names the shard's open recovery, it supersedes it under the supersession rules above.
+    /// <paramref name="authority"/> in the same entry. A new recovery starts from the shard's current lineage with an
+    /// id not yet recorded for the shard. If it names the shard's open recovery, it supersedes it under the rules above.
     /// </summary>
-    /// <param name="recovery">The new recovery at <see cref="LineageRecoveryStep.Closed"/>.</param>
+    /// <param name="recovery">The recovery at <see cref="LineageRecoveryStep.Closed"/>, new or replayed.</param>
     /// <param name="authority">The single-use closure authority that names this shard and recovery.</param>
     /// <param name="cancellationToken">Cancels the write; the outcome may then be unknown.</param>
     /// <returns>The closure's receipt.</returns>
@@ -179,7 +179,7 @@ public interface IBackendLineageAuthority
     /// </para>
     /// <para>
     /// The closure authority is single-use and recovery-bound, and is interlocked against SQL reopening and
-    /// supersession: the register refuses an authority it has already consumed, or one it cannot authenticate as
+    /// supersession: for a new closure the register refuses an authority already consumed or not authenticated as
     /// current. Historical closure evidence alone cannot authorize a new register mutation. Before SQL approval or
     /// supersession completes, the caller revokes and drains outstanding register-mutation requests from the preceding
     /// authority, or establishes an equivalent durable interlock. No SQL lock spans this call.
@@ -189,8 +189,7 @@ public interface IBackendLineageAuthority
     /// is consumed once, for one recovery, while one recovery covering several shards may close each of them with the
     /// same authority id. No member of this contract revokes an authority. Revocation happens at the credential level,
     /// outside this interface: the holder's register-mutation rights are removed, then its outstanding requests are
-    /// drained. Once revocation has taken effect, the register refuses the authority, so a closure delayed past it
-    /// fails.
+    /// drained. The register refuses a new closure delayed past revocation, even with historical closure evidence.
     /// </para>
     /// <para>
     /// The register requires authenticated evidence of a committed closure of this activation and database under
@@ -200,9 +199,9 @@ public interface IBackendLineageAuthority
     /// unconfirmed COMMIT is not enough.
     /// </para>
     /// <para>
-    /// A request whose shard and recovery id are already recorded is a replay: if it is identical, with the same
-    /// authority, it returns the original receipt and consumes nothing; otherwise it is refused. It never supersedes or
-    /// resets anything.
+    /// For an already recorded shard and recovery id, an identical replay with the same authority returns the original
+    /// receipt even after revocation or supersession. It consumes nothing, restores no authority and never supersedes
+    /// or resets anything. Any other request for that shard and recovery id is refused.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
@@ -211,10 +210,10 @@ public interface IBackendLineageAuthority
     /// does not name it (<see cref="LineageClosureAuthority.Names"/>).
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// The authority is consumed by another closure, revoked or unauthenticated; the closure evidence does not verify;
+    /// The request is not an identical replay of the recorded closure with the same authority, and:
+    /// the authority is consumed by another closure, revoked or unauthenticated; the closure evidence does not verify;
     /// the recovery starts from a lineage other than the shard's current one; it names as superseded a recovery that is
-    /// not the shard's open one, or names none while one is open; or its id is recorded and the request is not
-    /// identical.
+    /// not the shard's open one, or names none while one is open; or its id is already recorded for the shard.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<RecoveryReceipt> CloseAsync(
@@ -223,11 +222,11 @@ public interface IBackendLineageAuthority
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Durably records <paramref name="recovery"/> at a step after <see cref="LineageRecoveryStep.Closed"/>; it must be
-    /// the immediate successor of the persisted, unsuperseded recovery. At
+    /// Durably records <paramref name="recovery"/> at a step after <see cref="LineageRecoveryStep.Closed"/>. A new step
+    /// must be the immediate successor of the persisted, unsuperseded recovery. At
     /// <see cref="LineageRecoveryStep.GenerationAdvanced"/> the register's generation becomes <c>recovery.To</c>.
     /// </summary>
-    /// <param name="recovery">The recovery at its next step.</param>
+    /// <param name="recovery">The recovery at its next step or at the recorded step being replayed.</param>
     /// <param name="cancellationToken">Cancels the write; the outcome may then be unknown.</param>
     /// <returns>
     /// The step's receipt; for a <see cref="LineageRecoveryStep.GenerationAdvanced"/> step this is the advance's receipt.
@@ -254,7 +253,7 @@ public interface IBackendLineageAuthority
     /// (issue #139).
     /// </para>
     /// <para>
-    /// It refuses <see cref="LineageRecoveryStep.WitnessVerified"/> unless both hold: the witness's
+    /// It refuses a new <see cref="LineageRecoveryStep.WitnessVerified"/> step unless both hold: the witness's
     /// <see cref="LineageWitness.Marker"/> is the shard's registered current marker (<see cref="MarkersAsync"/>), with the
     /// same resource type and an ordinally equal canonical id; and its <see cref="LineageWitness.Observed"/> is exactly
     /// <c>recovery.To</c>, the lineage the generation advance produced.
@@ -285,12 +284,12 @@ public interface IBackendLineageAuthority
     /// records.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// <paramref name="recovery"/> is not the immediate successor of the persisted recovery and not an identical
-    /// replay, is a new step of a superseded recovery, its step's sealed evidence does not verify, it advances from a
-    /// generation that is no longer current, or its witness's marker or observed lineage does not match exactly. Also
-    /// refused: a <see cref="LineageRecoveryStep.GenerationAdvanced"/> step with no bound operation, without
-    /// authenticated completion of the bound operation, after a witness mismatch alone, or with authority for any
-    /// other operation still outstanding.
+    /// The request is not an identical replay of a recorded step, and:
+    /// <paramref name="recovery"/> is not the immediate successor of the persisted recovery; the recovery is superseded;
+    /// the step's sealed evidence does not verify; the step advances from a generation that is no longer current;
+    /// the witness's marker or observed lineage does not match exactly; or the request attempts
+    /// <see cref="LineageRecoveryStep.GenerationAdvanced"/> with no bound operation, without authenticated completion
+    /// of the bound operation, after a witness mismatch alone, or with authority for any other operation still outstanding.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<RecoveryReceipt> RecordAsync(LineageRecovery recovery, CancellationToken cancellationToken);
@@ -309,14 +308,17 @@ public interface IBackendLineageAuthority
     /// <remarks>
     /// A recovery binds at most one operation. The operation starts only after the binding is durable, and its executor
     /// authenticates the binding and rechecks current authorization first. An uncontrolled rollback or failover that
-    /// has already happened can never be bound. An identical re-binding returns the original receipt, for a recovery
-    /// since advanced or superseded too, and records nothing; any other binding for the recovery is refused.
+    /// has already happened can never be bound. A re-binding is identical if it names the same shard,
+    /// <see cref="RestoreBinding.RecoveryId"/> and operation. <see cref="RestoreBinding"/> records no recovery step.
+    /// An identical re-binding returns the original receipt and records nothing, even if the recovery has since
+    /// advanced or been superseded. Any other binding for the recovery is refused.
     /// </remarks>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The request is not an identical replay of a recorded binding, and <paramref name="recovery"/> is not the shard's
-    /// unsuperseded recovery as recorded at <see cref="LineageRecoveryStep.Excluded"/>, or it already binds a different
-    /// operation, or the operation id is already bound elsewhere.
+    /// The request is not an identical replay of a recorded binding, and:
+    /// <paramref name="recovery"/> is not the shard's unsuperseded recovery as recorded at
+    /// <see cref="LineageRecoveryStep.Excluded"/>; it already binds a different operation; or the operation id is
+    /// already bound elsewhere.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<RestoreBinding> BindRestoreAsync(
@@ -353,8 +355,9 @@ public interface IBackendLineageAuthority
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="firstUseEvidenceHash"/> is not 64 lowercase hex characters.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The first-use evidence does not verify, the genesis is not the configured trust anchor's, or a different genesis
-    /// is already recorded.
+    /// The request is not an identical replay of the recorded genesis, and:
+    /// the first-use evidence does not verify; the genesis is not the configured trust anchor's; or a genesis is
+    /// already recorded.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<FederationGenesis> CreateGenesisAsync(
@@ -385,7 +388,8 @@ public interface IBackendLineageAuthority
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="establishment"/> is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// No genesis is recorded; the evidence does not verify; or the alias, shard id or token is already claimed by a
+    /// The request is not an identical replay of a recorded establishment, and:
+    /// no genesis is recorded; the evidence does not verify; or the alias, shard id or token is already claimed by a
     /// different establishment.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
@@ -407,9 +411,9 @@ public interface IBackendLineageAuthority
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="marker"/> is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The request is not an identical replay of a recorded registration, and the marker's lineage is neither the
-    /// just-established lineage nor the open recovery's advanced <see cref="LineageRecovery.To"/>, a different marker is
-    /// registered for it, or its id is already used.
+    /// The request is not an identical replay of a recorded registration, and:
+    /// the marker's lineage is neither the just-established lineage nor the open recovery's advanced
+    /// <see cref="LineageRecovery.To"/>; a different marker is registered for it; or its id is already used.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<RegisterPosition> RegisterMarkerAsync(RegisteredMarker marker, CancellationToken cancellationToken);
