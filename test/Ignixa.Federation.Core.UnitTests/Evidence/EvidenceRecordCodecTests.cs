@@ -364,6 +364,44 @@ public sealed class EvidenceRecordCodecTests
         EvidenceRecord.CanAdopt(stored, PlacementRecord()).ShouldBeTrue();
     }
 
+    // write-placement.md: unitBinding on every record, in both streams, must be nonempty, so a record without it never
+    // adopts, even when the other record lacks it the same way.
+    [Theory]
+    [InlineData(EvidenceStream.Placement, false)]
+    [InlineData(EvidenceStream.Placement, true)]
+    [InlineData(EvidenceStream.Ledger, false)]
+    [InlineData(EvidenceStream.Ledger, true)]
+    public void CanAdopt_ARecordWithoutAUnitBinding_NeverAdopts(EvidenceStream stream, bool empty)
+    {
+        Dictionary<string, string> complete = stream == EvidenceStream.Ledger
+            ? CommonLedgerFacts()
+            : new(StringComparer.Ordinal) { [EvidenceRecord.UnitBindingFact] = new string('a', 64), ["note"] = "n" };
+        var lacking = new Dictionary<string, string>(complete, StringComparer.Ordinal);
+        if (empty)
+        {
+            lacking[EvidenceRecord.UnitBindingFact] = string.Empty;
+        }
+        else
+        {
+            lacking.Remove(EvidenceRecord.UnitBindingFact);
+        }
+
+        EvidenceRecord Record(Dictionary<string, string> facts) =>
+            stream == EvidenceStream.Ledger ? LedgerRecord(facts) : PlacementRecord(facts: facts);
+
+        EvidenceRecord.CanAdopt(Decoded(Record(complete)), Record(complete)).ShouldBeTrue("the control adopts");
+        EvidenceRecord.CanAdopt(Decoded(Record(lacking)), Record(lacking)).ShouldBeFalse("both lack it identically");
+        EvidenceRecord.CanAdopt(Decoded(Record(lacking)), Record(complete)).ShouldBeFalse("the stored record lacks it");
+        EvidenceRecord.CanAdopt(Decoded(Record(complete)), Record(lacking)).ShouldBeFalse("the candidate lacks it");
+        if (stream == EvidenceStream.Ledger)
+        {
+            EvidenceRecord.CanAdopt(
+                    Decoded(ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3), lacking)),
+                    ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3), lacking))
+                .ShouldBeFalse("a ClaimFacts record needs one too");
+        }
+    }
+
     [Fact]
     public void CanAdopt_NullRecords_AreArgumentErrors()
     {
@@ -434,6 +472,7 @@ public sealed class EvidenceRecordCodecTests
 
     private static Dictionary<string, string> CommonLedgerFacts() => new(StringComparer.Ordinal)
     {
+        [EvidenceRecord.UnitBindingFact] = new string('a', 64),
         [ClaimedFactNames.Fingerprint] = new string('f', 64),
         [ClaimedFactNames.CallerScopeHash] = new string('c', 64),
         [ClaimedFactNames.GrantDigest] = new string('9', 64),

@@ -16,6 +16,12 @@ public sealed record EvidenceRecord
     /// </summary>
     public const int MaxRecordBytes = 2 * 1024 * 1024;
 
+    /// <summary>
+    /// The fact every record of a unit carries, in both streams: the unit binding
+    /// (<see cref="EvidenceManifest.ComputeUnitBinding"/>), which equals the unit's <see cref="EvidenceManifest.UnitBinding"/>.
+    /// </summary>
+    public const string UnitBindingFact = "unitBinding";
+
     /// <summary>Checks the durable shape. The unit must also verify the locked head or earlier adopted receipt.</summary>
     public EvidenceRecord(EvidenceDraft draft, Guid attemptId, string prevHash)
     {
@@ -74,8 +80,9 @@ public sealed record EvidenceRecord
     /// target, writing activation, predecessor hash and each fact (ordinal). A retry whose time differs is the same
     /// decision, which is why adoption compares fields and never the stored bytes, which hold the time. A payload adopts
     /// only when <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it against the candidate's own ciphertext
-    /// hash: byte-identical, never decrypted. A ledger-stream record adopts only when both records carry each common
-    /// ledger fact non-empty (<see cref="ClaimedFactNames.Fingerprint"/>, <see cref="ClaimedFactNames.CallerScopeHash"/>,
+    /// hash: byte-identical, never decrypted. Every record, in both streams, adopts only when both records carry a
+    /// non-empty <see cref="UnitBindingFact"/>, and a ledger-stream record only when both carry each common ledger fact
+    /// non-empty as well (<see cref="ClaimedFactNames.Fingerprint"/>, <see cref="ClaimedFactNames.CallerScopeHash"/>,
     /// <see cref="ClaimedFactNames.GrantDigest"/> and <see cref="ClaimedFactNames.InteractionKind"/>): one missing on
     /// both sides is still never adopted. See <see cref="IEvidenceWriter"/>.
     /// </remarks>
@@ -96,6 +103,7 @@ public sealed record EvidenceRecord
 
         // Utc is the one field left out: a retry at another time is the same decision.
         return payloadAdopts
+            && HasFact(stored, UnitBindingFact) && HasFact(candidate, UnitBindingFact)
             && (stored.Stream != EvidenceStream.Ledger || (HasCommonLedgerFacts(stored) && HasCommonLedgerFacts(candidate)))
             && stored.AttemptId == candidate.AttemptId
             && string.Equals(stored.PrevHash, candidate.PrevHash, StringComparison.Ordinal)

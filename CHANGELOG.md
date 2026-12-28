@@ -265,8 +265,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   replay facts whose image it embeds, and `ClaimFacts.Open` takes the activation and returns the claim facts with the
   image. The ledger's derivations (`ClaimEvidence`: frame, record keys, chains, `ClaimLocks`) and `ClaimedFactNames`
   move into Core, where `SqlMutationLedger` uses them. A read also requires the embedded image to match the row's
-  replay facts (`LedgerReplayFacts.IsImageOf`, public). `EvidenceRecord.CanAdopt` never adopts a ledger record, stored
-  or candidate, that lacks a common ledger fact (fingerprint, caller scope hash, grant digest, interaction kind).
+  replay facts (`LedgerReplayFacts.IsImageOf`, public). `EvidenceRecord.CanAdopt` never adopts a record, stored or
+  candidate, in either stream, without a nonempty `unitBinding` (`EvidenceRecord.UnitBindingFact`), nor a ledger record
+  that lacks a common ledger fact (fingerprint, caller scope hash, grant digest, interaction kind).
   **The v1 payload shape changes (no production evidence exists):** `protectedPayload` is an array of segments
   (`scope`, `keyId`, `keyVersion`, `ciphertext`; addendum 11) instead of a two-member object. This build writes and
   reads only one `service` segment and refuses a reserved `subject` segment or any other profile as unsupported.

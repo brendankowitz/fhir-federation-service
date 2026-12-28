@@ -50,7 +50,7 @@ internal sealed record HeadStep(long PreviousSequence)
 internal static class UnitChanges
 {
     /// <summary>The fact every record of a unit carries: the unit binding (<see cref="EvidenceManifest.ComputeUnitBinding"/>).</summary>
-    internal const string UnitBindingFact = "unitBinding";
+    internal const string UnitBindingFact = EvidenceRecord.UnitBindingFact;
 
     /// <summary>
     /// The fact a ledger <see cref="EvidenceTransitions.Claimed"/> record carries: the SHA-256 (lowercase hex) of the
