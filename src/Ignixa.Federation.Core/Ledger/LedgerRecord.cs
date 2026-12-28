@@ -43,7 +43,8 @@ public sealed class LedgerRecord
     /// <summary>
     /// Restores a stored row from its plain columns and its opened replay facts. The facts must rebuild the stored ledger
     /// key L from the configured federation, name the stored admission, and recompute exactly the stored operation
-    /// identity keys. The claim facts must belong to the same admission: its ID, interaction kind, identities and target.
+    /// identity keys. The claim facts must belong to the same admission: its ID, interaction kind, identities and target;
+    /// a create's frozen sentinel map is restored from the claim facts' CreatePair placement.
     /// Format v1 restores <c>Claimed</c> only; later transitions carry facts it does not hold.
     /// </summary>
     /// <param name="federation">The configured federation identity, never taken from the facts.</param>
@@ -60,7 +61,8 @@ public sealed class LedgerRecord
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// Any stored value disagrees with what the facts recompute, the state is not <c>Claimed</c>, the stored interaction
-    /// kind is not <c>update</c> or <c>delete</c> (ordinal), or the identities do not have that interaction's shape.
+    /// kind is not <c>update</c>, <c>delete</c> or <c>create</c> (ordinal), or the identities do not have that
+    /// interaction's shape.
     /// </exception>
     public static LedgerRecord Restore(
         string federation,
@@ -93,14 +95,16 @@ public sealed class LedgerRecord
             throw new ArgumentException("The stored operation identities differ from the replay facts.", nameof(identityKeys));
         }
 
-        if (!claimFacts.BelongsTo(admissionId, facts.InteractionKind, facts.Identities, target))
+        if (!claimFacts.BelongsTo(admissionId, facts.InteractionKind, facts.Identities, target, claimFacts.Sentinels))
         {
             throw new ArgumentException("The claim facts belong to another admission.", nameof(claimFacts));
         }
 
-        // The same mapping LedgerIntent.Create required of the claim; a stored kind outside it is inconsistent data.
+        // The same mapping LedgerIntent.Create required of the claim; a stored kind outside it is inconsistent data. A
+        // create's frozen sentinel map is restored from its sealed CreatePair placement, so the binding is the one it
+        // claimed with.
         var binding = new AdmissionBinding(
-            ledgerKey, admissionId, facts.Fingerprint, target, LedgerIntent.InteractionOf(facts), [.. facts.Identities]);
+            ledgerKey, admissionId, facts.Fingerprint, target, LedgerIntent.InteractionOf(facts), [.. facts.Identities], claimFacts.Sentinels);
         return new LedgerRecord(
             DispatchState.Restore(binding, transition, sendDeadline: null, permitCommitment: null, authority: null), facts, claimFacts, stored, version);
     }

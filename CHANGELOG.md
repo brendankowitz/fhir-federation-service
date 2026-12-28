@@ -310,7 +310,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   The embedded schema manifest is regenerated for it. A unit's evidence call abandoned at its bound is now observed, so
   a late fault never surfaces as an unobserved task exception; the unit and the ledger's evidence reads share one
   bounded evidence-call helper. The catalog now records each create pair it reserves, so the unit's freeze-time match sees
-  it; no create claim can be won yet, so a unit with a reservation is refused at that match. A ledger claim in a unit of another key lineage is documented as what it is since #154,
+  it; no create claim could be won then, so a unit with a reservation was refused at that match (since #164 a single
+  standalone create can be claimed, and its own pair passes the match). A ledger claim in a unit of another key lineage is documented as what it is since #154,
   a foreign unit (`ArgumentException`, not doomed).
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
@@ -481,6 +482,48 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Changed
 
+- **Core ledger: claim facts gain a `placements` list, in place in format v1 (#164).** `ClaimFacts` now holds, after the
+  expectations and before the replay-fact image, a counted list of placement facts. Each fact starts with a one-byte
+  tag. The only tag defined is `CreatePair` (1): the entry (u32, big-endian), the reservation sentinel (canonical ASCII)
+  and the placement key (its canonical bytes), each one framed field. A create claims exactly one `CreatePair`, for an
+  entry whose expectation is absent and whose identity the key names. A create names exactly one entry; references are
+  later positions of that entry. An update or delete claims none. The decoder
+  refuses any other tag, count or entry as malformed. Tag 2 is reserved for `Register` (an identity already on the
+  shard, census) and tag 3 for `ReserveExplicit` (an import chunk's explicit id); both are refused until their codecs
+  exist (#169).
+  `ClaimFacts.FormatVersion` stays 1 and the associated-data label `Ignixa.Federation/claimFacts/v1` is unchanged: the
+  layout changed in place because evidence format v1 is not frozen: no create claim was ever sealed (the ledger
+  refused creates), but an update or delete claim's payload sealed before this change no longer decodes, so reading or
+  rebuilding that claim is `503`. Discard pre-release ledger evidence and SQL rather than carry it across. The
+  constructor takes the list as a new last parameter (breaking; only tests call it). The placement key can name a
+  resource such as a patient (`Patient/123`). It is held only inside the sealed, encrypted claim facts payload, which
+  links that patient to the created resource in evidence we keep, so the erasure profile covers it (#157).
+  `LedgerIntent.Create` now admits the interaction kind `create` and requires the binding's sentinel to be the
+  placement's, and `ClaimEvidence.Rebuild` refuses a claim with placements (`503`): rebuilding a create from evidence
+  alone is #164's next part. See [Claim facts](docs/vnext/write-placement.md#claim-facts).
+- **Placement: the freeze-time create match compares the whole pair (#164).** `CreatePairs.MatchAtFreeze` takes the
+  unit's winning `LedgerIntent`s instead of their admission bindings, and each reserved pair must equal, in target,
+  shard alias, sentinel, placement key, placement epoch and owner, the pair its claim facts' `CreatePair` names
+  (`CreateEvidence.PairsOf`). It matched sentinel and owner only before. A reservation under another epoch, or for
+  another key, is now refused at freeze (`503`). `SqlPlacementCatalog` derives a create's lock keys, keyed ids and
+  genesis records through Core's `CreateEvidence` instead of inline copies; the rows and records it writes are
+  unchanged.
+- **Placement ledger: a single standalone create can be claimed (#164).** `SqlMutationLedger` now admits a claim whose
+  binding's frozen interaction is create, as well as update and delete. The create's claim facts carry its one
+  `CreatePair` in the `placements` list added in place to claim facts format v1 (above), so evidence sealed before
+  that change does not decode. A transaction, which may create more than one resource, is still refused before any SQL
+  (#170). Nothing with a create commits yet. A unit that does not reserve exactly the pair its claim names is refused
+  at the freeze-time match, before anything is appended. One that does has a catalog change: it appends its evidence
+  and inserts its attempt, allocating its catalog range, and the catalog commit refusal then refuses it just before
+  COMMIT, leaving its appended records and manifest as noncanonical orphans. Both roll back with `503`, leave no SQL row
+  and consume no catalog version.
+- **Placement: the facts of transitions after genesis are pinned, contract only (#168).**
+  [Write placement](docs/vnext/write-placement.md#replay-facts) pins, as a contract only (not implemented), the
+  plaintext facts each placement transition after genesis must carry: `Committed` names its create proof's ledger
+  receipt and origin activation, `Retired` its delete proof, `Quarantined` its census evidence, and
+  `QuarantineCleared` its operator, attestation and a required `resultingState`. Identity, key, epoch and owner are
+  bound through the chain back to the genesis rather than sealed again. Today every such transition still seals no
+  facts, and the catalog commit refusal refuses any unit that makes one.
 - **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
   caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
   own configured federation and key protector, as a claim does. `SqlMutationLedger` now takes the `SqlPlacementUnits` it

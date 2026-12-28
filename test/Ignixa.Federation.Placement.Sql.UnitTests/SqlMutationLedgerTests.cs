@@ -115,6 +115,7 @@ public sealed class SqlMutationLedgerTests
     [Theory]
     [InlineData("update", DispatchInteraction.Update)]
     [InlineData("delete", DispatchInteraction.Delete)]
+    [InlineData("create", DispatchInteraction.Create)]
     public void AVerifiedRow_RestoresItsStoredKindAsTheBindingsInteraction(string kind, DispatchInteraction expected)
     {
         (SqlMutationLedger.StoredIntent stored, (string, Guid)[] identities) = Row(kind);
@@ -122,13 +123,17 @@ public sealed class SqlMutationLedgerTests
         LedgerRecord record = Verify(kind, stored, identities);
 
         record.Binding.Interaction.ShouldBe(expected);
+
+        // A create's frozen sentinel map comes back from its sealed CreatePair; an update or delete binds none.
+        KeyValuePair<QualifiedIdentity, SentinelId>[] sentinels = kind == "create" ? [new(Identity, CreateSentinel)] : [];
+        record.Binding.Sentinels.ToArray().ShouldBe(sentinels);
     }
 
     // A sealed, authenticated row whose interaction kind no claim admits is inconsistent stored data: the read reports it
     // as the payload-free unavailable failure, not as the ArgumentException a caller's bad input gets.
     [Theory]
-    [InlineData("create")]
     [InlineData("transaction")]
+    [InlineData("Create")]
     [InlineData("Update")]
     public void ARowWithAKindNoClaimAdmits_IsUnavailable(string kind)
     {
@@ -365,7 +370,7 @@ public sealed class SqlMutationLedgerTests
     private static readonly Guid ClaimActivation = Guid.NewGuid();
 
     private static ClaimFacts UpdateClaim() =>
-        new(Admission, "update", [new IdentityMapEntry(0, 0, Identity)], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
+        new(Admission, "update", [new IdentityMapEntry(0, 0, Identity)], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)], []);
 
     // The row's replay facts as a claim's image: no claim-facts hash.
     private static LedgerReplayFacts ReplayImage(
@@ -465,13 +470,23 @@ public sealed class SqlMutationLedgerTests
     }
 
     // Opens the row and restores it with the claim facts a claim of this kind would have sealed: one entry, its identity
-    // on the row's target, so only the kind or the identity rows can fail verification.
+    // on the row's target, so only the kind or the identity rows can fail verification. A create's entry expects its
+    // resource absent and carries the one CreatePair naming it.
     private static LedgerRecord Verify(string kind, SqlMutationLedger.StoredIntent stored, (string, Guid)[] identities)
     {
         (LedgerReplayFacts facts, Target target) = SqlMutationLedger.Open(PassThrough.Instance, LedgerKey(kind), stored, identities);
-        var claimFacts = new ClaimFacts(Admission, kind, [new IdentityMapEntry(0, 0, Identity)], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
+        bool create = kind == "create";
+        var claimFacts = new ClaimFacts(
+            Admission,
+            kind,
+            [new IdentityMapEntry(0, 0, Identity)],
+            [new ClaimTarget(0, Target)],
+            [create ? ClaimExpectation.Absent(0) : ClaimExpectation.None(0)],
+            create ? [new CreateFact(0, CreateSentinel, PlacementKey.CreateResource(PlacementScope.Parse("fixture"), Identity.Type, Identity.Id))] : []);
         return SqlMutationLedger.Verify(Federation, Keys, LedgerKey(kind), stored, facts, target, claimFacts, identities);
     }
+
+    private static readonly SentinelId CreateSentinel = SentinelId.New();
 
     /// <summary>
     /// TEST ONLY. Encrypts nothing, but binds the associated data: the sealed bytes are the associated data's length, the

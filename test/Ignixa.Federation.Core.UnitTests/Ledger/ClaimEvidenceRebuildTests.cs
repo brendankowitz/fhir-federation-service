@@ -57,6 +57,20 @@ public sealed class ClaimEvidenceRebuildTests
         counter.Calls.ShouldBe(0);
     }
 
+    // A create claim's evidence is complete only with the reserved pair its catalog records hold, which a rebuild from the
+    // ledger records alone does not have (#164 PR2). LedgerRecord.Restore now admits a create, so the refusal is
+    // ClaimEvidence's own: an otherwise valid, sealed create claim is unavailable, without detail.
+    [Fact]
+    public void Rebuild_ACreateClaimsSealedEvidence_IsRefusedWithoutDetail()
+    {
+        var unit = new ClaimUnit(new LedgerFixture(interactionKind: "create"));
+        Inputs inputs = unit.Commit();
+
+        PlacementUnavailableException failure = Should.Throw<PlacementUnavailableException>(() => Rebuild(inputs, unit.Protector));
+
+        failure.InnerException.ShouldBeNull();
+    }
+
     [Theory]
     [InlineData("records-under-another-activation")]
     [InlineData("payload-sealed-for-another-activation")]

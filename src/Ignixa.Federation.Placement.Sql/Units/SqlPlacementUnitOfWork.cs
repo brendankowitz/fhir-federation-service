@@ -94,8 +94,8 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private readonly Guid? _unsettled;
     private readonly List<UnitChange> _changes = [];
 
-    // A3.3c-1 (Addendum 9 R3): the bindings of the claims this unit won, and the create pairs it reserved, matched at freeze.
-    private readonly List<AdmissionBinding> _winningClaims = [];
+    // A3.3c-1 (Addendum 9 R3): the claims this unit won, and the create pairs it reserved, matched at freeze.
+    private readonly List<LedgerIntent> _winningClaims = [];
     private readonly List<ReservedCreate> _reservedCreates = [];
     private State _state = State.Open;
     private bool _hasEffectiveChange;
@@ -159,8 +159,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
     /// <summary>
     /// Gets the freeze-time create pair match's result (Addendum 9 R3): <see langword="null"/> until <see cref="CommitAsync"/>
-    /// reaches it, then whether every reserved pair matched a create entry of the unit's winning claims. Both a mismatch and
-    /// the later catalog commit refusal are the same payload-free 503, so this tells which one refused the unit.
+    /// reaches it, then whether the newly reserved pairs equal, as whole pairs (target and epoch, sentinel, key, owner), exactly
+    /// the pairs <see cref="CreateEvidence.PairsOf"/> derives from the unit's winning claims. Both a mismatch and the later catalog
+    /// commit refusal are the same payload-free 503, so this tells which one refused the unit.
     /// </summary>
     internal bool? CreatePairsMatched { get; private set; }
 
@@ -210,12 +211,12 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// <summary>Gets the changes registered so far, in order; a provider builds its drafts from its own.</summary>
     internal IReadOnlyList<UnitChange> Changes => _changes;
 
-    /// <summary>Registers the binding of a claim the unit won, for the freeze-time create pair match.</summary>
-    /// <param name="binding">The winning claim's admission binding.</param>
-    internal void RecordWinningClaim(AdmissionBinding binding)
+    /// <summary>Registers a claim the unit won, for the freeze-time create pair match.</summary>
+    /// <param name="claim">The winning claim; its claim facts name the pairs it must have reserved.</param>
+    internal void RecordWinningClaim(LedgerIntent claim)
     {
-        ArgumentNullException.ThrowIfNull(binding);
-        _winningClaims.Add(binding);
+        ArgumentNullException.ThrowIfNull(claim);
+        _winningClaims.Add(claim);
     }
 
     /// <summary>Registers a create pair the unit reserved, for the freeze-time match against its winning claims.</summary>
@@ -334,9 +335,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _commitStarted = true;
         EvidenceDraft[] frozen = [.. evidence];
 
-        // At freeze, before any evidence append (Addendum 9 R3): every newly reserved create pair matches exactly one create
-        // entry of the claims this unit won, with the owner derived from that claim's ledger key. Anything missing,
-        // ambiguous or differing aborts the unit.
+        // At freeze, before any evidence append (Addendum 9 R3): the newly reserved pairs equal, as whole pairs (target and
+        // epoch, sentinel, key, owner), exactly the pairs CreateEvidence.PairsOf derives from the claims this unit won. A
+        // missing, extra, duplicate or differing pair aborts the unit.
         CreatePairsMatched = CreatePairs.MatchAtFreeze(_winningClaims, _reservedCreates);
         if (!CreatePairsMatched.Value)
         {

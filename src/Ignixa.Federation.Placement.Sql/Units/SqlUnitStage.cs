@@ -8,7 +8,10 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// </summary>
 internal enum SqlUnitStage
 {
-    /// <summary>Freeze: a reserved create pair matched no create entry of the unit's winning claims (Addendum 9 R3).</summary>
+    /// <summary>
+    /// Freeze: the newly reserved create pairs did not equal, as whole pairs, the pairs the unit's winning claims owe: a
+    /// reserved pair no claim names, or a create claim whose pair was not reserved (Addendum 9 R3).
+    /// </summary>
     PairMatch,
 
     /// <summary>Freeze: an effective change was registered with no evidence (the permanent freeze guard).</summary>
