@@ -18,14 +18,25 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// The expectation encoded here is the documented reading: inside brackets '-' is literal first or last (or escaped),
 /// '.' and '_' are literal, and the class matches only characters outside it. "ranges only" is the control: it must
 /// match every punctuation value.
+/// <para>
+/// Finding (CI run 52309041646): the hyphen-last class <c>[^A-Za-z0-9._-]</c> misbehaves only on an <b>nvarchar</b>
+/// operand under <b>Latin1_General_100_BIN2</b>, whether that collation is explicit or the database default: '-' and '_'
+/// are then read as outside the class, while '.' is not. Hyphen first, hyphen escaped and the enumerated class are
+/// correct there. Every varchar form is correct in every database, Latin1_General_100_BIN2_UTF8 included, so unit/0002's
+/// CK_Activation_KeyId (a varchar BIN2_UTF8 column) accepted <c>federation-identity.1</c> in all three databases, the
+/// BIN2-default one included. unit/0005 therefore checks the key id by code point, not by any LIKE class. This test
+/// pins that finding as its one exception to the documented reading, and fails, with the whole table, on any other cell.
+/// </para>
 /// </remarks>
 public sealed class KeyIdPatternProbeTests(SqlServerContainer sql)
 {
+    private const string HyphenLast = "%[^A-Za-z0-9._-]%";
+
     // Pattern forms, without the N prefix; an ESCAPE character where the form needs one. AllowsPunctuation: whether
     // '-', '.' and '_' are in the class, so the documented result for them is "no match" (0).
     private static readonly (string Name, string Pattern, string? Escape, bool AllowsPunctuation)[] Variants =
     [
-        ("hyphen last (unit/0002, unit/0005)", "%[^A-Za-z0-9._-]%", null, true),
+        ("hyphen last (unit/0002; unit/0005 before the fix)", HyphenLast, null, true),
         ("hyphen first", "%[^-A-Za-z0-9._]%", null, true),
         ("hyphen escaped", "%[^A-Za-z0-9._!-]%", "!", true),
         ("ranges only (control)", "%[^A-Za-z0-9]%", null, false),
@@ -47,7 +58,7 @@ public sealed class KeyIdPatternProbeTests(SqlServerContainer sql)
     [InlineData("SQL_Latin1_General_CP1_CI_AS")]
     [InlineData("Latin1_General_100_CI_AS_SC")]
     [InlineData("Latin1_General_100_BIN2")]
-    public async Task TheKeyIdCharacterClass_FollowsTheDocumentedReading(string collation)
+    public async Task TheKeyIdCharacterClass_FollowsTheDocumentedReading_ExceptTheRecordedNvarcharBin2Case(string collation)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync(collation: collation);
         var table = new StringBuilder();
@@ -68,6 +79,16 @@ public sealed class KeyIdPatternProbeTests(SqlServerContainer sql)
                         new SqlParameter("@v", value));
                     row.Append(CultureInfo.InvariantCulture, $" {value}={matched}");
                     int documented = allowsPunctuation ? 0 : 1;
+
+                    // The finding this test pins: hyphen last, on an nvarchar operand under Latin1_General_100_BIN2
+                    // (explicit, or as the database default), reads '-' and '_' as outside the class.
+                    bool nvarcharBin2 = unicode
+                        && ((operand.Contains("Latin1_General_100_BIN2", StringComparison.Ordinal) && !operand.Contains("_UTF8", StringComparison.Ordinal))
+                            || (!operand.Contains("COLLATE", StringComparison.Ordinal) && collation == "Latin1_General_100_BIN2"));
+                    if (nvarcharBin2 && pattern == HyphenLast)
+                    {
+                        documented = value.Contains('-', StringComparison.Ordinal) || value.Contains('_', StringComparison.Ordinal) ? 1 : 0;
+                    }
                     if (matched != documented)
                     {
                         surprises.Add($"{contextName} | {variant} | {value}: {matched}, documented {documented}");
