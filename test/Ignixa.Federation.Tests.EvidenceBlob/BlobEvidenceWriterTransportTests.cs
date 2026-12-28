@@ -108,8 +108,8 @@ public sealed class BlobEvidenceWriterTransportTests
         store.Requests.ShouldBe([$"GET {receipt.BlobName}"]);
     }
 
-    // A body that ends before its stated length is a failed read, never a shorter document, and the 503 it becomes carries
-    // nothing that was read.
+    // A body shorter than its stated length is refused without its content, by the short read or, failing that, by
+    // decode: the 503 carries nothing that was read. It does not show which of the two refused it.
     [Fact]
     public async Task ATruncatedBody_IsRefused_WithoutItsContent()
     {
