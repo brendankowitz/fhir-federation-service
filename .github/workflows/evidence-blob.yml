@@ -1,0 +1,67 @@
+name: Evidence Blob
+
+# The internal Azure Blob evidence writer: the evidence writer contract suite and the writer's own race, survival and
+# missing-container tests against Azurite (mcr.microsoft.com/azure-storage/azurite, pinned by digest in the test fixture)
+# through Testcontainers, with a fresh blob container per test and no Azure. Skips fail the job, and the run must reach
+# its test count.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - src/Ignixa.Federation.Evidence.Blob/**
+      - test/Ignixa.Federation.Tests.EvidenceBlob/**
+      - test/Ignixa.Federation.Core.UnitTests/Evidence/EvidenceWriterContract.cs
+      - test/Ignixa.Federation.Core.UnitTests/Evidence/EvidenceWriterFixtures.cs
+      - src/Ignixa.Federation.Core/Evidence/**
+      - src/Ignixa.Federation.Core/Placement/**
+      - src/Ignixa.Federation.Core/*.csproj
+      - .github/workflows/evidence-blob.yml
+      - Directory.Packages.props
+      - Directory.Build.props
+      - global.json
+      - nuget.config
+      - .editorconfig
+      - .gitattributes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+concurrency:
+  group: evidence-blob-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  evidence-blob:
+    name: Evidence Blob
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build
+        run: dotnet build test/Ignixa.Federation.Tests.EvidenceBlob/Ignixa.Federation.Tests.EvidenceBlob.csproj -c Release -warnaserror
+
+      # Raise this count when tests are added; it catches tests that silently stop being discovered. It is the contract
+      # suite's 54 (each theory row counts) plus the writer's own 11.
+      - name: Container tests
+        run: >-
+          dotnet run --project test/Ignixa.Federation.Tests.EvidenceBlob/Ignixa.Federation.Tests.EvidenceBlob.csproj
+          --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
+          --minimum-expected-tests 65
