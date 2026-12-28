@@ -866,7 +866,8 @@ A catalog write is decided by the keys its `OUTPUT` returns. A trigger, or anyth
 | Latest attempt on a ledger read's key (`SqlMutationLedger.LatestLedgerAttempt`) | Sought | `FORCESEEK`, as for a unit opening |
 | Settlement's membership and receipts of the attempt (`SqlAttemptSettler.ReadAttempt`: `PendingMembership` through `IX_PendingMembership_AttemptId`, `Receipt` through the prefix of `PK_Receipt`) | Sought | `FORCESEEK`: several rows each |
 | Settlement's predecessor receipt by position (`SqlAttemptSettler.ReadPosition`) | Not run (no external predecessor in that test) | `FORCESEEK`: one row, but by `UQ_Receipt_Position` and a key lookup, the shape the chain head read's join had when it scanned |
-| Settlement's attempt row, seal row and a dependency's manifest hash (`ReadAttempt`, `ReadManifestHash`) | Sought | Unhinted: one row each, by primary key |
+| Settlement's attempt row and seal row (`ReadAttempt`) | Sought | Unhinted: one row each, by primary key |
+| A dependency's manifest hash in settlement (`ReadManifestHash`) | Not run (no dependency in that test) | Unhinted: one row, by primary key |
 | A claim's read-back of its identities (`SqlMutationLedger.VerifyIdentities`) | Not checked (no ledger rows held) | `FORCESEEK` on `PK_OperationIdentity`'s `LedgerKey` prefix: L is only its first column |
 | A replay read's identities (`SqlMutationLedger.ReadIntent`, its second statement) | Not checked (no ledger rows held) | `FORCESEEK`, as for the claim. The intent itself is one row by primary key and stays unhinted |
 
