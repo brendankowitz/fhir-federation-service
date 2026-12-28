@@ -1,0 +1,118 @@
+using System.Globalization;
+using System.Text;
+using Ignixa.Federation.Placement.Sql;
+using Microsoft.Data.SqlClient;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.PlacementSql;
+
+/// <summary>
+/// A probe of how SQL Server evaluates the LIKE character classes the migrations use, after #184's first container run
+/// refused the fixture key id <c>federation-identity.1</c> at unit/0005's
+/// <c>@keyId COLLATE Latin1_General_100_BIN2 LIKE N'%[^A-Za-z0-9._-]%'</c>. For each database default collation the
+/// tests use (and a BIN2 one), it evaluates each pattern form against '-', '.' and '_' (each between a letter and a
+/// digit) and the fixture key, for an nvarchar and a varchar operand, under an explicit binary collation and under the
+/// database default, and checks unit/0002's CK_Activation_KeyId on a hyphenated key. The whole truth table is written to
+/// the test output and is the assertion message, so one run shows every cell.
+/// </summary>
+/// <remarks>
+/// The expectation encoded here is the documented reading: inside brackets '-' is literal first or last (or escaped),
+/// '.' and '_' are literal, and the class matches only characters outside it. "ranges only" is the control: it must
+/// match every punctuation value.
+/// </remarks>
+public sealed class KeyIdPatternProbeTests(SqlServerContainer sql)
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    // Pattern forms, without the N prefix; an ESCAPE character where the form needs one. AllowsPunctuation: whether
+    // '-', '.' and '_' are in the class, so the documented result for them is "no match" (0).
+    private static readonly (string Name, string Pattern, string? Escape, bool AllowsPunctuation)[] Variants =
+    [
+        ("hyphen last (unit/0002, unit/0005)", "%[^A-Za-z0-9._-]%", null, true),
+        ("hyphen first", "%[^-A-Za-z0-9._]%", null, true),
+        ("hyphen escaped", "%[^A-Za-z0-9._!-]%", "!", true),
+        ("ranges only (control)", "%[^A-Za-z0-9]%", null, false),
+        ("enumerated, hyphen first", "%[^-._ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]%", null, true),
+    ];
+
+    // Operand contexts: how the value is typed and collated before LIKE, and whether the pattern is nvarchar.
+    private static readonly (string Name, string Operand, bool Unicode)[] Contexts =
+    [
+        ("nvarchar COLLATE Latin1_General_100_BIN2 (unit/0005)", "CONVERT(nvarchar(100), @v) COLLATE Latin1_General_100_BIN2", true),
+        ("varchar COLLATE Latin1_General_100_BIN2_UTF8 (CK_Activation_KeyId)", "CONVERT(varchar(100), @v) COLLATE Latin1_General_100_BIN2_UTF8", false),
+        ("nvarchar, database default", "CONVERT(nvarchar(100), @v)", true),
+        ("varchar, database default", "CONVERT(varchar(100), @v)", false),
+    ];
+
+    private static readonly string[] Values = ["a-1", "a.1", "a_1", "federation-identity.1"];
+
+    [Theory]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS")]
+    [InlineData("Latin1_General_100_CI_AS_SC")]
+    [InlineData("Latin1_General_100_BIN2")]
+    public async Task TheKeyIdCharacterClass_FollowsTheDocumentedReading(string collation)
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync(collation: collation);
+        var table = new StringBuilder();
+        var surprises = new List<string>();
+        table.AppendLine(CultureInfo.InvariantCulture, $"database default {collation}; 1 = LIKE matched (a character outside the class)");
+
+        foreach ((string contextName, string operand, bool unicode) in Contexts)
+        {
+            foreach ((string variant, string pattern, string? escape, bool allowsPunctuation) in Variants)
+            {
+                var row = new StringBuilder();
+                foreach (string value in Values)
+                {
+                    string literal = (unicode ? "N'" : "'") + pattern + "'";
+                    string escapeClause = escape is null ? string.Empty : $" ESCAPE '{escape}'";
+                    int matched = await db.ScalarAsync<int>(
+                        $"SELECT CASE WHEN {operand} LIKE {literal}{escapeClause} THEN 1 ELSE 0 END;",
+                        new SqlParameter("@v", value));
+                    row.Append(CultureInfo.InvariantCulture, $" {value}={matched}");
+                    int documented = allowsPunctuation ? 0 : 1;
+                    if (matched != documented)
+                    {
+                        surprises.Add($"{contextName} | {variant} | {value}: {matched}, documented {documented}");
+                    }
+                }
+
+                table.AppendLine(CultureInfo.InvariantCulture, $"{contextName} | {variant} |{row}");
+            }
+        }
+
+        // placement/0002's hex class, ranges only, under the varchar binary collation its column uses.
+        foreach ((string value, int documented) in new[] { ("0a9f", 0), ("0g9f", 1) })
+        {
+            int matched = await db.ScalarAsync<int>(
+                "SELECT CASE WHEN CONVERT(varchar(100), @v) COLLATE Latin1_General_100_BIN2_UTF8 LIKE '%[^0-9a-f]%' THEN 1 ELSE 0 END;",
+                new SqlParameter("@v", value));
+            table.AppendLine(CultureInfo.InvariantCulture, $"placement/0002 hex class | {value}={matched}");
+            if (matched != documented)
+            {
+                surprises.Add($"placement/0002 hex class | {value}: {matched}, documented {documented}");
+            }
+        }
+
+        // unit/0002's CK_Activation_KeyId on the fixture's hyphenated key, in this database.
+        string check;
+        try
+        {
+            await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (NEWID(), DB_NAME(), 'Closed', 0, @k);",
+                new SqlParameter("@k", "federation-identity.1"));
+            check = "accepted";
+        }
+        catch (Exception error) when (error is SqlException or PlacementSchemaException)
+        {
+            check = "refused or not migrated: " + error.Message;
+            surprises.Add("CK_Activation_KeyId on federation-identity.1: " + check);
+        }
+
+        table.AppendLine(CultureInfo.InvariantCulture, $"CK_Activation_KeyId, federation-identity.1: {check}");
+        TestContext.Current.TestOutputHelper?.WriteLine(table.ToString());
+
+        surprises.ShouldBeEmpty(table.ToString());
+    }
+}

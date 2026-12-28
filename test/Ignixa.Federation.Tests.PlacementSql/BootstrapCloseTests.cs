@@ -100,6 +100,38 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await NothingWrittenAsync(db);
     }
 
+    // Every character class the key id allows is accepted, and stored exactly, in the default test database and in one
+    // with a supplementary-character collation: letters of both cases, digits, '.', '_', and '-' first, inside and last.
+    [Theory]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "ABCXYZ")]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "abcxyz")]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "0123456789")]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "a.b")]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "a_b")]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "-ab")]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "a-b")]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "ab-")]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS", "federation-identity.1")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "ABCXYZ")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "abcxyz")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "0123456789")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "a.b")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "a_b")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "-ab")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "a-b")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "ab-")]
+    [InlineData("Latin1_General_100_CI_AS_SC", "federation-identity.1")]
+    public async Task Bootstrap_AcceptsEveryAllowedKeyIdCharacter_AndStoresItExactly(string collation, string keyId)
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync(collation: collation);
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+
+        (await BootstrapAsync(db, Guid.NewGuid(), keyId: keyId)).ShouldBe(1);
+
+        (await db.ScalarAsync<string>("SELECT [KeyId] FROM [unit].[Activation];")).ShouldBe(keyId);
+        (await db.ScalarAsync<int>("SELECT DATALENGTH([KeyId]) FROM [unit].[Activation];")).ShouldBe(System.Text.Encoding.ASCII.GetByteCount(keyId));
+    }
+
     [Fact]
     public async Task Bootstrap_WithA64CharacterKeyId_StoresItExactly()
     {
@@ -303,18 +335,27 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await caller.OpenAsync(Ct);
         await using SqlTransaction calling = (SqlTransaction)await caller.BeginTransactionAsync(Ct);
         short session = await SessionAsync(caller, calling);
-#pragma warning disable CA2025 // Awaited below, inside this scope, before the connection and the transaction are disposed.
-        Task<long?> bootstrap = ActivationProcedures.BootstrapAsync(caller, calling, Guid.NewGuid(), Activation, db.Name, LedgerFixture.KeyId);
+        using var cancel = new CancellationTokenSource();
+#pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
+        Task<long?> bootstrap = ActivationProcedures.BootstrapAsync(caller, calling, Guid.NewGuid(), Activation, db.Name, LedgerFixture.KeyId, cancel.Token);
 #pragma warning restore CA2025
+        try
+        {
+            (await WaitForLockRequestAsync(db, session)).ShouldBe("RangeX-X");
+            (await LocksAsync(db, session, "GRANT")).ShouldBeEmpty("nothing is inserted before exclusive F is granted");
+            bootstrap.IsCompleted.ShouldBeFalse();
 
-        (await WaitForLockRequestAsync(db, session)).ShouldBe("RangeX-X");
-        (await LocksAsync(db, session, "GRANT")).ShouldBeEmpty("nothing is inserted before exclusive F is granted");
-        bootstrap.IsCompleted.ShouldBeFalse();
-
-        await holding.RollbackAsync(Ct);
-        (await bootstrap).ShouldBe(1);
-        await calling.CommitAsync(Ct);
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(1);
+            await holding.RollbackAsync(Ct);
+            (await bootstrap).ShouldBe(1);
+            await calling.CommitAsync(Ct);
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(1);
+        }
+        finally
+        {
+            // A pending call must end before its transaction and connection are disposed, or the disposal fails and hides
+            // the first failure.
+            await ActivationProcedures.DrainAsync(bootstrap, cancel);
+        }
     }
 
     // Exclusive F on the row: with another session holding shared F (S on the row), a close waits at its first
@@ -335,19 +376,26 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await caller.OpenAsync(Ct);
         await using SqlTransaction calling = (SqlTransaction)await caller.BeginTransactionAsync(Ct);
         short session = await SessionAsync(caller, calling);
-#pragma warning disable CA2025 // Awaited below, inside this scope, before the connection and the transaction are disposed.
-        Task<long?> close = ActivationProcedures.CloseAsync(caller, calling, Guid.NewGuid(), Activation, RecoveryA, 1);
+        using var cancel = new CancellationTokenSource();
+#pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
+        Task<long?> close = ActivationProcedures.CloseAsync(caller, calling, Guid.NewGuid(), Activation, RecoveryA, 1, cancel.Token);
 #pragma warning restore CA2025
+        try
+        {
+            (await WaitForLockRequestAsync(db, session)).ShouldBe("X");
+            (await LocksAsync(db, session, "GRANT")).ShouldBeEmpty("nothing is written before exclusive F is granted");
+            close.IsCompleted.ShouldBeFalse();
+            (await ActivationAsync(db)).ShouldBe(before);
 
-        (await WaitForLockRequestAsync(db, session)).ShouldBe("X");
-        (await LocksAsync(db, session, "GRANT")).ShouldBeEmpty("nothing is written before exclusive F is granted");
-        close.IsCompleted.ShouldBeFalse();
-        (await ActivationAsync(db)).ShouldBe(before);
-
-        await holding.RollbackAsync(Ct);
-        (await close).ShouldBe(2);
-        await calling.CommitAsync(Ct);
-        (await TransitionsAsync(db)).Count.ShouldBe(2);
+            await holding.RollbackAsync(Ct);
+            (await close).ShouldBe(2);
+            await calling.CommitAsync(Ct);
+            (await TransitionsAsync(db)).Count.ShouldBe(2);
+        }
+        finally
+        {
+            await ActivationProcedures.DrainAsync(close, cancel);
+        }
     }
 
     [Fact]

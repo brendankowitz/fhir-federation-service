@@ -604,38 +604,48 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     {
         await using TestDatabase db = await ActivatedAsync();
         SqlPlacementUnits units = Units(db);
-        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
         await using var closer = new SqlConnection(db.ConnectionString);
         await closer.OpenAsync(Ct);
         await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(Ct);
         short session = await BootstrapCloseTests.SessionAsync(closer, closing);
-        Task<long?> close;
+        using var cancel = new CancellationTokenSource();
+        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        Task<long?> close = Task.FromResult<long?>(null);
         try
         {
-#pragma warning disable CA2025 // Awaited below, inside this scope, before the connection and the transaction are disposed.
-            close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 0);
+            try
+            {
+#pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
+                close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 0, cancel.Token);
 #pragma warning restore CA2025
-            (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
-            close.IsCompleted.ShouldBeFalse("the close's first read waits for the open unit's shared F");
-            (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
+                (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
+                close.IsCompleted.ShouldBeFalse("the close's first read waits for the open unit's shared F");
+                (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
 
-            await open.CommitAsync([], Ct);
+                await open.CommitAsync([], Ct);
+            }
+            finally
+            {
+                await open.DisposeAsync();
+            }
+
+            (await close.WaitAsync(Long, Ct)).ShouldBe(1);
+
+            // The close now holds exclusive F, uncommitted. A unit opening now waits behind it until it commits.
+            Task<SqlPlacementUnitOfWork> waiting = units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '2')), Ct);
+            await WaitForRowLockWaitAsync(db);
+            waiting.IsCompleted.ShouldBeFalse("the opening unit waits behind exclusive F");
+
+            await closing.CommitAsync(Ct);
+            await Should.ThrowAsync<PlacementUnavailableException>(() => waiting.WaitAsync(Long, Ct));
+            await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '3')), Ct));
         }
         finally
         {
-            await open.DisposeAsync();
+            // A pending close must end before its transaction and connection are disposed, or the disposal fails and
+            // hides the first failure.
+            await ActivationProcedures.DrainAsync(close, cancel);
         }
-
-        (await close.WaitAsync(Long, Ct)).ShouldBe(1);
-
-        // The close now holds exclusive F, uncommitted. A unit opening now waits behind it until it commits.
-        Task<SqlPlacementUnitOfWork> waiting = units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '2')), Ct);
-        await WaitForRowLockWaitAsync(db);
-        waiting.IsCompleted.ShouldBeFalse("the opening unit waits behind exclusive F");
-
-        await closing.CommitAsync(Ct);
-        await Should.ThrowAsync<PlacementUnavailableException>(() => waiting.WaitAsync(Long, Ct));
-        await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '3')), Ct));
     }
 
     /// <summary>
@@ -647,30 +657,38 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     {
         await using TestDatabase db = await ActivatedAsync();
         SqlPlacementUnits units = Units(db);
-        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
         await using var closer = new SqlConnection(db.ConnectionString);
         await closer.OpenAsync(Ct);
         await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(Ct);
         short session = await BootstrapCloseTests.SessionAsync(closer, closing);
-        Task<long?> close;
+        using var cancel = new CancellationTokenSource();
+        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        Task<long?> close = Task.FromResult<long?>(null);
         try
         {
-#pragma warning disable CA2025 // Awaited below, inside this scope, before the connection and the transaction are disposed.
-            close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 5);
+            try
+            {
+#pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
+                close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 5, cancel.Token);
 #pragma warning restore CA2025
-            (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
-            close.IsCompleted.ShouldBeFalse("the stale close still waits at its first read");
+                (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
+                close.IsCompleted.ShouldBeFalse("the stale close still waits at its first read");
 
-            await open.CommitAsync([], Ct);
+                await open.CommitAsync([], Ct);
+            }
+            finally
+            {
+                await open.DisposeAsync();
+            }
+
+            SqlException refused = await Should.ThrowAsync<SqlException>(() => close.WaitAsync(Long, Ct));
+            refused.Number.ShouldBe(51036);
+            (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
         }
         finally
         {
-            await open.DisposeAsync();
+            await ActivationProcedures.DrainAsync(close, cancel);
         }
-
-        SqlException refused = await Should.ThrowAsync<SqlException>(() => close.WaitAsync(Long, Ct));
-        refused.Number.ShouldBe(51036);
-        (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
     }
 
     /// <summary>
