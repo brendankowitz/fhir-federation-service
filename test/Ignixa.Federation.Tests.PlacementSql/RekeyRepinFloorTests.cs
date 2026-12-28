@@ -6,8 +6,8 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.PlacementSql;
 
 /// <summary>
-/// The recovery identity's re-key, re-pin and seal-key-floor procedures (<c>unit/0007_rekey_activation</c>,
-/// <c>unit/0008_repin_activation</c> and <c>unit/0009_raise_seal_key_floor</c>, vNext A3.4a-3, Addendum 17) against a real
+/// The recovery identity's re-key, re-pin and seal-key-floor procedures (<c>unit/0008_rekey_activation</c>,
+/// <c>unit/0009_repin_activation</c> and <c>unit/0010_raise_seal_key_floor</c>, vNext A3.4a-3, Addendum 17) against a real
 /// SQL Server. Each takes exclusive F first, refuses forced delayed durability, names its destination database, resolves a
 /// lost reply only by an exact match on kind, recovery, activation and evidence digest, compares the expected
 /// <c>GateVersion</c>, raises it by one, clears the approval and records one transition. Re-key moves a restored copy to a
@@ -108,6 +108,7 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
         (await RowAsync(db)).ShouldBe(
             $"{Fresh}|{db.Name}|Closed|1|0|{LedgerFixture.KeyId}|{Hex(0x11)}|1|1|1|{RecoveryA}|1|NULL|NULL|{Source}|platform");
         (await TransitionsAsync(db)).ShouldBe([$"{transition}|1|Rekey|{Fresh}|{RecoveryA}|{AuthorizationHex}"]);
+        (await db.ScalarAsync<Guid>("SELECT [PredecessorActivationId] FROM [unit].[GateTransition];")).ShouldBe(Source);
     }
 
     // A Closed copy whose active recovery re-keys it continues under that recovery; the history is kept.
@@ -303,7 +304,7 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
 
     // A lost reply: the retry returns the recorded version after later transitions moved the version. The row then names
     // this database (state (b)), so the old name is no longer compared: a retry with another old name still succeeds,
-    // because only the authorization digest binds it (unit/0007's header).
+    // because only the authorization digest binds it (unit/0008's header).
     [Fact]
     public async Task ARekeyRetry_ReturnsTheOriginalOutcome_AfterTheVersionMoved_WhateverOldNameItCarries()
     {
@@ -343,6 +344,74 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
 
         (await RowAsync(db)).ShouldBe(before);
         (await TransitionsAsync(db)).Count.ShouldBe(4);
+    }
+
+    // The lineage is kept in the history (unit/0007_gate_transition_predecessor): each Rekey records its predecessor, so an
+    // activation id never comes back, even the first one of an upgraded pre-gate row, which no transition records as an
+    // ActivationId. A -> B -> C -> A is refused on an upgraded row at GateVersion 0, a migrated row at 1, and a
+    // bootstrapped row, with the row and the history unchanged.
+    [Theory]
+    [InlineData("upgraded at version 0")]
+    [InlineData("migrated at version 1")]
+    [InlineData("bootstrapped")]
+    public async Task Rekey_BackToAnEarlierActivationInTheLineage_IsRefused(string start)
+    {
+        TestDatabase db;
+        long version;
+        if (start == "bootstrapped")
+        {
+            db = await MigratedAsync();
+            await BootstrapAsync(db);
+            version = 1;
+        }
+        else
+        {
+            (db, version, _) = await UpgradedAsync(wasOpen: start == "migrated at version 1");
+        }
+
+        await using (db)
+        {
+            Guid b = Guid.NewGuid();
+            Guid c = Guid.NewGuid();
+            await RenameRowAsync(db, "source_one");
+            (await RekeyAsync(db, RekeyArgs(db, Guid.NewGuid(), expected: version) with { ActivationId = b, ExpectedOldDatabaseName = "source_one" })).ShouldBe(version + 1);
+            await RenameRowAsync(db, "source_two");
+            (await RekeyAsync(db, RekeyArgs(db, Guid.NewGuid(), expected: version + 1) with { PredecessorActivationId = b, ActivationId = c, ExpectedOldDatabaseName = "source_two" })).ShouldBe(version + 2);
+            await RenameRowAsync(db, "source_three");
+            string before = await RowAsync(db);
+            IReadOnlyList<string> history = await TransitionsAsync(db);
+
+            await RefusedAsync(
+                RekeyActivationUsed,
+                () => RekeyAsync(db, RekeyArgs(db, Guid.NewGuid(), expected: version + 2) with { PredecessorActivationId = c, ActivationId = Source, ExpectedOldDatabaseName = "source_three" }));
+            await RefusedAsync(
+                RekeyActivationUsed,
+                () => RekeyAsync(db, RekeyArgs(db, Guid.NewGuid(), expected: version + 2) with { PredecessorActivationId = c, ActivationId = b, ExpectedOldDatabaseName = "source_three" }));
+
+            (await RowAsync(db)).ShouldBe(before);
+            (await TransitionsAsync(db)).ShouldBe(history);
+            (await db.ColumnAsync("SELECT LOWER(CONVERT(varchar(36), [PredecessorActivationId])) FROM [unit].[GateTransition] WHERE [Kind] = 'Rekey' ORDER BY [GateVersion];"))
+                .ShouldBe([Source.ToString(), b.ToString()]);
+        }
+    }
+
+    // A retry is bound by the recorded transition's predecessor: a row edited so that state (b) names another predecessor
+    // lets that retry past the pair check, and the transition refuses it.
+    [Fact]
+    public async Task ARekeyRetry_WhosePredecessorIsNotTheRecordedOne_IsRefused()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await ReadyAsync(Procedure.Rekey, db);
+        Guid transition = Guid.NewGuid();
+        await RekeyAsync(db, RekeyArgs(db, transition, expected: 2));
+        Guid other = Guid.NewGuid();
+        await db.ExecuteAsync("UPDATE [unit].[Activation] SET [PredecessorActivationId] = @other;", new SqlParameter("@other", other));
+        string before = await RowAsync(db);
+
+        await RefusedAsync(RekeyTransitionMismatch, () => RekeyAsync(db, RekeyArgs(db, transition, expected: 2) with { PredecessorActivationId = other }));
+
+        (await RowAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).Count.ShouldBe(3);
     }
 
     // An activation id is never reused: not the row's recorded predecessor, and not one any transition records.

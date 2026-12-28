@@ -4,7 +4,7 @@ using System.Text;
 
 namespace Ignixa.Federation.Tests.PlacementSql;
 
-/// <summary>The arguments of <c>[unit].[RekeyActivation]</c> (unit/0007); a null member is sent as a typed NULL.</summary>
+/// <summary>The arguments of <c>[unit].[RekeyActivation]</c> (unit/0008); a null member is sent as a typed NULL.</summary>
 internal sealed record RekeyArguments(
     Guid? TransitionId,
     Guid? RecoveryId,
@@ -15,7 +15,7 @@ internal sealed record RekeyArguments(
     string? DatabaseName,
     byte[]? AuthorizationDigest);
 
-/// <summary>The arguments of <c>[unit].[RepinActivation]</c> (unit/0008); a null member is sent as a typed NULL.</summary>
+/// <summary>The arguments of <c>[unit].[RepinActivation]</c> (unit/0009); a null member is sent as a typed NULL.</summary>
 internal sealed record RepinArguments(
     Guid? TransitionId,
     Guid? ActivationId,
@@ -26,11 +26,11 @@ internal sealed record RepinArguments(
     int? PolicyVersion,
     long? TopologyGeneration)
 {
-    /// <summary>The domain tag unit/0008 hashes first, as ASCII bytes.</summary>
+    /// <summary>The domain tag unit/0009 hashes first, as ASCII bytes.</summary>
     public const string Tag = "ignixa.activation.repin.v1";
 
     /// <summary>
-    /// The EvidenceDigest unit/0008 records, computed independently of SQL Server: SHA-256 over the tag's ASCII bytes,
+    /// The EvidenceDigest unit/0009 records, computed independently of SQL Server: SHA-256 over the tag's ASCII bytes,
     /// the 32 registry bytes, the policy version as 4 big-endian bytes and the topology generation as 8 big-endian bytes.
     /// </summary>
     public byte[] Digest()
@@ -46,7 +46,7 @@ internal sealed record RepinArguments(
     }
 }
 
-/// <summary>The arguments of <c>[unit].[RaiseSealKeyFloor]</c> (unit/0009); a null member is sent as a typed NULL.</summary>
+/// <summary>The arguments of <c>[unit].[RaiseSealKeyFloor]</c> (unit/0010); a null member is sent as a typed NULL.</summary>
 internal sealed record FloorArguments(
     Guid? TransitionId,
     Guid? ActivationId,
@@ -55,11 +55,11 @@ internal sealed record FloorArguments(
     string? DatabaseName,
     int? SealKeyFloor)
 {
-    /// <summary>The domain tag unit/0009 hashes first, as ASCII bytes.</summary>
+    /// <summary>The domain tag unit/0010 hashes first, as ASCII bytes.</summary>
     public const string Tag = "ignixa.activation.raise-seal-key-floor.v1";
 
     /// <summary>
-    /// The EvidenceDigest unit/0009 records, computed independently of SQL Server: SHA-256 over the tag's ASCII bytes and
+    /// The EvidenceDigest unit/0010 records, computed independently of SQL Server: SHA-256 over the tag's ASCII bytes and
     /// the floor as 4 big-endian bytes.
     /// </summary>
     public byte[] Digest()

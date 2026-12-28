@@ -301,6 +301,42 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         }
     }
 
+    // unit/0007_gate_transition_predecessor: PredecessorActivationId is set exactly on a Rekey transition, the lineage that
+    // keeps an activation id from coming back. Both directions, for every A3.4a kind.
+    [Theory]
+    [InlineData("Rekey", true, true)]
+    [InlineData("Rekey", false, false)]
+    [InlineData("MigrationClose", false, true)]
+    [InlineData("MigrationClose", true, false)]
+    [InlineData("Bootstrap", false, true)]
+    [InlineData("Bootstrap", true, false)]
+    [InlineData("Close", false, true)]
+    [InlineData("Close", true, false)]
+    [InlineData("Repin", false, true)]
+    [InlineData("Repin", true, false)]
+    [InlineData("RaiseSealKeyFloor", false, true)]
+    [InlineData("RaiseSealKeyFloor", true, false)]
+    [InlineData("RaiseCatalogCounter", false, true)]
+    [InlineData("RaiseCatalogCounter", true, false)]
+    public async Task ATransitionCarriesAPredecessor_ExactlyWhenItIsARekey(string kind, bool withPredecessor, bool accepted)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        bool withRecovery = kind is not ("MigrationClose" or "Bootstrap");
+
+        if (accepted)
+        {
+            await InsertTransitionAsync(db, kind, withRecovery, withPredecessor);
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(1);
+        }
+        else
+        {
+            SqlException error = await Should.ThrowAsync<SqlException>(() => InsertTransitionAsync(db, kind, withRecovery, withPredecessor));
+            error.Number.ShouldBe(ConstraintViolation);
+            error.Message.ShouldContain("CK_GateTransition_Predecessor");
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(0);
+        }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(2)]
@@ -370,11 +406,18 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(0);
     }
 
-    private static Task InsertTransitionAsync(TestDatabase db, string kind, bool withRecovery) =>
+    // A transition row with the recovery its test chooses. The re-key predecessor (unit/0007_gate_transition_predecessor)
+    // defaults to what the kind requires, so only the CHECK under test can refuse the row; a test about that CHECK passes
+    // it explicitly.
+    private static Task InsertTransitionAsync(TestDatabase db, string kind, bool withRecovery, bool? withPredecessor = null) =>
         db.ExecuteAsync(
-            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 1, @kind, @recovery, NEWID(), NULL);",
+            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest], [PredecessorActivationId]) VALUES (NEWID(), 1, @kind, @recovery, NEWID(), NULL, @predecessor);",
             new SqlParameter("@kind", kind),
-            new SqlParameter("@recovery", System.Data.SqlDbType.UniqueIdentifier) { Value = withRecovery ? Guid.NewGuid() : DBNull.Value });
+            new SqlParameter("@recovery", System.Data.SqlDbType.UniqueIdentifier) { Value = withRecovery ? Guid.NewGuid() : DBNull.Value },
+            new SqlParameter("@predecessor", System.Data.SqlDbType.UniqueIdentifier)
+            {
+                Value = (withPredecessor ?? string.Equals(kind, "Rekey", StringComparison.Ordinal)) ? Guid.NewGuid() : DBNull.Value,
+            });
 
     private static async Task RefusedByTheGateCheckAsync(Func<Task> write)
     {
