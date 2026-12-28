@@ -232,6 +232,33 @@ public sealed class LedgerReplayFacts
     /// <returns>A redacted description.</returns>
     public override string ToString() => $"LedgerReplayFacts {{ Identities = {Identities.Count}, <redacted> }}";
 
+    /// <summary>
+    /// Returns whether these facts are the image of the given sealed facts (#152): equal in every field but the claim-facts
+    /// hash, the one excluded field, which these facts must not carry and the sealed facts must.
+    /// </summary>
+    /// <param name="sealedFacts">The facts the store sealed, carrying the claim-facts hash.</param>
+    /// <returns><see langword="true"/> when the two encode byte-equal once these facts take the sealed facts' hash.</returns>
+    public bool IsImageOf(LedgerReplayFacts sealedFacts)
+    {
+        ArgumentNullException.ThrowIfNull(sealedFacts);
+        if (ClaimFactsHash is not null || sealedFacts.ClaimFactsHash is not { } hash)
+        {
+            return false;
+        }
+
+        byte[] expected = sealedFacts.Encode();
+        byte[] actual = WithClaimFactsHash(hash).Encode();
+        try
+        {
+            return actual.AsSpan().SequenceEqual(expected);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(expected);
+            CryptographicOperations.ZeroMemory(actual);
+        }
+    }
+
     /// <summary>Encodes the facts in format v1.</summary>
     /// <exception cref="InvalidOperationException">The facts carry no claim-facts hash yet.</exception>
     internal byte[] Encode() =>

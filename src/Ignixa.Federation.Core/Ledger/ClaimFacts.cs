@@ -266,7 +266,7 @@ public sealed class ClaimFacts
     {
         ArgumentNullException.ThrowIfNull(protector);
         ArgumentNullException.ThrowIfNull(replay);
-        if (replay.ClaimFactsHash is not null || !IsImageOf(replay))
+        if (replay.ClaimFactsHash is not null || !Describes(replay))
         {
             throw new ArgumentException("The replay facts must be this claim's, with no claim-facts hash yet.", nameof(replay));
         }
@@ -398,7 +398,7 @@ public sealed class ClaimFacts
             ClaimFacts facts = ReadClaim(ref reader);
             LedgerReplayFacts image = LedgerReplayFacts.DecodeImage(reader.Next());
             reader.End();
-            if (!facts.IsImageOf(image))
+            if (!facts.Describes(image))
             {
                 throw new InvalidDataException(Malformed);
             }
@@ -453,7 +453,7 @@ public sealed class ClaimFacts
     }
 
     // Whether the replay facts describe this claim: its admission, its interaction kind and exactly its entries' identities.
-    private bool IsImageOf(LedgerReplayFacts replay)
+    private bool Describes(LedgerReplayFacts replay)
     {
         QualifiedIdentity[] entries = [.. EntryIdentities];
         return replay.AdmissionId == AdmissionId

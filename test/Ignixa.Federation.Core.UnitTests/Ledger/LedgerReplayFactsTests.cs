@@ -238,6 +238,33 @@ public sealed class LedgerReplayFactsTests
         rebuilt.Encode().ShouldBe(admitted.WithClaimFactsHash(LedgerFixture.ClaimFactsHash).Encode());
     }
 
+    // #152, design §4: the image a claim's facts carry is the SQL copy in every field but the claim-facts hash, the one
+    // excluded field. Any other difference, or a hash on the image or none on the copy, is not a match.
+    public static TheoryData<string> ImageMismatches => ["none", "fingerprint", "admission", "identities", "caller", "image hash", "copy without hash"];
+
+    [Theory]
+    [MemberData(nameof(ImageMismatches))]
+    public void AnImage_MatchesOnlyTheSealedCopyItWasTakenFrom(string change)
+    {
+        var fixture = new LedgerFixture();
+        LedgerReplayFacts copy = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash);
+        LedgerReplayFacts image = change switch
+        {
+            "fingerprint" => fixture.Facts(fingerprint: new string('f', 64)),
+            "admission" => fixture.Facts(admissionId: Guid.NewGuid()),
+            "identities" => fixture.Facts(identities: [fixture.Identities[0], Identity("Observation", "o1")]),
+            "caller" => fixture.Facts(stableCaller: "another-caller"),
+            "image hash" => fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash),
+            _ => fixture.Facts(),
+        };
+        if (change == "copy without hash")
+        {
+            copy = fixture.Facts();
+        }
+
+        image.IsImageOf(copy).ShouldBe(change == "none");
+    }
+
     private static QualifiedIdentity Identity(string type, string id) =>
         new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse(type), ResourceId.Parse(id));
 
