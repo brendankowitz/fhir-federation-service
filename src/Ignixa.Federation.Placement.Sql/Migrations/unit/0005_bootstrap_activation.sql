@@ -16,9 +16,9 @@
 --     bootstrap, and a database reached by mistake is refused rather than recorded. It is a routing check, so it comes
 --     before a retry is resolved: a retry sent to the wrong database fails rather than reporting success;
 --   * @keyId must be 1 to 64 characters of the alphabet CK_Activation_KeyId allows (A-Z, a-z, 0-9, '.', '_', '-'),
---     checked on the nvarchar argument with a binary collation and its byte length, so trailing spaces, look-alike
---     letters, a letter a varchar code page would best-fit to ASCII (an a with a macron becomes a under CP1252) and
---     anything longer are refused (51028) before it is converted to the column's varchar;
+--     checked on the nvarchar argument by its byte length first and then with a binary collation, so trailing spaces,
+--     look-alike letters, a letter a varchar code page would best-fit to ASCII (an a with a macron becomes a under
+--     CP1252) and anything longer are refused (51028) before it is converted to the column's varchar;
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Bootstrap', RecoveryId NULL, the same ActivationId
 --     and EvidenceDigest NULL. Any other recorded row under that id is refused (51025). It is never resolved by
@@ -34,9 +34,10 @@
 --   * the activation row and the transition are inserted, and both are read back whole with locking reads: every
 --     column the row was meant to have, the database name, key id and server compared byte for byte, and every column
 --     it leaves NULL still NULL (51027 when anything differs).
--- @databaseName and @keyId are nvarchar and declared one character longer than any valid value, so a longer argument,
--- which SQL Server truncates to the parameter's length, still arrives too long and is refused; neither is converted
--- before it is checked.
+-- @databaseName and @keyId are nvarchar(max), so no argument is narrowed at the boundary: a fixed length would let SQL
+-- Server truncate a longer argument, and under a supplementary-character (_SC) collation it truncates before a surrogate
+-- pair, which can drop a trailing emoji and leave a valid value. Each is checked by its byte length first, then by its
+-- content, and only then converted.
 -- The outcome is the OUTPUT parameter @gateVersion, 1 on success or a matching retry, NULL until every check has
 -- passed; never a result set (a trigger can return one). A caller uses ExecuteNonQuery and ignores any result set.
 -- Supported boundary, as for placement/0004: the verified schema has no DML trigger on any [unit] table (VerifyAsync
@@ -49,8 +50,8 @@ EXEC (N'
 CREATE PROCEDURE [unit].[BootstrapActivation]
     @transitionId uniqueidentifier,
     @activationId uniqueidentifier,
-    @databaseName nvarchar(129),
-    @keyId nvarchar(65),
+    @databaseName nvarchar(max),
+    @keyId nvarchar(max),
     @gateVersion bigint OUTPUT
 AS
 BEGIN
@@ -73,11 +74,16 @@ BEGIN
        OR @activationId = ''00000000-0000-0000-0000-000000000000''
         THROW 51022, N''A bootstrap needs a transition id and an activation id that are not all zero, a database name and a key id.'', 1;
 
-    IF DATALENGTH(@databaseName) <> DATALENGTH(DB_NAME()) OR @databaseName <> DB_NAME() COLLATE Latin1_General_100_BIN2
+    IF DATALENGTH(@databaseName) <> DATALENGTH(DB_NAME())
+        THROW 51024, N''The database name is not the name of this database.'', 1;
+
+    IF @databaseName <> DB_NAME() COLLATE Latin1_General_100_BIN2
         THROW 51024, N''The database name is not the name of this database.'', 1;
 
     IF DATALENGTH(@keyId) < 2 OR DATALENGTH(@keyId) > 128
-       OR @keyId COLLATE Latin1_General_100_BIN2 LIKE N''%[^A-Za-z0-9._-]%''
+        THROW 51028, N''The key id is not 1 to 64 characters of A-Z, a-z, 0-9, period, underscore or hyphen.'', 1;
+
+    IF @keyId COLLATE Latin1_General_100_BIN2 LIKE N''%[^A-Za-z0-9._-]%''
         THROW 51028, N''The key id is not 1 to 64 characters of A-Z, a-z, 0-9, period, underscore or hyphen.'', 1;
 
     DECLARE @key varchar(64) = CONVERT(varchar(64), @keyId);
