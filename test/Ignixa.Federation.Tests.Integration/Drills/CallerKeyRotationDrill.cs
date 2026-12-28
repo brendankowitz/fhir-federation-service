@@ -1,8 +1,10 @@
+using System.Diagnostics.Metrics;
 using System.Net;
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Tests.Integration.Authentication;
 using Ignixa.Federation.Tests.Integration.Budgets;
 using Ignixa.Federation.Tests.Integration.Search;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Shouldly;
 using static Ignixa.Federation.Tests.Integration.Drills.DrillChecks;
@@ -92,11 +94,19 @@ public sealed class CallerKeyRotationDrill
     private static async Task StaleDiscoveryAsync(SearchHost replica, SyntheticIdentityProvider issuer, ManualTimeProvider time, string oldKeyToken)
     {
         var log = new DrillLog(Drill, "discovery unavailable past the freshness bound");
+        using var metrics = new RefreshMetrics(replica);
+        double lastSuccess = metrics.LastSuccess().ShouldNotBeNull();
+        double failuresBefore = metrics.Failures();
+        int failedAtTheIssuer = 0;
         string token = replica.Token();
         TimeSpan stale;
         using (log.Phase(DrillPhase.Detect, "discovery fails; the last fetched keys serve for an hour, then caller-signing is unhealthy and /health/ready is 503"))
         {
-            issuer.BeforeResponse = (_, _, _) => throw new HttpRequestException("discovery is down");
+            issuer.BeforeResponse = (_, _, _) =>
+            {
+                Interlocked.Increment(ref failedAtTheIssuer);
+                throw new HttpRequestException("discovery is down");
+            };
             time.Advance(TimeSpan.FromMinutes(5));
 
             // Inside the hour a discovery outage changes nothing a caller sees.
@@ -113,6 +123,9 @@ public sealed class CallerKeyRotationDrill
         // clock moves a minute at a time. SigningReadinessTests pins the exact boundary (ready at 59:59, failing closed at 60:00).
         stale.ShouldBeGreaterThanOrEqualTo(TimeSpan.FromMinutes(55));
         stale.ShouldBeLessThanOrEqualTo(TimeSpan.FromMinutes(61));
+
+        // The last-success time the alerts read has not moved.
+        metrics.LastSuccess().ShouldBe(lastSuccess);
         using (log.Phase(DrillPhase.Impact, "no token is verified on stale keys: every search is 503 transient, before any shard call"))
         {
             int calls = replica.Shards.Calls.Count;
@@ -139,6 +152,15 @@ public sealed class CallerKeyRotationDrill
             (await CheckAsync(replica, SigningConfiguration.HealthCheckName)).ShouldBe(HealthStatus.Healthy);
             (await replica.GetAsync(SearchPath, replica.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
             (await replica.GetAsync(SearchPath, oldKeyToken)).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+            metrics.LastSuccess().ShouldNotBeNull().ShouldBeGreaterThan(lastSuccess);
+
+            // #133: every failed attempt is counted exactly once. The issuer counted each failure as it refused it; the
+            // worker is serial, so once its next successful refresh is published (the replica is ready again), every
+            // earlier failure has been counted too.
+            int failed = Volatile.Read(ref failedAtTheIssuer);
+            failed.ShouldBeGreaterThan(0);
+            (metrics.Failures() - failuresBefore).ShouldBe(failed);
+            log.Note($"Failed refreshes while discovery was down: {failed} refused by the issuer, {metrics.Failures() - failuresBefore} counted.");
         }
 
         log.Note("Not driven here: the 10 s fetch deadline and a hung discovery call (SigningReadinessTests covers both). "
@@ -169,5 +191,60 @@ public sealed class CallerKeyRotationDrill
         }
 
         return simulated;
+    }
+
+    // This replica's caller-signing refresh metrics only: its own meter comes from its own IMeterFactory.
+    private sealed class RefreshMetrics : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        private double _failures;
+        private double? _lastSuccess;
+
+        public RefreshMetrics(SearchHost replica)
+        {
+            object scope = replica.Services.GetRequiredService<IMeterFactory>();
+            _listener.InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Scope == scope && instrument.Name.StartsWith("federation.caller_signing.", StringComparison.Ordinal))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            };
+            _listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+            {
+                if (instrument.Name == "federation.caller_signing.refresh_failures")
+                {
+                    lock (_listener)
+                    {
+                        _failures += value;
+                    }
+                }
+            });
+            _listener.SetMeasurementEventCallback<double>((instrument, value, _, _) =>
+            {
+                if (instrument.Name == "federation.caller_signing.last_success")
+                {
+                    _lastSuccess = value;
+                }
+            });
+            _listener.Start();
+        }
+
+        public double Failures()
+        {
+            lock (_listener)
+            {
+                return _failures;
+            }
+        }
+
+        public double? LastSuccess()
+        {
+            _lastSuccess = null;
+            _listener.RecordObservableInstruments();
+            return _lastSuccess;
+        }
+
+        public void Dispose() => _listener.Dispose();
     }
 }

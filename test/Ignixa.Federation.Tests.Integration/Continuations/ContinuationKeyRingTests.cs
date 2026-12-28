@@ -295,11 +295,14 @@ public sealed class ContinuationKeyRingTests
     {
         using var ring = new RingDirectory();
         using var other = new IsolatedKeyRing();
-        Should.Throw<InvalidOperationException>(() => SearchHost.Start(setup =>
+        // #140: the refusal has rarely been reported as a disposed IServiceProvider instead; fail with the whole exception,
+        // stack included, so the next occurrence names where it came from.
+        InvalidOperationException refused = Should.Throw<InvalidOperationException>(() => SearchHost.Start(setup =>
         {
             setup.Protection = other.CreateProvider();
             Shared(setup, ring);
-        })).Message.ShouldContain("the host also configures Data Protection");
+        }));
+        refused.Message.Contains("the host also configures Data Protection", StringComparison.Ordinal).ShouldBeTrue(refused.ToString());
     }
 
     [Fact]

@@ -68,12 +68,12 @@ The gateway attempts to fetch the authority's discovery document and JWKS at sta
 **Detection.**
 - Rotation and retirement raise no alert and need none.
 - If discovery stays down past the hour, the `caller-signing` check becomes Unhealthy and `/health/ready` is 503. `FederationReplicaNotReady` fires (`check="caller-signing"`) after its 5 minutes. Replicas that fetched together expire together, so `FederationNoReadyReplicas` may follow.
-- Before that hour, the only signal is the warning log `Caller signing configuration refresh failed.`, once per attempt. No metric counts failed refreshes yet, so alert on the log if you want earlier warning; [#133](https://github.com/brendankowitz/fhir-federation-service/issues/133) adds a refresh-failure counter, the last success time and an alert.
+- Before that hour, each failed attempt logs the warning `Caller signing configuration refresh failed.` and counts in `federation.caller_signing.refresh_failures`, and `federation.caller_signing.last_success` stops moving. `FederationCallerSigningRefreshFailing` tickets about 17 minutes after the last success (its condition is over 15 minutes, then 1 minute pending), and `FederationCallerSigningKeysExpiring` pages at about 42 minutes, about 18 minutes before the replica turns not ready ([#133](https://github.com/brendankowitz/fhir-federation-service/issues/133)). That lead time holds only while the replica's clock agrees with Prometheus's: a replica clock running N minutes ahead delays both alerts by N.
 
 **Impact.**
 - **New key, published ahead.** The issuer publishes a second key in its JWKS, and the gateway picks it up at its next scheduled fetch. Tokens signed with the new key are then accepted at once, without a restart, and the old key's tokens keep working.
 - **New key, signed with before the gateway fetched it.** Its tokens are 401 until the triggered refetch, at most 30 s later. [SigningReadinessTests][signing] covers this.
-- **Old key retired.** While fetches succeed, its tokens are **still accepted until the gateway's next scheduled fetch** (up to 5 minutes), then refused with 401 and a `Bearer` challenge. The 5-minute window is kept by design; [#133](https://github.com/brendankowitz/fhir-federation-service/issues/133) adds a maximum key age. A key the gateway already knows never triggers a refetch.
+- **Old key retired.** While fetches succeed, its tokens are **still accepted until the gateway's next scheduled fetch** (up to 5 minutes), then refused with 401 and a `Bearer` challenge. The 5-minute window is kept by design ([#133](https://github.com/brendankowitz/fhir-federation-service/issues/133)), and the drill fails if it grows. While fetches fail, the window grows to the **maximum key age: 1 hour** from the last successful fetch, after which no token is verified at all (below). A key the gateway already knows never triggers a refetch.
 - **Discovery unavailable for less than the hour.** Tokens under keys the gateway already holds keep working, but no key change reaches it: a newly published key's tokens stay **401**, and a retired key that is already loaded stays **accepted until the hour from the last successful fetch ends**. The "up to 5 minutes" above holds only while fetches succeed.
 - **Discovery unavailable past the hour.** Every authenticated request is **503 `transient`**, before any shard call. No token is verified on stale keys, including tokens that would have been valid.
 
@@ -83,7 +83,7 @@ The gateway attempts to fetch the authority's discovery document and JWKS at sta
 3. **Discovery unavailable.** Restore the replicas' egress, DNS or TLS path to the authority (`Federation:Host:Authority`). The gateway retries every 30 s; no restart is needed. Do not disable token validation.
 
 **Verification.**
-- `caller-signing` is Healthy and `/health/ready` is 200.
+- `caller-signing` is Healthy and `/health/ready` is 200, and `federation.caller_signing.last_success` is within the last 5 minutes.
 - A synthetic search with a token from the current key is 200, and one with a retired key's token is 401.
 
 **Measured** (in-process replicas, one machine, not a production RTO). These times are the gateway's schedule, run on a simulated clock; the real time of each step was under 1 s:

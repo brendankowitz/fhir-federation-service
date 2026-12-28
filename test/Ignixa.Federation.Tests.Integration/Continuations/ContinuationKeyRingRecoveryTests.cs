@@ -101,24 +101,35 @@ public sealed class ContinuationKeyRingRecoveryTests
         await IssuedUnderAsync(second, replacement);
         (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
-        using (ServiceProvider writer = ring.Writer())
-        {
-            writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
-        }
-
-        // Within one check: each replica runs exactly one check that began after the revocation and is held at the start
-        // of the next, and the very next request there is refused.
+        // Within one check: both replicas are parked at the start of a ring read before the revocation, so the read each
+        // is then let through is the first to see it. That check completes when the next read starts, which is held, and
+        // the very next request there must be refused. The time limit is on the test's own steps; the gates hold until
+        // the explicit release below.
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        bound.CancelAfter(TimeSpan.FromSeconds(60));
         try
         {
             foreach (CheckGate check in checks)
             {
-                check.AllowOneCheck();
+                check.ParkNextRead();
             }
 
+            await Task.WhenAll(checks.Select(c => c.Parked)).WaitAsync(bound.Token);
+            using (ServiceProvider writer = ring.Writer())
+            {
+                writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
+            }
+
+            foreach (CheckGate check in checks)
+            {
+                check.LetTheParkedReadThrough();
+            }
+
+            SearchHost[] replicas = [first, second];
             for (int replica = 0; replica < checks.Length; replica++)
             {
-                await checks[replica].OneCheckCompleted.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                (await new[] { first, second }[replica].FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+                await checks[replica].OneCheckCompleted.WaitAsync(bound.Token);
+                (await replicas[replica].FollowAsync(issued).WaitAsync(bound.Token)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
             }
         }
         finally
@@ -232,6 +243,109 @@ public sealed class ContinuationKeyRingRecoveryTests
         {
             open.Set();
         }
+    }
+
+    // A cycle that fails just as the host stops must end the loop quietly, not fault the service (StopAsync would then throw
+    // the cycle's error). The ordering is forced: a callback on the stopping token registered after the loop began waiting
+    // runs first when the host stops, with stopping already requested, and makes the parked cycle fail then; the loop sees
+    // that failure before its own wait sees the cancellation.
+    [Fact]
+    public async Task ACycleThatFailsAsTheHostStops_EndsTheLoopQuietly()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var failNow = new ManualResetEventSlim(initialState: false);
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int armed = 0;
+        void FailOnceWhenTold()
+        {
+            if (!Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                parked.TrySetResult();
+                failNow.Wait(TimeSpan.FromSeconds(30));
+                throw new IOException("The share is unreachable.");
+            }
+        }
+
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: FailOnceWhenTold));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        ContinuationKeyRing keyRing = replica.Services.GetRequiredService<ContinuationKeyRing>();
+
+        // The loop's stopping token is private to the service; the test needs it only to order its own callback.
+        var stopping = (CancellationToken)typeof(ContinuationKeyRing)
+            .GetField("_stopping", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(keyRing)!;
+        Volatile.Write(ref armed, 1);
+        await parked.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Task loop = keyRing.ExecuteTask.ShouldNotBeNull();
+        using (stopping.Register(() =>
+        {
+            failNow.Set();
+            SpinWait.SpinUntil(() => loop.IsCompleted, TimeSpan.FromSeconds(10));
+        }))
+        {
+            await keyRing.StopAsync(TestContext.Current.CancellationToken);
+        }
+
+        await loop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        loop.IsCompletedSuccessfully.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
+    }
+
+    // A cycle is abandoned at shutdown so a hung share call can't hold it. Whatever it meets afterwards (here, the host's
+    // disposed container) must never surface as an unobserved task exception.
+    [Fact]
+    public async Task ACycleAbandonedAtShutdown_NeverLeavesAnUnobservedFault()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var release = new ManualResetEventSlim(initialState: false);
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int armed = 0;
+        void ParkOnce()
+        {
+            if (!Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                parked.TrySetResult();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+        }
+
+        var faults = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            if (e.Exception.ToString().Contains(nameof(ContinuationKeyRing), StringComparison.Ordinal))
+            {
+                faults.Enqueue(e.Exception);
+            }
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        SearchHost? replica = null;
+        try
+        {
+            replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: ParkOnce));
+            (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+            Volatile.Write(ref armed, 1);
+            await parked.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+            // Shutdown abandons the parked cycle; then it runs on into the disposed container.
+            replica.Dispose();
+            replica = null;
+            release.Set();
+            for (int round = 0; round < 30 && faults.IsEmpty; round++)
+            {
+                await Task.Delay(100, TestContext.Current.CancellationToken);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+        }
+        finally
+        {
+            release.Set();
+            replica?.Dispose();
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+
+        faults.Select(f => f.ToString()).ShouldBeEmpty();
     }
 
     [Fact]
@@ -1090,14 +1204,19 @@ public sealed class ContinuationKeyRingRecoveryTests
             throw new NotSupportedException();
     }
 
-    // Lets exactly one of a replica's own ring checks run, then holds the next one at its start. Reads by Data Protection's
-    // refreshes don't count. Each check must read the ring once (no check can take the lock while a peer holds it).
+    // Parks a replica's own ring check at the start of its next read, lets exactly that read through, then holds the next
+    // read, which starts the following check. Reads by Data Protection's refreshes don't count. Each check must read the
+    // ring once (no check can take the lock while a peer holds it). Every hold lasts until Release.
     private sealed class CheckGate : IDisposable
     {
-        private readonly ManualResetEventSlim _held = new(initialState: true);
+        private readonly ManualResetEventSlim _parkedReadGoes = new(initialState: true);
+        private readonly ManualResetEventSlim _nextReadGoes = new(initialState: true);
+        private readonly TaskCompletionSource _parked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _armed;
         private int _reads;
+
+        public Task Parked => _parked.Task;
 
         public Task OneCheckCompleted => _completed.Task;
 
@@ -1108,23 +1227,38 @@ public sealed class ContinuationKeyRingRecoveryTests
                 return;
             }
 
-            // The first read after arming began after the revocation; the second starts the next check, so the first check
-            // has finished. Hold that one until the test has made its request.
-            if (Interlocked.Increment(ref _reads) == 2)
+            int read = Interlocked.Increment(ref _reads);
+            if (read == 1)
+            {
+                _parked.TrySetResult();
+                _parkedReadGoes.Wait();
+            }
+            else if (read == 2)
             {
                 _completed.TrySetResult();
-                _held.Wait(TimeSpan.FromSeconds(60));
+                _nextReadGoes.Wait();
             }
         }
 
-        public void AllowOneCheck()
+        public void ParkNextRead()
         {
-            _held.Reset();
+            _parkedReadGoes.Reset();
+            _nextReadGoes.Reset();
             Volatile.Write(ref _armed, 1);
         }
 
-        public void Release() => _held.Set();
+        public void LetTheParkedReadThrough() => _parkedReadGoes.Set();
 
-        public void Dispose() => _held.Dispose();
+        public void Release()
+        {
+            _parkedReadGoes.Set();
+            _nextReadGoes.Set();
+        }
+
+        public void Dispose()
+        {
+            _parkedReadGoes.Dispose();
+            _nextReadGoes.Dispose();
+        }
     }
 }

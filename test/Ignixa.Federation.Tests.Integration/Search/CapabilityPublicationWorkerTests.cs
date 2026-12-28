@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using System.Threading.Channels;
+using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Identity;
@@ -410,6 +411,15 @@ public sealed class CapabilityPublicationWorkerTests
             });
             try
             {
+                // The caller-signing refresh also reads the host clock, at start and then every 5 minutes. Wait for its
+                // first snapshot, which it publishes only after that read, so an armed action fires in the build it targets.
+                var signing = host.Services.GetRequiredService<SigningConfiguration>();
+                using var bound = new CancellationTokenSource(Guard);
+                while (signing.FreshPublicationTimestamp is null)
+                {
+                    Task.Delay(10, bound.Token).GetAwaiter().GetResult();
+                }
+
                 return new Harness(host, time);
             }
             catch (Exception setup)

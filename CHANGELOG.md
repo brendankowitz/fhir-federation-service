@@ -19,6 +19,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   and warns when it shares the ring's storage; a shared ring without one is Degraded with a startup warning. Recording
   needs no ring lock; only re-revoking on the share does. While the ring has no usable key, searches and `next` GETs
   answer 503 `transient` instead of 500 or 400, except a link under a revoked key (400).
+- **Caller signing-key refresh metrics and alerts (#133).** Each replica exports
+  `federation.caller_signing.refresh_failures`, one per failed fetch of the authority's discovery document or JWKS, from
+  zero, and `federation.caller_signing.last_success`, the time of its last successful fetch. `FederationCallerSigningRefreshFailing`
+  tickets when that is over 15 minutes old (firing at about 17), and `FederationCallerSigningKeysExpiring` pages when it
+  is over 40 (at about 42), about 18 minutes before the replica's keys reach their 1-hour maximum age and it refuses every
+  caller. The alerts compare the replica's wall clock with Prometheus's, so the lead time holds only while they agree. The A3a drill bounds the
+  retired-key window at 5 minutes while fetches succeed and the maximum key age at 1 hour while they fail. The 5-minute
+  interval is unchanged.
 - **High-availability drills A2, A3 and A4, and the recovery runbook.** `test/Ignixa.Federation.Tests.Integration/Drills`
   runs, in the normal suite, a lost and restored continuation store, a caller signing-key rotation and discovery
   outage, a continuation key-ring rotation, revocation, backup and restore, and a slow, flaky, down or unauthorised
@@ -365,6 +373,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `FederationContinuationStoreDown` and `FederationReplicaDegraded` rules before upgrading any replica: with the old
   rules an upgraded replica's store outage pages nothing, and the new ones also match older replicas. Readiness alone no longer shows that a
   replica can reach Redis (for example after a password rotation): check `continuation-redis` itself.
+
+### Fixed
+
+- **The caller-signing worker never touches a disposed container.** Its refresh loop runs on the thread pool and read
+  its backchannel settings, and since #133 its meter, from the service container, so a loop that first ran after the host
+  had been disposed failed with "Cannot access a disposed object" and was logged as a failed background service. It now
+  takes both while the host starts it, and a loop cancelled by the host stopping ends quietly. (Found while investigating
+  #140, which this does not close: the refusal reported there happens before this worker starts.)
 
 ### Upgrade notes
 
