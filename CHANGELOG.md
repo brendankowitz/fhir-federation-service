@@ -613,8 +613,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   10 minutes, never more than two outstanding. A ring read that hangs part-way still has every revocation it found refused
   and recorded; nothing else of it is used. Releasing the ring lock is bounded too, and after a stall or failure under the
   lock it is released in the background without waiting; an exposure scan startup gave up on counts towards the two
-  outstanding calls. Only the time spent waiting for ring calls is spent from the 30 s ring budget; the record's read and
-  writes and the settle wait for Data Protection to load a new key are outside it. A probe's key id reaches the check as
+  outstanding calls. Each read of the ring's keys (at most 4 per check) gets a fresh 30 s budget, shared with the small calls
+  after it, and only the time spent waiting for ring calls is spent from a budget; the record's read and writes and the
+  settle wait for Data Protection to load a new key are outside it. A check thus waits at most 150 s for ring calls (30 s
+  before the first key read, 4 x 30 s after), plus 5 s of settle wait and the record's own 5-second bounds. A call's limit
+  includes its wait for a thread-pool thread: a badly starved replica can end a check as an outage, stays ready while its key
+  is valid, and recovers at the next check. A probe's key id reaches the check as
   soon as its Protect returns, so a hung Unprotect still reports a lag. A write held back by this replica's own outstanding
   call names that call in health, not the lock, and counts as no lock miss. Without a revocation record, a failed or hung
   read's revocations are still refused until the next whole read. A revocation record read now reads every entry's name before any file, so one

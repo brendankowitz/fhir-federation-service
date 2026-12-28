@@ -734,6 +734,43 @@ public sealed class ContinuationKeyRingBoundTests
         (int)typeof(ContinuationKeyRing).GetField(field, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
             .GetValue(replica.Services.GetRequiredService<ContinuationKeyRing>())!;
 
+    // #191, item 2 (option A). Each key read gets the whole ring budget: on a slow but working share whose key read takes
+    // most of it (~20 s of 30 s; here scaled 1:10 with the ratios kept), a needed successor is still created, though the
+    // check reads the keys three times (the first read, under the lock, and after the create).
+    [Fact]
+    public async Task SlowKeyReads_EachGetTheWholeBudget_SoANeededSuccessorIsCreated()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        ring.CreateKey(now - TimeSpan.FromDays(1), now + TimeSpan.FromDays(1));
+        string[] before = ring.KeyFiles;
+
+        // A peer holds the lock until the reads are slow, so no successor is created before.
+        FileStream peer = ring.HoldLock();
+        ContinuationKeyRingTiming slow = Bound with { RingCallTimeout = TimeSpan.FromSeconds(1), RingBudget = TimeSpan.FromSeconds(3) };
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: slow);
+        try
+        {
+            RingRepositoryOf(replica).Reading = file =>
+            {
+                if (file is null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+                {
+                    Thread.Sleep(TimeSpan.FromSeconds(2));
+                }
+            };
+            // A whole check after the reads became slow, so every check that can take the lock had a slow first read.
+            await HealthAfterACheckAsync(replica);
+            await peer.DisposeAsync();
+
+            await UntilAsync(replica, () => Task.FromResult(ring.KeyFiles.Length == before.Length + 1), "the successor is created", seconds: 60);
+        }
+        finally
+        {
+            await peer.DisposeAsync();
+            RingRepositoryOf(replica).Reading = null;
+        }
+    }
+
     // 9. A read of the ring's keys slower than one call's limit but within the check's ring budget succeeds: a slow but
     // working share is still read.
     [Fact]

@@ -122,12 +122,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     // The shared ring's repository, taken with the gate for the same reason; the revocation paths use it inside the loop.
     private ContinuationKeyRingRepository? _repository;
 
-    // The ring part of a check (#176). Each ring call runs off the cycle and is waited for at most a call limit within one
-    // budget per check, which only the waits for ring calls spend. A call that overruns is given up on: counted until it
-    // returns, in a box of its own that its continuation decrements (the only state another thread writes), and while any is
-    // counted no ring write is made. Never more than two are outstanding: one more is allowed only once the latest given up
-    // on has been stuck for the ceiling. Reads given up on are kept with their sinks, so each later check refuses what they
-    // found.
+    // The ring part of a check (#176). Each ring call runs off the cycle and is waited for at most a call limit within a
+    // ring budget, which only the waits for ring calls spend: one starts with the check, and a fresh one with each key read.
+    // A call that overruns is given up on: counted until it returns, in a box of its own that its continuation decrements
+    // (the only state another thread writes), and while any is counted no ring write is made. Never more than two are
+    // outstanding: one more is allowed only once the latest given up on has been stuck for the ceiling. Reads given up on
+    // are kept with their sinks, so each later check refuses what they found.
     private const int MaxOutstandingRingCalls = 2;
     private readonly System.Runtime.CompilerServices.StrongBox<int> _ringCallsOutstanding = new();
     private TimeSpan _ringBudgetLeft;
@@ -774,8 +774,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         clock = null;
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
-        // The read may use all that is left of this check's ring budget, so a slow but working share is still read. One that
-        // overruns is kept with its sink: this check and each later one refuse what it found, whenever it found it.
+        // Every key read (the first, the one after a revocation on the share, the one under the lock, the one after a key is
+        // created) starts a fresh ring budget, and may use all of it, so a slow but working share is still read and can still
+        // have a key created; the small calls after it share what it leaves, until the next key read. One that overruns is
+        // kept with its sink: this check and each later one refuse what it found, whenever it found it.
+        _ringBudgetLeft = _timing.RingBudget;
         var sink = new RingReadSink();
         try
         {
@@ -1277,7 +1280,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         TimeSpan wait = limit is { } most && most < left ? most : left;
         if (wait <= TimeSpan.Zero)
         {
-            throw new RingStalled($"The continuation key ring didn't answer: this check's {_timing.RingBudget.TotalSeconds:0.#} s for it ran out before {what}.");
+            throw new RingStalled($"The continuation key ring didn't answer: the {_timing.RingBudget.TotalSeconds:0.#} s for this part of the check ran out before {what}.");
         }
 
         long started = Stopwatch.GetTimestamp();
