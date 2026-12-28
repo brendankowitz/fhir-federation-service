@@ -31,8 +31,9 @@ public static partial class ClaimEvidence
     /// <item>each pair rebuilds as <see cref="Rebuild"/> rebuilds a claim (steps 2 to 8), creates included;</item>
     /// <item>the placement members are exactly the changes the claims' creates derive (<see cref="CreateEvidence.Reserved"/>,
     /// <see cref="CreateEvidence.Assigned"/>), each once: the target's and the sentinel's <c>Reserved</c> of every pair, and
-    /// an <c>Assigned</c> only for a key that a pair places by, whose every pair is on that assignment's shard at placement
-    /// epoch 1;</item>
+    /// an <c>Assigned</c> only for a key that a pair places by. Every pair under one placement key pins one common shard
+    /// and placement epoch, whether or not the unit created that key's assignment; only when it did must that epoch be
+    /// 1;</item>
     /// <item>the manifest's affected keys cover the locks each pair is reserved under (<see cref="CreateEvidence.ReserveLocks"/>)
     /// and each created assignment is claimed under (<see cref="CreateEvidence.AssignmentLocks"/>).</item>
     /// </list>

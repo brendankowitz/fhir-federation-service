@@ -16,11 +16,13 @@ internal static class PlacementCoverage
     /// </summary>
     /// <remarks>
     /// Each pair derives its target's and its sentinel's <c>Reserved</c> change (<see cref="CreateEvidence.Reserved"/>).
-    /// An <c>Assigned</c> genesis is accounted for only by a key some pair places by: every pair under that key must be on
-    /// one shard and at placement epoch 1, since a create that pins a later epoch placed under an assignment that already
-    /// existed, and the genesis must be that key's fresh assignment to that shard (<see cref="CreateEvidence.Assigned"/>).
-    /// The geneses must then be exactly the derived changes, each once, in any order; any pair whose chain repeats
-    /// another's fails.
+    /// Every pair under one placement key must pin one common shard and placement epoch, whether or not the unit created
+    /// that key's assignment: the unit holds the one assignment's lock, and reserving under it checks its shard and
+    /// returns its epoch (<c>CatalogRules.DecideReserve</c>), so no single assignment explains two. An <c>Assigned</c>
+    /// genesis is accounted for only by a key some pair places by, whose common epoch must then be 1, since a create that
+    /// pins a later epoch placed under an assignment that already existed; the genesis must be that key's fresh assignment
+    /// to its common shard (<see cref="CreateEvidence.Assigned"/>). The geneses must then be exactly the derived changes,
+    /// each once, in any order; any pair whose chain repeats another's fails.
     /// </remarks>
     /// <param name="keys">The store's key protector.</param>
     /// <param name="pairs">The pairs the unit's claims derive.</param>
@@ -38,27 +40,28 @@ internal static class PlacementCoverage
             }
         }
 
-        // The keys the pairs place by, each under its assignment chain's record key.
-        Dictionary<string, PlacementKey> placed = pairs
-            .Select(pair => pair.Target.PlacementKey)
-            .Distinct()
-            .ToDictionary(key => keys.ProtectRecordKey(CreateEvidence.AssignmentChain(key)), StringComparer.Ordinal);
+        // The one shard and epoch the pairs under each key pin, by the key's assignment chain's record key.
+        var placed = new Dictionary<string, (PlacementKey Key, ShardAlias Alias, long Epoch)>(StringComparer.Ordinal);
+        foreach (IGrouping<PlacementKey, ReservedCreate> under in pairs.GroupBy(pair => pair.Target.PlacementKey))
+        {
+            IdentityRecord first = under.First().Target;
+            if (under.Any(pair => pair.Target.Identity.ShardAlias != first.Identity.ShardAlias || pair.Target.PlacementEpoch != first.PlacementEpoch))
+            {
+                return null;
+            }
+
+            placed.Add(keys.ProtectRecordKey(CreateEvidence.AssignmentChain(under.Key)), (under.Key, first.Identity.ShardAlias, first.PlacementEpoch));
+        }
 
         var assignments = new List<Assignment>();
         foreach (GenesisChange genesis in geneses.Where(change => change.Transition == EvidenceTransitions.Assigned))
         {
-            if (!placed.TryGetValue(genesis.RecordKey, out PlacementKey? key))
+            if (!placed.TryGetValue(genesis.RecordKey, out (PlacementKey Key, ShardAlias Alias, long Epoch) common) || common.Epoch != 1)
             {
                 return null;
             }
 
-            ReservedCreate[] under = [.. pairs.Where(pair => pair.Target.PlacementKey == key)];
-            ShardAlias alias = under[0].Target.Identity.ShardAlias;
-            if (under.Any(pair => pair.Target.Identity.ShardAlias != alias || pair.Target.PlacementEpoch != 1))
-            {
-                return null;
-            }
-
+            (PlacementKey key, ShardAlias alias, _) = common;
             GenesisChange assigned = CreateEvidence.Assigned(keys, key, alias);
             if (!expected.TryAdd(assigned.RecordKey, assigned))
             {

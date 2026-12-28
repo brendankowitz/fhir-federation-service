@@ -66,6 +66,37 @@ public sealed class PlacementCoverageTests
     }
 
     [Fact]
+    public void TwoEntriesUnderOneExistingKey_AtTheSameShardAndEpoch_Pass()
+    {
+        // No genesis: both pin the one existing assignment the unit held the lock of, at its epoch, which need not be 1.
+        UnitClaim[] creates = [UnitClaim.Create("1", new Target(UnitClaim.Alias, 3, 7), Shared), UnitClaim.Create("2", new Target(UnitClaim.Alias, 3, 7), Shared)];
+        var unit = new SealedUnit(creates);
+
+        RebuiltUnit rebuilt = RebuildUnitTests.Rebuild(unit.Commit(), unit.Protector);
+
+        rebuilt.Assignments.ShouldBeEmpty();
+        rebuilt.Pairs.ShouldBe([.. creates.Select(create => create.Pair())]);
+    }
+
+    [Fact]
+    public void TwoEntriesUnderOneExistingKey_OnDifferentShards_AreRefused()
+    {
+        // No single existing assignment explains both: reserving under it checks its alias (CatalogRules.DecideReserve).
+        UnitClaim[] creates = [UnitClaim.Create("1", new Target(UnitClaim.Alias, 3, 7), Shared), UnitClaim.Create("2", new Target(ShardAlias.Parse("m3x9"), 3, 7), Shared)];
+
+        RebuildUnitTests.ShouldBeRefused(new SealedUnit(creates));
+    }
+
+    [Fact]
+    public void TwoEntriesUnderOneExistingKey_AtDifferentEpochs_AreRefused()
+    {
+        // No single existing assignment explains both: reserving under it returns its one epoch.
+        UnitClaim[] creates = [UnitClaim.Create("1", new Target(UnitClaim.Alias, 3, 7), Shared), UnitClaim.Create("2", new Target(UnitClaim.Alias, 3, 8), Shared)];
+
+        RebuildUnitTests.ShouldBeRefused(new SealedUnit(creates));
+    }
+
+    [Fact]
     public void AnAssignedGenesisNamingNoEntrysKey_IsRefused()
     {
         UnitClaim create = UnitClaim.Create("1", new Target(UnitClaim.Alias, 3, 7));
