@@ -1726,11 +1726,11 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
     }
 
     // A3.3c-2c-1 (b): settlement never seals an attempt with a placement member after its chain's genesis, whatever its
-    // range: a rebuild restores only geneses, so until #168 such a member stays unsealed. Here the manifest's two placement
+    // range: a rebuild restores only geneses, so until #168 such an attempt is not sealed. Here the manifest's two placement
     // members are one chain at sequences 1 and 2 (Reserved, then Committed), and the committed range covers both exactly,
     // which alone would seal. Settlement is Uncertain, writes no seal, and the attempt's keys stay blocked.
     [Fact]
-    public async Task Settlement_LeavesAnAttemptWithAPlacementMemberAfterGenesisUnsealed()
+    public async Task Settlement_DoesNotSealAnAttemptWithAPlacementMemberAfterGenesis()
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
@@ -1744,6 +1744,50 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(SyntheticChain().Locks, Ct);
         (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => unit.CommitAsync([], Ct)))
             .PredecessorAttemptId.ShouldBe(attempt, "its keys stay blocked by the unsealed attempt");
+    }
+
+    public static TheoryData<string> SealsAlreadyThere => ["a seal in the evidence store", "a SQL seal row"];
+
+    // A3.3c-2c-1 (b), with a seal already there: the guard decides from the verified manifest alone, so a seal already in
+    // the evidence store is neither verified nor adopted, and a SQL seal row already there is left as it is. Settlement is
+    // Uncertain, verifies and appends no seal, inserts no SQL seal row, and leaves the existing seal's bytes or row unchanged.
+    [Theory]
+    [MemberData(nameof(SealsAlreadyThere))]
+    public async Task Settlement_DoesNotSealAnAttemptWithAPlacementMemberAfterGenesis_WithASealAlreadyThere(string sealThere)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var writer = new SealWatchingWriter(store);
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.Keys, Long, writer);
+        Guid attempt = await CommitSyntheticAttemptAsync(db, store, n: 2, catalogCount: 2, catalogFirst: 9);
+        if (sealThere == "a seal in the evidence store")
+        {
+            (EvidenceManifest manifest, ManifestReceipt receipt) = (await store.GetManifestAsync(attempt, Ct)).ShouldNotBeNull();
+            await store.AppendSealAsync(CommitSeal.FromCommitted(manifest, receipt, 2, 9).ShouldNotBeNull(), Ct);
+        }
+        else
+        {
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) SELECT [AttemptId], [ManifestContentHash], @hash FROM [unit].[Attempt] WHERE [AttemptId] = @a;",
+                new SqlParameter("@a", attempt), Binary("@hash", 0xab));
+        }
+
+        byte[]? sealBytes = store.SealBytes(attempt);
+        int sealWrites = store.Writes(Boundary.Seal);
+        string? sealRow = await db.ScalarAsync<string?>(
+            "SELECT LOWER(CONVERT(varchar(64), [ContentHash], 2)) FROM [unit].[Seal] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempt));
+        (sealBytes is null).ShouldNotBe(sealRow is null, "exactly one seal is already there");
+
+        (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.Uncertain);
+
+        writer.SealVerifications.ShouldBe(0, "no evidence-store seal is verified or adopted");
+        writer.SealAppends.ShouldBe(0);
+        store.Writes(Boundary.Seal).ShouldBe(sealWrites);
+        store.SealBytes(attempt).ShouldBe(sealBytes, "the existing seal's bytes are unchanged");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(sealRow is null ? 0 : 1);
+        (await db.ScalarAsync<string?>(
+            "SELECT LOWER(CONVERT(varchar(64), [ContentHash], 2)) FROM [unit].[Seal] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempt)))
+            .ShouldBe(sealRow, "the existing SQL seal row is unchanged");
     }
 
     // A3.3c-2c-1 (c): a later Assigned (a placement Assigned after its chain's genesis) is refused where every provider
@@ -2258,6 +2302,41 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
 
         public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
             store.VerifySealAsync(attemptId, cancellationToken);
+    }
+
+    /// <summary>A writer that stores through the fake and counts every seal verification and seal append.</summary>
+    private sealed class SealWatchingWriter(DurableEvidenceStore store) : IEvidenceWriter
+    {
+        private int _verifications;
+        private int _appends;
+
+        public int SealVerifications => Volatile.Read(ref _verifications);
+
+        public int SealAppends => Volatile.Read(ref _appends);
+
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) =>
+            store.AppendAsync(record, cancellationToken);
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) =>
+            store.AppendManifestAsync(manifest, cancellationToken);
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
+            store.GetManifestAsync(attemptId, cancellationToken);
+
+        public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) =>
+            store.ReadRecordAsync(receipt, cancellationToken);
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _appends);
+            return store.AppendSealAsync(seal, cancellationToken);
+        }
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _verifications);
+            return store.VerifySealAsync(attemptId, cancellationToken);
+        }
     }
 
     /// <summary>A writer that stores truthfully through the fake but reports a wrong receipt.</summary>
