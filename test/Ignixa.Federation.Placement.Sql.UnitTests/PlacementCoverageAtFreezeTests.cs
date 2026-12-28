@@ -88,6 +88,19 @@ public sealed class PlacementCoverageAtFreezeTests
     }
 
     [Fact]
+    public void AGenesisCarryingAProviderFact_IsRefused()
+    {
+        // A rebuild accepts a placement genesis with no fact but the unit binding (RebuildUnit.PlacementGenesis), and the
+        // binding is added when drafts are bound, so a registered genesis must carry no provider fact at all.
+        ReservedCreate pair = Pair(East, "p1", 3);
+        UnitChange[] reserved = Reserved(pair);
+        UnitChange withFact = reserved[0] with { Facts = new Dictionary<string, string> { ["extra"] = "1" } };
+
+        UnitChanges.PlacementCovered(Keys, [pair], Reserved(pair)).ShouldBeTrue("the same pair, fact-free, is covered");
+        UnitChanges.PlacementCovered(Keys, [pair], [withFact, reserved[1]]).ShouldBeFalse();
+    }
+
+    [Fact]
     public void LedgerChangesAndPlacementChangesAfterGenesis_AreNotGeneses()
     {
         // A transition (sequence 2) is no genesis, so coverage leaves it to the catalog commit refusal; a ledger change is
