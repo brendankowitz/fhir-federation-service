@@ -1,17 +1,24 @@
--- The catalog advance procedure (vNext A3.3c-1): the only way the runtime advances [placement].[CatalogCounter]. A unit
--- calls it once, inside its transaction, in its final batch after the manifest is read back: it takes C (the counter row's
--- update lock, held until COMMIT), advances the counter by the unit's catalog count n and sets the attempt's one-shot
--- range (CatalogCount = n, CatalogFirst = the counter's old value + 1), returning that first version as its only result.
--- Each step must change exactly one row, decided by OUTPUT into a table variable, never by a row count, so neither NOCOUNT
--- nor ROWCOUNT can mislead it. OUTPUT is not proof of a write (an INSTEAD OF trigger that swallows the update still lets
--- it report the row), so each step is then read back with a locking read in the same batch: the counter must hold its old
--- value + n, and the attempt exactly this range. Anything else THROWs a fixed message, and XACT_ABORT rolls the whole
--- transaction back, the counter included, so a refused or rolled-back unit consumes no catalog version. It refuses a call
--- outside a transaction, n < 1, a missing counter row, an attempt that is missing or whose range is already set, and
--- either read-back that differs.
+-- The catalog advance procedure (vNext A3.3c-1): the only way the runtime advances [placement].[CatalogCounter] or changes
+-- an attempt's catalog range. A unit calls it once, inside its transaction, in its final batch after the manifest is read
+-- back: it takes C (the counter row's update lock, held until COMMIT), advances the counter by the unit's catalog count n
+-- and sets the attempt's one-shot range (CatalogCount = n, CatalogFirst = the counter's old value + 1), returning that
+-- first version as its only result. Each step must change exactly one row, decided by OUTPUT into a table variable, never
+-- by a row count, so neither NOCOUNT nor ROWCOUNT can mislead it. OUTPUT is not proof of a write (an INSTEAD OF trigger
+-- that swallows the update still lets it report the row), and a trigger on the attempt could move the counter after the
+-- counter's own step, so both postconditions are read back after both writes, with locking reads in the same batch: the
+-- counter must hold its old value + n, and the attempt exactly this range. Anything else THROWs a fixed message, and
+-- XACT_ABORT rolls the whole transaction back, the counter included, so a refused or rolled-back unit consumes no catalog
+-- version. It refuses a call outside a transaction, n < 1, a missing counter row, an attempt that is missing, already has
+-- a range or is sealed, and either read-back that differs.
+-- Limit: "one-shot" means a range of 0 and NULL on an attempt with no Seal row. A committed but not yet sealed ledger-only
+-- attempt has exactly that state, and cannot be told apart from a fresh one without more state, so a wrong attempt id
+-- could still give one a range before it is sealed (its settlement then finds a range that does not cover its manifest
+-- and leaves it Uncertain).
 -- The runtime is granted EXECUTE only, never UPDATE on the counter or on the attempt's range: the procedure reaches both
 -- by ownership chaining, which holds only while [placement] and [unit] keep one owner (dbo, as their first scripts create
--- them). Never change either schema's owner.
+-- them). Never change either schema's owner. The runtime's INSERT on [unit].[Attempt] can still insert an attempt with a
+-- nonempty range without advancing the counter; an insert procedure that fixes 0 and NULL (A3.3c-2) must replace that
+-- grant before the catalog commit refusal lifts.
 EXEC (N'
 CREATE PROCEDURE [placement].[AdvanceCatalogCounter]
     @attemptId uniqueidentifier,
@@ -38,19 +45,21 @@ BEGIN
         THROW 51003, N''The catalog counter row is missing.'', 1;
 
     DECLARE @first bigint = (SELECT [Before] + 1 FROM @counter);
-    IF NOT EXISTS (
-        SELECT 1 FROM [placement].[CatalogCounter] WITH (READCOMMITTEDLOCK, ROWLOCK)
-        WHERE [Singleton] = 1 AND [Value] = @first - 1 + @catalogCount)
-        THROW 51005, N''The catalog counter did not advance.'', 1;
 
     DECLARE @range TABLE ([AttemptId] uniqueidentifier NOT NULL);
     UPDATE [unit].[Attempt]
     SET [CatalogCount] = @catalogCount, [CatalogFirst] = @first
     OUTPUT [inserted].[AttemptId] INTO @range ([AttemptId])
-    WHERE [AttemptId] = @attemptId AND [CatalogCount] = 0 AND [CatalogFirst] IS NULL;
+    WHERE [AttemptId] = @attemptId AND [CatalogCount] = 0 AND [CatalogFirst] IS NULL
+      AND NOT EXISTS (SELECT 1 FROM [unit].[Seal] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attemptId);
 
     IF (SELECT COUNT(*) FROM @range) <> 1
-        THROW 51004, N''The attempt is missing or its catalog range is already set.'', 1;
+        THROW 51004, N''The attempt is missing, sealed, or its catalog range is already set.'', 1;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM [placement].[CatalogCounter] WITH (READCOMMITTEDLOCK, ROWLOCK)
+        WHERE [Singleton] = 1 AND [Value] = @first - 1 + @catalogCount)
+        THROW 51005, N''The catalog counter did not advance.'', 1;
 
     IF NOT EXISTS (
         SELECT 1 FROM [unit].[Attempt] WITH (READCOMMITTEDLOCK, ROWLOCK)
