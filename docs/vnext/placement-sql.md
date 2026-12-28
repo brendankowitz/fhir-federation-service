@@ -164,7 +164,7 @@ GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [runtime];
 
 | Identity | Forthcoming grant | Arrives with |
 |---|---|---|
-| recovery (a separate principal) | `EXECUTE` on the re-key, re-pin and seal key floor procedures and on `[placement].[RaiseCatalogCounter]`; `SELECT` on `[unit].[Activation]`, `[unit].[GateTransition]` or `[unit].[Publication]` only if a later procedure needs the recovery identity to read them itself (bootstrap and close resolve a lost reply inside the procedure) | A3.4a-3 and A3.4a-4 |
+| recovery (a separate principal) | `EXECUTE` only, on the re-key, re-pin and seal key floor procedures and on `[placement].[RaiseCatalogCounter]`. No `SELECT` on `[unit].[Activation]`, `[unit].[GateTransition]` or `[unit].[Publication]`: each procedure reads what it needs (the `TransitionId` lookup, the required watermark) by ownership chaining | A3.4a-3 and A3.4a-4 |
 | publisher (a separate principal) | `EXECUTE` on `[unit].[AdvancePublication]`, which takes shared F itself and reaches the tables by ownership chaining | A3.4a-5 |
 | runtime | none on any of these procedures or gate tables beyond today's `SELECT` on `[unit].[Activation]` | — |
 
