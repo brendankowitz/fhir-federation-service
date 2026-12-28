@@ -347,8 +347,8 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
     }
 
     // The lineage is kept in the history (unit/0007_gate_transition_predecessor): each Rekey records its predecessor, so an
-    // activation id never comes back, even the first one of an upgraded pre-gate row, which no transition records as an
-    // ActivationId. A -> B -> C -> A is refused on an upgraded row at GateVersion 0, a migrated row at 1, and a
+    // activation id never comes back, even the first one of an upgraded pre-gate row that was already Closed, which no
+    // transition records as an ActivationId (an Open one's MigrationClose records it). A -> B -> C -> A is refused on an upgraded row at GateVersion 0, a migrated row at 1, and a
     // bootstrapped row, with the row and the history unchanged.
     [Theory]
     [InlineData("upgraded at version 0")]
@@ -360,8 +360,11 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
         long version;
         if (start == "bootstrapped")
         {
-            db = await MigratedAsync();
-            await BootstrapAsync(db);
+            db = await sql.PreparedDatabaseAsync(async prepared =>
+            {
+                await PlacementSchema.MigrateAsync(prepared.ConnectionString, cancellationToken: Ct);
+                await BootstrapAsync(prepared);
+            });
             version = 1;
         }
         else
@@ -1300,6 +1303,7 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
     // pre-gate Open row the migration closed at 1 with its MigrationClose. Watermark 7, no incarnation, pins or floor.
     private async Task<(TestDatabase Db, long Version, IReadOnlyList<string> History)> UpgradedAsync(bool wasOpen)
     {
+        IReadOnlyList<string> history = [];
         TestDatabase db = await sql.PreparedDatabaseAsync(async prepared =>
         {
             await PlacementSchema.MigrateAsync(ActivationGateTests.BeforeTheGate, prepared.ConnectionString, new PlacementMigrationOptions(), Ct);
@@ -1309,8 +1313,9 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
                 new SqlParameter("@state", wasOpen ? "Open" : "Closed"),
                 new SqlParameter("@keyId", LedgerFixture.KeyId));
             await PlacementSchema.MigrateAsync(prepared.ConnectionString, cancellationToken: Ct);
+            history = await TransitionsAsync(prepared);
         });
-        return (db, wasOpen ? 1 : 0, await TransitionsAsync(db));
+        return (db, wasOpen ? 1 : 0, history);
     }
 
     // The whole row: ActivationId|DatabaseName|GateState|GateVersion|PublishedWatermark|KeyId|RegistryVersion|
