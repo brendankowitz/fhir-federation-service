@@ -97,8 +97,8 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private readonly Guid? _unsettled;
     private readonly List<UnitChange> _changes = [];
 
-    // A3.3c-1 (Addendum 9 R3): the bindings of the claims this unit won, and the create pairs it reserved, matched at freeze.
-    private readonly List<AdmissionBinding> _winningClaims = [];
+    // A3.3c-1 (Addendum 9 R3): the claims this unit won, and the create pairs it reserved, matched at freeze.
+    private readonly List<LedgerIntent> _winningClaims = [];
     private readonly List<ReservedCreate> _reservedCreates = [];
     private State _state = State.Open;
     private bool _hasEffectiveChange;
@@ -197,12 +197,12 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// <summary>Gets the changes registered so far, in order; a provider builds its drafts from its own.</summary>
     internal IReadOnlyList<UnitChange> Changes => _changes;
 
-    /// <summary>Registers the binding of a claim the unit won, for the freeze-time create pair match.</summary>
-    /// <param name="binding">The winning claim's admission binding.</param>
-    internal void RecordWinningClaim(AdmissionBinding binding)
+    /// <summary>Registers a claim the unit won, for the freeze-time create pair match.</summary>
+    /// <param name="claim">The winning claim; its claim facts name the pairs it must have reserved.</param>
+    internal void RecordWinningClaim(LedgerIntent claim)
     {
-        ArgumentNullException.ThrowIfNull(binding);
-        _winningClaims.Add(binding);
+        ArgumentNullException.ThrowIfNull(claim);
+        _winningClaims.Add(claim);
     }
 
     /// <summary>Registers a create pair the unit reserved, for the freeze-time match against its winning claims.</summary>

@@ -467,6 +467,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   now admits the interaction kind `create` and requires the binding's sentinel to be the placement's, and
   `ClaimEvidence.Rebuild` refuses a claim with placements (`503`): rebuilding a create from evidence alone is #164's
   next part. See [Claim facts](docs/vnext/write-placement.md#claim-facts).
+- **Placement: the freeze-time create match compares the whole pair (#164).** `CreatePairs.MatchAtFreeze` takes the
+  unit's winning `LedgerIntent`s instead of their admission bindings, and each reserved pair must equal, in target,
+  shard alias, sentinel, placement key, placement epoch and owner, the pair its claim facts' `CreatePair` names
+  (`CreateEvidence.PairsOf`). It matched sentinel and owner only before. A reservation under another epoch, or for
+  another key, is now refused at freeze (`503`). `SqlPlacementCatalog` derives a create's lock keys, keyed ids and
+  genesis records through Core's `CreateEvidence` instead of inline copies; the rows and records it writes are
+  unchanged.
 - **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
   caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
   own configured federation and key protector, as a claim does. `SqlMutationLedger` now takes the `SqlPlacementUnits` it

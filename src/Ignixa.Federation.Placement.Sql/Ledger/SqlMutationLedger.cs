@@ -247,7 +247,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             {
                 unit.RecordChange(ClaimFactsChange(intent, sealedClaimFacts));
                 unit.RecordChange(ClaimChange(intent, sealedClaimFacts.ComputePayloadHash()));
-                unit.RecordWinningClaim(intent.Binding);
+                unit.RecordWinningClaim(intent);
             }
         }
         catch (SqlException sql) when (!cancellationToken.IsCancellationRequested
