@@ -522,6 +522,101 @@ public sealed class ContinuationKeyRingBoundTests
         }
     }
 
+    // #191, point 7 (Copilot, :1520). While a ring call this replica gave up on is still outstanding (past the ceiling, so
+    // checks run again), no key is created: health names that call, not the lock or another replica, and it is no lock miss.
+    [Fact]
+    public async Task SuccessorHeldBackByOurOwnStuckCall_NamesTheCall_NotTheLock()
+    {
+        using var ring = new RingDirectory();
+        using var hung = new ManualResetEventSlim(initialState: false);
+        int armed = 0;
+        using SearchHost replica = Replica(ring, timing: Bound with { RingStuckCeiling = TimeSpan.FromSeconds(2) });
+        await FirstNextAsync(replica);
+        await CaughtUpAsync(replica);
+        RingRepositoryOf(replica).Reading = file =>
+        {
+            if (file is null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                hung.Wait();
+            }
+        };
+        try
+        {
+            Volatile.Write(ref armed, 1);
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+
+            // A key that expires within the lead: a successor is due, but our own read is still outstanding.
+            ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(1));
+            string[] before = ring.KeyFiles;
+            HealthCheckResult health = default;
+            for (int check = 0; check < ContinuationKeyRing.SuccessorLockMissesReported + 2; check++)
+            {
+                health = await HealthAfterACheckAsync(replica);
+            }
+
+            ring.KeyFiles.Length.ShouldBe(before.Length, "no key is written while our own call may still land");
+            health.Description.ShouldNotBeNull().ShouldNotContain("ring lock", customMessage: Describe(replica, health));
+            health.Description.ShouldContain("reading its keys", customMessage: Describe(replica, health));
+            LockMisses(replica, "_successorLockMisses").ShouldBe(0);
+        }
+        finally
+        {
+            hung.Set();
+            RingRepositoryOf(replica).Reading = null;
+        }
+    }
+
+    // #191, point 7 (Copilot, :1321). The same for a recorded revocation the ring has lost: it isn't revoked on the share
+    // while our own call is outstanding, and health names that call, not the lock.
+    [Fact]
+    public async Task ReRevocationHeldBackByOurOwnStuckCall_NamesTheCall_NotTheLock()
+    {
+        using var ring = new RingDirectory();
+        using var hung = new ManualResetEventSlim(initialState: false);
+        int armed = 0;
+        using SearchHost replica = Replica(ring, timing: Bound with { RingStuckCeiling = TimeSpan.FromSeconds(2) });
+        Guid old = KeyOf(ring.KeyFiles.Single());
+        await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
+        RingRepositoryOf(replica).Reading = file =>
+        {
+            if (file is null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                hung.Wait();
+            }
+        };
+        try
+        {
+            Volatile.Write(ref armed, 1);
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+
+            // The record revokes a key the ring holds unrevoked (as after a ring restore), while our own read is outstanding.
+            WriteEntry(ring.Record, RevocationEntry.ForKey(old, DateTimeOffset.UtcNow));
+            HealthCheckResult health = default;
+            for (int check = 0; check < ContinuationKeyRing.SuccessorLockMissesReported + 2; check++)
+            {
+                health = await HealthAfterACheckAsync(replica);
+            }
+
+            Refuses(replica, old).ShouldBeTrue();
+            ring.IsRevokedOnTheShare(old).ShouldBeFalse("nothing is revoked on the share while our own call may still land");
+            health.Description.ShouldNotBeNull().ShouldNotContain("ring lock", customMessage: Describe(replica, health));
+            health.Description.ShouldContain("reading its keys", customMessage: Describe(replica, health));
+            LockMisses(replica, "_reRevokeLockMisses").ShouldBe(0);
+        }
+        finally
+        {
+            hung.Set();
+            RingRepositoryOf(replica).Reading = null;
+        }
+    }
+
+    private static int LockMisses(SearchHost replica, string field) =>
+        (int)typeof(ContinuationKeyRing).GetField(field, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(replica.Services.GetRequiredService<ContinuationKeyRing>())!;
+
     // 9. A read of the ring's keys slower than one call's limit but within the check's ring budget succeeds: a slow but
     // working share is still read.
     [Fact]

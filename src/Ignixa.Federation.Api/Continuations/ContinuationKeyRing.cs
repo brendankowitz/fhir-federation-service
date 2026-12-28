@@ -557,12 +557,19 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         bool successorWaiting = false;
+        bool heldBackByOwnCall = false;
         if (futureRevokeAll is null && need != Need.Nothing && clock is null && writable)
         {
             switch (TryCreateUnderLock(keys, resolver))
             {
                 case Created.Busy when need == Need.First:
                     noUsableKey = "Waiting for another replica to create the first continuation key.";
+                    break;
+                case Created.OwnCallStuck when need == Need.First:
+                    noUsableKey = $"No continuation key is created while {OwnCallOutstanding}.";
+                    break;
+                case Created.OwnCallStuck:
+                    heldBackByOwnCall = true;
                     break;
                 case Created.Busy:
                     successorWaiting = true;
@@ -588,7 +595,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             return;
         }
 
-        _successorLockMisses = successorWaiting && need == Need.Successor ? _successorLockMisses + 1 : 0;
+        // Held back by our own call, the lock wasn't tried: neither a miss nor a success.
+        if (!heldBackByOwnCall)
+        {
+            _successorLockMisses = successorWaiting && need == Need.Successor ? _successorLockMisses + 1 : 0;
+        }
         if (need == Need.First)
         {
             NoUsableKey(clock
@@ -672,7 +683,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             warnings.Add("The continuation key ring is read-only: the next key can't be written.");
         }
 
-        if (_successorLockMisses >= SuccessorLockMissesReported)
+        if (heldBackByOwnCall && need == Need.Successor)
+        {
+            warnings.Add($"The next continuation key is due but isn't created while {OwnCallOutstanding}; the current key expires at {head.ExpirationDate:O}.");
+        }
+        else if (_successorLockMisses >= SuccessorLockMissesReported)
         {
             warnings.Add($"The next continuation key is due but the ring lock has been unavailable for {_successorLockMisses} checks; the current key expires at {head.ExpirationDate:O}.");
         }
@@ -1450,9 +1465,16 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         // No ring write while a ring call given up on may still land (a write, perhaps, under a lock it still holds).
-        (FileStream? held, Created refused) = RingCallOutstanding ? (null, Created.Busy) : TakeLock();
+        (FileStream? held, Created refused) = RingCallOutstanding ? (null, Created.OwnCallStuck) : TakeLock();
         if (held is null)
         {
+            // Our own call, not the lock: named, and no lock miss.
+            if (refused == Created.OwnCallStuck)
+            {
+                warnings.Add($"{Waiting}: revoking it on the share waits until {OwnCallOutstanding}.");
+                return false;
+            }
+
             if (refused == Created.Busy && ++_reRevokeLockMisses >= SuccessorLockMissesReported)
             {
                 warnings.Add($"{Waiting}: the ring lock has been unavailable for {_reRevokeLockMisses} checks.");
@@ -1663,7 +1685,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             return Created.Done;
         }
 
-        (FileStream? gate, Created refused) = RingCallOutstanding ? (null, Created.Busy) : TakeLock();
+        (FileStream? gate, Created refused) = RingCallOutstanding ? (null, Created.OwnCallStuck) : TakeLock();
         if (gate is null)
         {
             return refused;
@@ -1996,7 +2018,13 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         Done,
         Busy,
         Unwritable,
+
+        /// <summary>Not tried: a ring call this replica gave up on is still outstanding, and may still land.</summary>
+        OwnCallStuck,
     }
+
+    /// <summary>Why a ring write waits on this replica's own call: names the call, never the lock or a peer.</summary>
+    private string OwnCallOutstanding => $"an earlier call to the continuation key ring ({_stuckRingCall}) hasn't returned yet";
 
     /// <summary>The shared ring's repository and encryptor, and whether something else had already configured key storage.</summary>
     private sealed class SharedRing(ContinuationKeyRingRepository repository, IXmlEncryptor? encryptor)
