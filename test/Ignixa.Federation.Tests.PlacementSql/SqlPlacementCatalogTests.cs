@@ -97,6 +97,29 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         unit.Commit.ShouldBe(SqlUnitCommit.Committed);
     }
 
+    // C5: a claim refused at its locked read, for an expected version on an unassigned key or a shard the registry does
+    // not name, writes nothing, and like every catalog failure in a unit dooms it. Counted through the transaction
+    // captured before the call, since a doomed unit no longer hands out its connection; it is still open until dispose.
+    [Theory]
+    [InlineData("expected version")]
+    [InlineData("unregistered shard")]
+    public async Task AClaimRefusedAtItsLockedRead_IsAPayloadFree503_WritesNothing_AndDoomsTheUnit(string refusal)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+        (ShardAlias shard, long expectedVersion) = refusal == "expected version" ? (East, 1L) : (Unregistered, 0L);
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyA), Ct);
+        ISqlUnitContext context = unit;
+        (SqlConnection connection, SqlTransaction transaction) = (context.Connection, context.Transaction);
+        (await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ClaimAsync(KeyA, shard, expectedVersion, unit, Ct)))
+            .InnerException.ShouldBeNull();
+
+        (await CountInAsync(connection, transaction, "Assignment")).ShouldBe(0);
+        await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+    }
+
     // J1: a unit is the catalog's only if the catalog's own SqlPlacementUnits opened it. Another instance's unit, over
     // another database under the same activation and key, would otherwise run the claim in that database.
     [Fact]
@@ -785,6 +808,118 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         {
             (await Should.ThrowAsync<PlacementUnavailableException>(
                 () => catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct))).InnerException.ShouldBeNull();
+            if (unit is not null)
+            {
+                await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+            }
+        }
+    }
+
+    // C3: a requested shard names a second identity to read, beside the owner probe's destination. The requested row is
+    // read by name whether or not the input key is assigned, and brings its own key's assignment.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACreateRead_WithARequestedShard_ReturnsTheRequestedRowAndItsKeysAssignment(bool keyAssigned)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        QualifiedIdentity west = new(West, Patient, Target.Id);
+        if (keyAssigned)
+        {
+            await SeedAssignmentAsync(db, KeyA, West);
+            await SeedIdentityAsync(db, west, KeyA, IdentityState.Committed, Owner);
+        }
+
+        await SeedAssignmentAsync(db, KeyB, East, epoch: 2, version: 3);
+        await SeedIdentityAsync(db, Target, KeyB, IdentityState.Reserved, OtherOwner, epoch: 2);
+        SqlPlacementCatalog catalog = Catalog(Units(db));
+
+        RoutingSnapshot snapshot = await catalog.ReadAsync(new CreatePlacement(Patient, Target.Id, KeyA, East), cancellationToken: Ct);
+
+        var requested = new IdentityRecord(Target, KeyB, 2, IdentityState.Reserved, OtherOwner);
+        if (keyAssigned)
+        {
+            snapshot.Assignments.ShouldBe([new Assignment(KeyA, West, 1, 1), new Assignment(KeyB, East, 2, 3)], ignoreOrder: true);
+            snapshot.Identities.ShouldBe([requested, new IdentityRecord(west, KeyA, 1, IdentityState.Committed, Owner)], ignoreOrder: true);
+        }
+        else
+        {
+            snapshot.Assignments.ShouldBe([new Assignment(KeyB, East, 2, 3)]);
+            snapshot.Identities.ShouldBe([requested]);
+        }
+    }
+
+    // C3: when the requested shard is the key's owner, the name and the owner probe find the same row: it is returned once.
+    [Fact]
+    public async Task ACreateRead_WhoseRequestedShardIsItsKeysOwner_ReturnsThatRowOnce()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner);
+        SqlPlacementCatalog catalog = Catalog(Units(db));
+
+        RoutingSnapshot snapshot = await catalog.ReadAsync(new CreatePlacement(Patient, Target.Id, KeyA, East), cancellationToken: Ct);
+
+        snapshot.Assignments.ShouldBe([new Assignment(KeyA, East, 1, 1)]);
+        snapshot.Identities.ShouldBe([new IdentityRecord(Target, KeyA, 1, IdentityState.Committed, Owner)]);
+    }
+
+    // C3: a delete names no key; it reads its identity, and that row's stored key's assignment, or nothing at all.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADeleteRead_ReturnsItsIdentityAndItsStoredKeysAssignment(bool present)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, West);
+        await SeedAssignmentAsync(db, KeyB, East, epoch: 2, version: 3);
+        if (present)
+        {
+            await SeedIdentityAsync(db, Target, KeyB, IdentityState.Committed, Owner, epoch: 2);
+        }
+
+        SqlPlacementCatalog catalog = Catalog(Units(db));
+
+        RoutingSnapshot snapshot = await catalog.ReadAsync(new DeletePlacement(Target), cancellationToken: Ct);
+
+        snapshot.Assignments.ShouldBe(present ? [new Assignment(KeyB, East, 2, 3)] : []);
+        snapshot.Identities.ShouldBe(present ? [new IdentityRecord(Target, KeyB, 2, IdentityState.Committed, Owner)] : []);
+    }
+
+    // C3: the requested identity and a delete's identity are input keys, checked whether or not a row is there, and a
+    // row found brings its stored key's assignment into the barrier. In a unit, K holds an unrelated key, so the barrier,
+    // not the unit's own check on K, is what asks for the settlement.
+    [Theory]
+    [InlineData("requested create", "absent identity", false)]
+    [InlineData("requested create", "absent identity", true)]
+    [InlineData("requested create", "identity's key", false)]
+    [InlineData("requested create", "identity's key", true)]
+    [InlineData("delete", "absent identity", false)]
+    [InlineData("delete", "absent identity", true)]
+    [InlineData("delete", "identity's key", false)]
+    [InlineData("delete", "identity's key", true)]
+    public async Task ARequestedCreateOrDeleteRead_RequiresSettlementOfItsIdentityAndItsKey(string read, string pendingOn, bool inUnit)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, West);
+        await SeedAssignmentAsync(db, KeyB, East);
+        if (pendingOn == "identity's key")
+        {
+            await SeedIdentityAsync(db, Target, KeyB, IdentityState.Committed, Owner);
+        }
+
+        Guid attempt = await SeedAttemptAsync(db, @sealed: false);
+        await SeedMembershipAsync(db, attempt, pendingOn == "identity's key" ? PlacementLock(KeyB) : IdentityLock(Target));
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+        PlacementKey unrelated = PlacementKey.CreatePartition(PlacementScope.Parse("north"));
+
+        SqlPlacementUnitOfWork? unit = inUnit ? await units.BeginAsync(ClaimLocks(unrelated), Ct) : null;
+        await using (unit)
+        {
+            PlacementInput input = read == "delete" ? new DeletePlacement(Target) : new CreatePlacement(Patient, Target.Id, KeyA, East);
+            (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => catalog.ReadAsync(input, unit, Ct)))
+                .PredecessorAttemptId.ShouldBe(attempt);
             if (unit is not null)
             {
                 await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
