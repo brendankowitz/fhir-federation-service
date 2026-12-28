@@ -15,7 +15,7 @@ internal sealed class LedgerFixture
 {
     public const string Federation = "federation-test";
     public const string KeyId = "federation-identity.1";
-    // An update: the ledger claims no create, or interaction that may create, until the catalog slice.
+    // An update by default; "create" binds a standalone create with this fixture's sentinel and placement key.
     public const string InteractionKind = "update";
     public const string Alias = "k7q2";
 
@@ -32,6 +32,8 @@ internal sealed class LedgerFixture
         Fingerprint = Keys.ProtectFingerprint(Encoding.UTF8.GetBytes(Body));
         AdmissionId = Guid.NewGuid();
         Target = new Target(ShardAlias.Parse(Alias), 3, 7);
+        Sentinel = SentinelId.New();
+        Key = PlacementKey.CreateResource(PlacementScope.Parse("fixture"), Identities[0].Type, Identities[0].Id);
     }
 
     public static HmacPlacementKeyProtector Keys { get; } = new(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray(), KeyId);
@@ -62,14 +64,23 @@ internal sealed class LedgerFixture
 
     public Target Target { get; }
 
-    public AdmissionBinding Binding() => new(LedgerKey, AdmissionId, Fingerprint, Target, BoundInteraction(), Identities);
+    // The sentinel and placement key a create binds and its claim facts carry; unused by any other kind.
+    public SentinelId Sentinel { get; }
 
-    // The fixture binds one identity, so its kind is a standalone update or delete.
+    public PlacementKey Key { get; }
+
+    public AdmissionBinding Binding() =>
+        new(LedgerKey, AdmissionId, Fingerprint, Target, BoundInteraction(), Identities, IsCreate ? new Dictionary<QualifiedIdentity, SentinelId> { [Identities[0]] = Sentinel } : null);
+
+    private bool IsCreate => Interaction == "create";
+
+    // The fixture binds one identity, so its kind is a standalone update, delete or create.
     private DispatchInteraction BoundInteraction() => Interaction switch
     {
         "update" => DispatchInteraction.Update,
         "delete" => DispatchInteraction.Delete,
-        _ => throw new InvalidOperationException("The fixture binds only an update or a delete."),
+        "create" => DispatchInteraction.Create,
+        _ => throw new InvalidOperationException("The fixture binds only an update, a delete or a create."),
     };
 
     // The replay facts an admission builds carry no claim-facts hash; the store adds it when it seals the claim facts.
@@ -83,7 +94,8 @@ internal sealed class LedgerFixture
 
     public LedgerIntent Intent() => LedgerIntent.Create(Federation, Binding(), Facts(), ClaimFactsFor(), Keys);
 
-    // The claim facts of an update over the given identities, one entry each in ordinal order, all on this fixture's target.
+    // The claim facts of this fixture's kind over the given identities, one entry each in ordinal order, all on this
+    // fixture's target. A create's one entry expects its resource absent and carries the fixture's sentinel and key.
     public ClaimFacts ClaimFactsFor(Guid? admissionId = null, IReadOnlyCollection<QualifiedIdentity>? identities = null, Target? target = null)
     {
         QualifiedIdentity[] entries = [.. (identities ?? Identities).OrderBy(id => id.ToString(), StringComparer.Ordinal)];
@@ -92,6 +104,7 @@ internal sealed class LedgerFixture
             Interaction,
             [.. entries.Select((identity, i) => new IdentityMapEntry(i, 0, identity))],
             [.. entries.Select((_, i) => new ClaimTarget(i, target ?? Target))],
-            [.. entries.Select((_, i) => ClaimExpectation.None(i))]);
+            [.. entries.Select((_, i) => IsCreate ? ClaimExpectation.Absent(i) : ClaimExpectation.None(i))],
+            IsCreate ? [new CreateFact(0, Sentinel, Key)] : []);
     }
 }

@@ -453,6 +453,20 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Changed
 
+- **Core ledger: claim facts gain a `placements` list, in place in format v1 (#164).** `ClaimFacts` now holds, after the
+  expectations and before the replay-fact image, a counted list of placement facts. Each fact starts with a one-byte
+  tag. The only tag defined is `CreatePair` (1): the entry (u32, big-endian), the reservation sentinel (canonical ASCII)
+  and the placement key (its canonical bytes), each one framed field. A create claims exactly one `CreatePair`, for an
+  entry whose expectation is absent and whose identity the key names. An update or delete claims none. The decoder
+  refuses any other tag, count or entry as malformed. Tags 2 and 3 are reserved for #169 and are not decoded.
+  `ClaimFacts.FormatVersion` stays 1 and the associated-data label `Ignixa.Federation/claimFacts/v1` is unchanged: the
+  layout changed in place because evidence format v1 is not frozen: no create claim was ever sealed (the ledger
+  refused creates), but an update or delete claim's payload sealed before this change no longer decodes, so reading or
+  rebuilding that claim is `503`. Discard pre-release ledger evidence and SQL rather than carry it across. The constructor takes the list as a new last parameter (breaking; only tests call
+  it). The placement key, which can name a resource id, is held only inside the sealed payload. `LedgerIntent.Create`
+  now admits the interaction kind `create` and requires the binding's sentinel to be the placement's, and
+  `ClaimEvidence.Rebuild` refuses a claim with placements (`503`): rebuilding a create from evidence alone is #164's
+  next part. See [Claim facts](docs/vnext/write-placement.md#claim-facts).
 - **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
   caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
   own configured federation and key protector, as a claim does. `SqlMutationLedger` now takes the `SqlPlacementUnits` it

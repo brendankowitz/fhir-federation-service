@@ -97,6 +97,7 @@ public sealed class LedgerIntentTests
     [InlineData("update", DispatchInteraction.Delete)]
     [InlineData("delete", DispatchInteraction.Update)]
     [InlineData("delete", DispatchInteraction.Transaction)]
+    [InlineData("create", DispatchInteraction.Transaction)]
     public void Create_RefusesABindingWhoseInteractionDiffersFromTheClaimedKind(string kind, DispatchInteraction interaction)
     {
         var fixture = new LedgerFixture(interactionKind: kind);
@@ -106,11 +107,11 @@ public sealed class LedgerIntentTests
             .ParamName.ShouldBe("binding");
     }
 
-    // No create, or interaction that may create, is claimed until the catalog slice, so a kind outside the claim's ordinal
-    // vocabulary is the caller's bad input, refused before any store sees it, whatever binding comes with it.
+    // A claim admits update, delete and a standalone create; a transaction or bundle that may create (#170) is not claimed,
+    // so a kind outside the claim's ordinal vocabulary is the caller's bad input, refused before any store sees it,
+    // whatever binding comes with it.
     [Theory]
-    [InlineData("create", DispatchInteraction.Create)]
-    [InlineData("create", DispatchInteraction.Transaction)]
+    [InlineData("Create", DispatchInteraction.Create)]
     [InlineData("transaction", DispatchInteraction.Transaction)]
     [InlineData("patch", DispatchInteraction.Update)]
     [InlineData("Update", DispatchInteraction.Update)]
@@ -165,6 +166,7 @@ public sealed class LedgerIntentTests
     [Theory]
     [InlineData("update", DispatchInteraction.Update)]
     [InlineData("delete", DispatchInteraction.Delete)]
+    [InlineData("create", DispatchInteraction.Create)]
     public void Restore_FreezesTheStoredKindAsTheBindingsInteraction(string kind, DispatchInteraction expected)
     {
         var fixture = new LedgerFixture(interactionKind: kind);
@@ -178,11 +180,11 @@ public sealed class LedgerIntentTests
     // A kind no claim admits, or an admitted kind spelled otherwise, is inconsistent stored data: the match is ordinal and
     // never guesses an interaction.
     [Theory]
-    [InlineData("create")]
     [InlineData("transaction")]
     [InlineData("patch")]
     [InlineData("Update")]
     [InlineData("DELETE")]
+    [InlineData("CREATE")]
     [InlineData(" update")]
     public void Restore_RefusesAStoredKindNoClaimAdmits(string kind)
     {
@@ -208,7 +210,7 @@ public sealed class LedgerIntentTests
         ClaimFacts claimFacts = mismatch switch
         {
             "admission" => fixture.ClaimFactsFor(admissionId: Guid.NewGuid()),
-            "interaction kind" => new ClaimFacts(fixture.AdmissionId, "delete", fixture.ClaimFactsFor().IdentityMap, fixture.ClaimFactsFor().Targets, fixture.ClaimFactsFor().Expectations),
+            "interaction kind" => new ClaimFacts(fixture.AdmissionId, "delete", fixture.ClaimFactsFor().IdentityMap, fixture.ClaimFactsFor().Targets, fixture.ClaimFactsFor().Expectations, []),
             "identities" => fixture.ClaimFactsFor(identities: [other]),
             "target" => fixture.ClaimFactsFor(target: new Target(fixture.Target.ShardAlias, fixture.Target.Generation + 1, fixture.Target.PlacementEpoch)),
             _ => fixture.ClaimFactsFor(),
@@ -216,6 +218,36 @@ public sealed class LedgerIntentTests
         LedgerReplayFacts facts = mismatch == "hash already set" ? fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash) : fixture.Facts();
 
         Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), facts, claimFacts, LedgerFixture.Keys));
+    }
+
+    // A create's claim facts carry exactly the binding's frozen sentinel: another sentinel for the same entry is another
+    // admission's create, refused before any store sees it.
+    [Fact]
+    public void Create_RefusesCreateFactsWithAnotherSentinelThanTheBindings()
+    {
+        var fixture = new LedgerFixture(interactionKind: "create");
+        ClaimFacts own = fixture.ClaimFactsFor();
+        var other = new ClaimFacts(
+            fixture.AdmissionId, "create", own.IdentityMap, own.Targets, own.Expectations, [new CreateFact(0, SentinelId.New(), fixture.Key)]);
+
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(), other, LedgerFixture.Keys))
+            .ParamName.ShouldBe("claimFacts");
+    }
+
+    // A standalone create is claimed with its one create entry, and a read restores the binding's frozen sentinel map
+    // from that entry, so the restored binding is the one claimed.
+    [Fact]
+    public void ACreate_IsClaimed_AndRestoresItsFrozenSentinel()
+    {
+        var fixture = new LedgerFixture(interactionKind: "create");
+        LedgerIntent intent = fixture.Intent();
+
+        LedgerRecord record = LedgerRecord.Restore(
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), intent.IdentityKeys, 1, LedgerFixture.Keys);
+
+        intent.Binding.Interaction.ShouldBe(DispatchInteraction.Create);
+        intent.ClaimFacts.Placements.ShouldBe([new CreateFact(0, fixture.Sentinel, fixture.Key)]);
+        record.Binding.Sentinels.ShouldBe(fixture.Binding().Sentinels);
     }
 
     [Fact]

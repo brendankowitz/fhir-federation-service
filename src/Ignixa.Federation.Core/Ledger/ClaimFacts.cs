@@ -110,24 +110,31 @@ public sealed partial record ClaimExpectation
 /// <summary>
 /// A claim's protected facts (#118): what a <c>Claimed</c> admission froze beyond its replay facts, stored only sealed as
 /// the payload of the claim's <see cref="EvidenceTransitions.ClaimFacts"/> record. Format v1 holds the admission ID and
-/// interaction kind, the identity map, each entry's pinned target and each entry's expectation, followed by the claim's
-/// replay-fact image (#152), so a rebuild can restore the ledger record from this record alone.
+/// interaction kind, the identity map, each entry's pinned target, each entry's expectation and the claim's placements
+/// (a create entry's sentinel and placement key), followed by the claim's replay-fact image (#152), so a rebuild can
+/// restore the ledger record, and the pair a create reserved, from this record alone.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Scope: update and delete claims. A create's assigned ids and its reservations (target, sentinel, owner and references
-/// to the Placement <c>Reserved</c> records) arrive with the catalog slice that can seal those records; the ledger refuses
-/// every create until then.
+/// Scope: update, delete and a single standalone create. A create claim carries exactly one placement, a
+/// <c>CreatePair</c> (<see cref="CreateFact"/>), and every other kind none: the count is a rule of the interaction kind,
+/// not of the list, so a bundle that may create (#170) needs no layout change. A <c>CreatePair</c>'s entry expects
+/// <see cref="ClaimExpectationKind.Absent"/>, and its placement key places the entry's own identity. Each placement
+/// leads with a one-byte tag: <c>CreatePair</c> is 1; the tags of a standalone assignment and registration are reserved
+/// for #169, and the decoder refuses every tag but 1.
 /// </para>
 /// <para>
 /// The encoding is the placement framing: the magic <c>ICFP</c>, the format version byte, the admission ID (16 bytes,
-/// network order), the interaction kind (strict UTF-8), then three counted lists in entry order: the identity map (entry,
-/// position, shard alias, type, id), the targets (entry, alias, generation, placement epoch) and the expectations (entry,
-/// kind, version id or empty), and last the replay-fact image (<c>ILRI</c>) as one field. Every list is strictly
-/// increasing by entry (and position), each entry has exactly one target and one expectation, the image describes the
-/// same admission, interaction kind and entry identities and carries no claim-facts hash (the hash is of this payload),
-/// and decoding is strict: anything else, trailing bytes included, is refused. The magic and version byte of this
-/// plaintext and of the image discriminate their layouts; they are independent of the stored payload's format version.
+/// network order), the interaction kind (strict UTF-8), then four counted lists in entry order: the identity map (entry,
+/// position, shard alias, type, id), the targets (entry, alias, generation, placement epoch), the expectations (entry,
+/// kind, version id or empty) and the placements (tag, then for <c>CreatePair</c>: entry, the sentinel's canonical ASCII,
+/// the placement key's canonical bytes), and last the replay-fact image (<c>ILRI</c>) as one field. Every list is
+/// strictly increasing by entry (and position), each entry has exactly one target and one expectation, the image
+/// describes the same admission, interaction kind and entry identities and carries no claim-facts hash (the hash is of
+/// this payload), and decoding is strict: anything else, trailing bytes included, is refused. The magic and version byte
+/// of this plaintext and of the image discriminate their layouts; they are independent of the stored payload's format
+/// version. The placements list was added to v1 in place (#164), while evidence format v1 is not frozen, so the version
+/// byte stays 1 and a payload sealed before the change no longer decodes.
 /// </para>
 /// <para>
 /// The sealed payload's associated data is the record binding (the framed label <c>Ignixa.Federation/claimFacts/v1</c>,
@@ -149,21 +156,32 @@ public sealed class ClaimFacts
     private static readonly byte[] Magic = "ICFP"u8.ToArray();
     private static readonly byte[] Label = "Ignixa.Federation/claimFacts/v1"u8.ToArray();
 
+    // The placement tag of a CreatePair; 2 and 3 are reserved for #169's standalone assignment and registration.
+    private const byte CreatePairTag = 1;
+
     /// <param name="admissionId">The admission the facts belong to.</param>
     /// <param name="interactionKind">The interaction kind, as in the replay facts.</param>
     /// <param name="identityMap">The identity map, strictly increasing by entry then position; copied.</param>
     /// <param name="targets">One target per entry, strictly increasing by entry; copied.</param>
     /// <param name="expectations">One expectation per entry, strictly increasing by entry; copied.</param>
+    /// <param name="placements">
+    /// The placements, each a <c>CreatePair</c>, strictly increasing by entry; copied. Exactly one for a <c>create</c>
+    /// claim, none for any other kind.
+    /// </param>
     /// <exception cref="ArgumentException">
-    /// A list is empty, holds more than <see cref="MaxEntries"/>, is out of order or repeats a position, or the entries of
-    /// the map, the targets and the expectations differ; or the admission or kind is empty.
+    /// A list other than the placements is empty, a list holds more than <see cref="MaxEntries"/>, is out of order or
+    /// repeats a position, or the entries of the map, the targets and the expectations differ; or the placements are not
+    /// exactly one for a <c>create</c> and none otherwise, or a placement names an entry that does not exist, whose
+    /// expectation is not <see cref="ClaimExpectationKind.Absent"/>, or whose own identity its placement key does not
+    /// place; or the admission or kind is empty.
     /// </exception>
     public ClaimFacts(
         Guid admissionId,
         string interactionKind,
         IReadOnlyList<IdentityMapEntry> identityMap,
         IReadOnlyList<ClaimTarget> targets,
-        IReadOnlyList<ClaimExpectation> expectations)
+        IReadOnlyList<ClaimExpectation> expectations,
+        IReadOnlyList<CreateFact> placements)
     {
         AdmissionId = EvidenceGuard.Nonempty(admissionId, nameof(admissionId));
         ArgumentException.ThrowIfNullOrEmpty(interactionKind);
@@ -171,14 +189,33 @@ public sealed class ClaimFacts
         IdentityMap = Copy(identityMap, nameof(identityMap));
         Targets = Copy(targets, nameof(targets));
         Expectations = Copy(expectations, nameof(expectations));
+        Placements = Copy(placements, nameof(placements), minimum: 0);
         RequireIncreasing(IdentityMap.Select(e => ((long)e.EntryIndex << 32) | (uint)e.ElementPosition), nameof(identityMap));
         RequireIncreasing(Targets.Select(t => (long)t.EntryIndex), nameof(targets));
         RequireIncreasing(Expectations.Select(e => (long)e.EntryIndex), nameof(expectations));
+        RequireIncreasing(Placements.Select(c => (long)c.Entry), nameof(placements));
         int[] entries = [.. IdentityMap.Select(e => e.EntryIndex).Distinct()];
         if (!entries.SequenceEqual(Targets.Select(t => t.EntryIndex)) || !entries.SequenceEqual(Expectations.Select(e => e.EntryIndex))
             || IdentityMap.Count(e => e.ElementPosition == 0) != entries.Length)
         {
             throw new ArgumentException("Every entry needs its own identity, one target and one expectation.", nameof(identityMap));
+        }
+
+        if (Placements.Count != PlacementsOf(InteractionKind))
+        {
+            throw new ArgumentException("A create claim carries exactly one placement, and any other kind none.", nameof(placements));
+        }
+
+        foreach (CreateFact create in Placements)
+        {
+            QualifiedIdentity target = IdentityMap.FirstOrDefault(e => e.EntryIndex == create.Entry && e.ElementPosition == 0)?.Resolved
+                ?? throw new ArgumentException("A placement names an entry the claim does not have.", nameof(placements));
+            if (Expectations.First(e => e.EntryIndex == create.Entry).Kind != ClaimExpectationKind.Absent)
+            {
+                throw new ArgumentException("A create entry expects its resource to be absent.", nameof(placements));
+            }
+
+            PlacementGuard.KeyFor(create.Key, target.Type, target.Id, nameof(placements));
         }
     }
 
@@ -197,8 +234,24 @@ public sealed class ClaimFacts
     /// <summary>Gets each entry's expectation.</summary>
     public IReadOnlyList<ClaimExpectation> Expectations { get; }
 
+    /// <summary>
+    /// Gets the placements, each a <c>CreatePair</c>: a create entry's sentinel and placement key. One for a <c>create</c>
+    /// claim, otherwise none.
+    /// </summary>
+    public IReadOnlyList<CreateFact> Placements { get; }
+
     /// <summary>Gets each entry's own identity (map position 0).</summary>
     public IEnumerable<QualifiedIdentity> EntryIdentities => IdentityMap.Where(e => e.ElementPosition == 0).Select(e => e.Resolved);
+
+    /// <summary>Gets the frozen sentinel map the placements hold: each create entry's own identity and its sentinel.</summary>
+    internal Dictionary<QualifiedIdentity, SentinelId> Sentinels =>
+        Placements.ToDictionary(create => EntryIdentity(create.Entry), create => create.Sentinel);
+
+    /// <summary>Gets entry <paramref name="entry"/>'s own identity (map position 0); the entry exists.</summary>
+    internal QualifiedIdentity EntryIdentity(int entry) => IdentityMap.First(e => e.EntryIndex == entry && e.ElementPosition == 0).Resolved;
+
+    /// <summary>Gets entry <paramref name="entry"/>'s pinned target; the entry exists.</summary>
+    internal Target TargetOf(int entry) => Targets.First(t => t.EntryIndex == entry).Target;
 
     /// <summary>
     /// Builds the full associated data a claim-facts payload is bound to: the record binding (the framed label, the
@@ -290,15 +343,23 @@ public sealed class ClaimFacts
 
     /// <summary>
     /// Returns whether these facts belong to the admission: its ID and interaction kind, exactly its identities as the
-    /// entries' own identities, and its target for every entry.
+    /// entries' own identities, its target for every entry, and exactly its frozen sentinel map as the placements (each
+    /// create entry's own identity with its sentinel, and no other).
     /// </summary>
-    internal bool BelongsTo(Guid admissionId, string interactionKind, IReadOnlyCollection<QualifiedIdentity> identities, Target target)
+    internal bool BelongsTo(
+        Guid admissionId,
+        string interactionKind,
+        IReadOnlyCollection<QualifiedIdentity> identities,
+        Target target,
+        IReadOnlyDictionary<QualifiedIdentity, SentinelId> sentinels)
     {
         QualifiedIdentity[] entries = [.. EntryIdentities];
         return AdmissionId == admissionId
             && string.Equals(InteractionKind, interactionKind, StringComparison.Ordinal)
             && entries.Length == identities.Count && entries.ToHashSet().SetEquals(identities)
-            && Targets.All(entry => entry.Target == target);
+            && Targets.All(entry => entry.Target == target)
+            && Placements.Count == sentinels.Count
+            && Placements.All(create => sentinels.TryGetValue(EntryIdentity(create.Entry), out SentinelId? sentinel) && sentinel == create.Sentinel);
     }
 
     /// <summary>Returns a redacted description that reveals no fact.</summary>
@@ -422,6 +483,15 @@ public sealed class ClaimFacts
             fields.Add(Encoding.ASCII.GetBytes(expectation.VersionId ?? string.Empty));
         }
 
+        fields.Add(BigEndian((uint)Placements.Count));
+        foreach (CreateFact create in Placements)
+        {
+            fields.Add([CreatePairTag]);
+            fields.Add(BigEndian((uint)create.Entry));
+            fields.Add(Encoding.ASCII.GetBytes(create.Sentinel.Value.Value));
+            fields.Add(Convert.FromHexString(create.Key.Value));
+        }
+
         return fields;
     }
 
@@ -472,22 +542,48 @@ public sealed class ClaimFacts
             });
         }
 
-        return new ClaimFacts(admissionId, kind, map, targets, expectations);
+        // The placements count is the kind's, checked as soon as it is read: no placement is parsed for a kind that has none.
+        uint placementCount = Count(reader.Next());
+        if (placementCount != PlacementsOf(kind))
+        {
+            throw new InvalidDataException(Malformed);
+        }
+
+        var placements = new List<CreateFact>();
+        for (uint i = 0; i < placementCount; i++)
+        {
+            // Only CreatePair is implemented; the tags reserved for #169, and every other, are malformed.
+            if (!reader.Next().SequenceEqual([CreatePairTag]))
+            {
+                throw new InvalidDataException(Malformed);
+            }
+
+            int entry = Int(reader.Next());
+            SentinelId sentinel = SentinelId.TryParse(Ascii(reader.Next()), out SentinelId? parsed) ? parsed : throw new InvalidDataException(Malformed);
+            PlacementKey key = PlacementKey.Parse(Convert.ToHexStringLower(reader.Next()));
+            placements.Add(new CreateFact(entry, sentinel, key));
+        }
+
+        return new ClaimFacts(admissionId, kind, map, targets, expectations, placements);
     }
+
+    // How many placements a claim of this kind carries: one CreatePair for a standalone create, none for any other kind.
+    // A bundle that may create (#170) changes this rule, not the layout.
+    private static int PlacementsOf(string interactionKind) => string.Equals(interactionKind, "create", StringComparison.Ordinal) ? 1 : 0;
 
     /// <summary>Checks an entry index against <see cref="MaxEntries"/>.</summary>
     internal static int Entry(int value, string name) =>
         value is >= 0 and < MaxEntries ? value : throw new ArgumentOutOfRangeException(name, value, $"Must be 0 to {MaxEntries - 1}.");
 
     // A read-only view over a private copy: no caller can cast it back to an array and replace a validated entry.
-    private static ReadOnlyCollection<T> Copy<T>(IReadOnlyList<T> items, string name)
+    private static ReadOnlyCollection<T> Copy<T>(IReadOnlyList<T> items, string name, int minimum = 1)
         where T : class
     {
         ArgumentNullException.ThrowIfNull(items, name);
         T[] copy = [.. items];
-        return copy.Length is > 0 and <= MaxEntries && copy.All(item => item is not null)
+        return copy.Length >= minimum && copy.Length <= MaxEntries && copy.All(item => item is not null)
             ? Array.AsReadOnly(copy)
-            : throw new ArgumentException($"Expected 1 to {MaxEntries} entries, none null.", name);
+            : throw new ArgumentException($"Expected {minimum} to {MaxEntries} entries, none null.", name);
     }
 
     private static void RequireIncreasing(IEnumerable<long> keys, string name)

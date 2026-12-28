@@ -49,9 +49,10 @@ public sealed class LedgerIntent
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// The facts name another admission, fingerprint or identity set, rebuild another ledger key than the binding's, or
-    /// carry an interaction kind that is not <c>update</c> or <c>delete</c> (ordinal), or already carry a claim-facts hash;
-    /// or the binding's interaction is not the one the facts' kind names; or the claim facts name another admission or
-    /// interaction kind, other identities than the binding's, or another target.
+    /// carry an interaction kind that is not <c>update</c>, <c>delete</c> or <c>create</c> (ordinal), or already carry a
+    /// claim-facts hash; or the binding's interaction is not the one the facts' kind names; or the claim facts name another
+    /// admission or interaction kind, other identities than the binding's, another target, or other placements than the
+    /// binding's frozen sentinel map.
     /// </exception>
     public static LedgerIntent Create(string federation, AdmissionBinding binding, LedgerReplayFacts facts, ClaimFacts claimFacts, IPlacementKeyProtector keys)
     {
@@ -75,7 +76,7 @@ public sealed class LedgerIntent
             throw new ArgumentException("The replay facts of an admission carry no claim-facts hash; the store sets it.", nameof(facts));
         }
 
-        if (!claimFacts.BelongsTo(binding.AdmissionId, facts.InteractionKind, binding.Identities, binding.Target))
+        if (!claimFacts.BelongsTo(binding.AdmissionId, facts.InteractionKind, binding.Identities, binding.Target, binding.Sentinels))
         {
             throw new ArgumentException("The claim facts belong to another admission.", nameof(claimFacts));
         }
@@ -136,13 +137,14 @@ public sealed class LedgerIntent
     }
 
     // The facts' interaction kind, matched ordinally, is the binding's top-level interaction: Create requires it of a claim
-    // and Restore rebuilds the binding from it, through this one mapping so the two never drift. A claim admits only kinds
-    // that cannot create (V1 rejects upserts); any other kind is refused, never guessed. The catalog slice widens this
-    // vocabulary when it makes creates claimable, never before.
+    // and Restore rebuilds the binding from it, through this one mapping so the two never drift. A claim admits update,
+    // delete (V1 rejects upserts) and a standalone create (#164), whose single CreatePair placement the claim facts carry; a
+    // transaction or bundle that may create (#170), and any other kind, is refused, never guessed.
     internal static DispatchInteraction InteractionOf(LedgerReplayFacts facts) => facts.InteractionKind switch
     {
         "update" => DispatchInteraction.Update,
         "delete" => DispatchInteraction.Delete,
+        "create" => DispatchInteraction.Create,
         _ => throw new ArgumentException("The interaction kind is not one a claim admits.", nameof(facts)),
     };
 
