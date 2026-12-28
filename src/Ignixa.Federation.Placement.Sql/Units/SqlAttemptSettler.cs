@@ -149,7 +149,8 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
 
         // A3.3c-2c-1 (b): only placement geneses are sealed. A rebuild restores nothing after a chain's genesis, so an
         // attempt with any placement member after sequence 1 stays unsealed, whatever its range, until #168 can rebuild
-        // it. From the verified manifest alone: no record is read, and the rule holds whether or not a seal exists.
+        // it. From the verified manifest alone, no record read: it returns without verifying or adopting an evidence-store seal,
+        // without writing one, and without inserting a SQL seal row. (A SQL seal row already read above is left as it is.)
         if (manifest.CatalogMutations.Any(member => member.Sequence != 1))
         {
             return AttemptOutcome.Uncertain;

@@ -372,7 +372,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
     by the rule `RebuildUnit` applies (`PlacementCoverage.Match`, now public). The check runs at freeze, after the pair
     match and before any append or attempt insert. Otherwise the unit is a payload-free 503 with
     `RefusedAt = PlacementCoverage`, so a standalone assignment claim is now refused there instead of at R2.
-  - **Settlement.** An attempt with a placement member after its chain's genesis stays `Uncertain` and unsealed.
+  - **Settlement.** An attempt with a placement member after its chain's genesis is `Uncertain`: settlement neither verifies,
+    adopts nor writes an evidence-store seal for it, and inserts no SQL seal row.
   - **Registering a later `Assigned`** dooms the unit and throws `ArgumentException`.
   - **Epoch pin.** `IPlacementCatalog.ReserveCreateAsync` takes the placement epoch the create's claim pinned (a public
     Core interface change). A reservation whose key's assignment is at another epoch is a 503 before anything is
