@@ -10,28 +10,33 @@ using Shouldly;
 namespace Ignixa.Federation.Core.UnitTests.Ledger;
 
 /// <summary>
-/// A claim's protected facts (#118): the plaintext framing is strict and bounded, the sealed payload is bound to its
-/// claim-facts record, ledger key, admission and key version, and the facts never hold a raw reference or a dispatch epoch.
+/// A claim's protected facts (#118): the plaintext framing is strict and bounded and ends with the replay-fact image
+/// (#152), the sealed payload is bound to its claim-facts record, activation, admission and key version, and the facts
+/// never hold a raw reference or a dispatch epoch.
 /// </summary>
 public sealed class ClaimFactsTests
 {
     private static readonly TestReplayFactProtector Protector = new(currentKeyVersion: 2, 1);
     private static readonly string RecordKey = new('a', 64);
-    private static readonly string LedgerKey = new('b', 64);
+    private static readonly Guid ActivationId = Guid.Parse("11111111-2222-3333-4444-555555555555");
+    private static readonly LedgerFixture Fixture = new();
 
     [Fact]
     public void TheFraming_RoundTripsEveryField_AcrossSeveralEntries()
     {
         ClaimFacts facts = Facts(entries: 3);
+        LedgerReplayFacts image = Image(facts);
 
-        ClaimFacts decoded = ClaimFacts.Decode(facts.Encode());
+        (ClaimFacts decoded, LedgerReplayFacts decodedImage) = ClaimFacts.Decode(facts.Encode(image));
 
         decoded.AdmissionId.ShouldBe(facts.AdmissionId);
         decoded.InteractionKind.ShouldBe(facts.InteractionKind);
         decoded.IdentityMap.ShouldBe(facts.IdentityMap);
         decoded.Targets.ShouldBe(facts.Targets);
         decoded.Expectations.ShouldBe(facts.Expectations);
-        decoded.Encode().ShouldBe(facts.Encode());
+        decoded.Encode(decodedImage).ShouldBe(facts.Encode(image));
+        decodedImage.ClaimFactsHash.ShouldBeNull();
+        decodedImage.EncodeImage().ShouldBe(image.EncodeImage());
     }
 
     // #151: the lists are read-only views over private copies, so a caller cannot cast one back to its array
@@ -66,7 +71,8 @@ public sealed class ClaimFactsTests
     [Fact]
     public void TheFraming_IsStrict()
     {
-        byte[] encoded = Facts(entries: 2).Encode();
+        ClaimFacts facts = Facts(entries: 2);
+        byte[] encoded = facts.Encode(Image(facts));
 
         Should.Throw<InvalidDataException>(() => ClaimFacts.Decode([.. encoded, 0]));
         Should.Throw<InvalidDataException>(() => ClaimFacts.Decode(encoded.AsSpan(0, encoded.Length - 1)));
@@ -94,7 +100,7 @@ public sealed class ClaimFactsTests
     public void AThousandEntriesAreAccepted_AndOneMoreIsRefused_WithinTheOneMibPlaintextBound()
     {
         ClaimFacts largest = Facts(entries: ClaimFacts.MaxEntries, longIds: true);
-        largest.Encode().Length.ShouldBeLessThanOrEqualTo(ProtectedPayload.MaxPlaintextBytes);
+        largest.Encode(Image(largest)).Length.ShouldBeLessThanOrEqualTo(ProtectedPayload.MaxPlaintextBytes, "the image of 1,000 identities included");
 
         Should.Throw<ArgumentException>(() => Facts(entries: ClaimFacts.MaxEntries + 1));
     }
@@ -137,34 +143,151 @@ public sealed class ClaimFactsTests
         allocated.ShouldBeLessThan(32 * 1024, "the count is refused before 1,001 identities are parsed");
     }
 
-    public static TheoryData<string> AssociatedDataParts => ["recordKey", "ledgerKey", "admissionId", "keyVersion"];
+    public static TheoryData<string> AssociatedDataParts => ["recordKey", "activationId", "admissionId", "keyVersion"];
 
-    // The payload opens only under the record key, ledger key, admission and key version it was sealed for; the label and
+    // The payload opens only under the record key, activation, admission and key version it was sealed for; the label and
     // transition are fixed by the codec.
     [Theory]
     [MemberData(nameof(AssociatedDataParts))]
     public void APayloadOpens_OnlyUnderTheAssociatedDataItWasSealedFor(string changed)
     {
         ClaimFacts facts = Facts(entries: 1);
-        ProtectedPayload payload = facts.Seal(Protector, RecordKey, LedgerKey);
-        ClaimFacts.Open(Protector, payload, RecordKey, LedgerKey, facts.AdmissionId).Encode().ShouldBe(facts.Encode());
+        LedgerReplayFacts image = Image(facts);
+        ProtectedPayload payload = facts.Seal(Protector, RecordKey, ActivationId, image);
+        (ClaimFacts opened, LedgerReplayFacts openedImage) = ClaimFacts.Open(Protector, payload, RecordKey, ActivationId, facts.AdmissionId);
+        opened.Encode(openedImage).ShouldBe(facts.Encode(image));
 
         Should.Throw<CryptographicException>(() => changed switch
         {
-            "recordKey" => ClaimFacts.Open(Protector, payload, new string('c', 64), LedgerKey, facts.AdmissionId),
-            "ledgerKey" => ClaimFacts.Open(Protector, payload, RecordKey, new string('c', 64), facts.AdmissionId),
-            "admissionId" => ClaimFacts.Open(Protector, payload, RecordKey, LedgerKey, Guid.NewGuid()),
-            _ => ClaimFacts.Open(Protector, Relabel(payload, keyVersion: 1), RecordKey, LedgerKey, facts.AdmissionId),
+            "recordKey" => ClaimFacts.Open(Protector, payload, new string('c', 64), ActivationId, facts.AdmissionId),
+            "activationId" => ClaimFacts.Open(Protector, payload, RecordKey, Guid.NewGuid(), facts.AdmissionId),
+            "admissionId" => ClaimFacts.Open(Protector, payload, RecordKey, ActivationId, Guid.NewGuid()),
+            _ => ClaimFacts.Open(Protector, Relabel(payload, keyVersion: 1), RecordKey, ActivationId, facts.AdmissionId),
         });
     }
 
+    // Addendum 11, T1 and the rulings: the associated data is the record binding (label, transition, record key,
+    // activation ID, admission ID) followed by the service-segment frame (scope, key ID, key version, segment index and
+    // count). Pinned as hex so a reordering or a dropped field fails here, not in a store.
     [Fact]
-    public void TheAssociatedData_BindsTheLabelAndTransition()
+    public void TheAssociatedData_IsTheKnownAnswer()
     {
-        byte[] associatedData = ClaimFacts.AssociatedData(RecordKey, LedgerKey, Guid.Parse("8d0b9e54-2f6c-4c6f-9f34-5e0f1b5d6a01"), 2);
+        string expected =
+            "0000001f49676e6978612e46656465726174696f6e2f636c61696d46616374732f7631"
+            + "0000000a436c61696d4661637473"
+            + "00000040" + string.Concat(Enumerable.Repeat("61", 64))
+            + "0000001011111111222233334444555555555555"
+            + "000000108d0b9e542f6c4c6f9f345e0f1b5d6a01"
+            + "0000000773657276696365"
+            + "0000000773657276696365"
+            + "0000000400000002"
+            + "0000000400000000"
+            + "0000000400000001";
 
-        Encoding.ASCII.GetString(associatedData).ShouldContain("Ignixa.Federation/claimFacts/v1");
-        Encoding.ASCII.GetString(associatedData).ShouldContain(EvidenceTransitions.ClaimFacts);
+        byte[] associatedData = ClaimFacts.AssociatedData(RecordKey, ActivationId, Guid.Parse("8d0b9e54-2f6c-4c6f-9f34-5e0f1b5d6a01"), 2);
+
+        Convert.ToHexStringLower(associatedData).ShouldBe(expected);
+    }
+
+    // The protector sees that same associated data on seal and on open.
+    [Fact]
+    public void SealAndOpen_PassTheProtectorTheFullAssociatedData()
+    {
+        ClaimFacts facts = Facts(entries: 1);
+        var protector = new CountingProtector(keyVersion: 2);
+
+        ProtectedPayload payload = facts.Seal(protector, RecordKey, ActivationId, Image(facts));
+        ClaimFacts.Open(protector, payload, RecordKey, ActivationId, facts.AdmissionId);
+
+        byte[] expected = ClaimFacts.AssociatedData(RecordKey, ActivationId, facts.AdmissionId, 2);
+        protector.AssociatedData.Count.ShouldBe(2);
+        protector.AssociatedData[0].ShouldBe(expected);
+        protector.AssociatedData[1].ShouldBe(expected);
+    }
+
+    // #152, design §3: the image travels inside the one claim-facts encryption, so a claim costs exactly two protector
+    // calls (the claim facts and the SQL copy of the replay facts), and the SQL copy is the opened image plus the hash.
+    [Fact]
+    public void AClaim_SealsExactlyTwice_AndTheOpenedImageWithTheHashIsTheSqlCopy()
+    {
+        ClaimFacts facts = Facts(entries: 3);
+        LedgerReplayFacts replay = Image(facts);
+        var protector = new CountingProtector(keyVersion: 2);
+
+        ProtectedPayload payload = facts.Seal(protector, RecordKey, ActivationId, replay);
+        LedgerReplayFacts sqlCopy = replay.WithClaimFactsHash(payload.ComputePayloadHash());
+        sqlCopy.Seal(protector, Fixture.LedgerKey, Target);
+
+        protector.Seals.ShouldBe(2);
+        (_, LedgerReplayFacts image) = ClaimFacts.Open(protector, payload, RecordKey, ActivationId, facts.AdmissionId);
+        image.WithClaimFactsHash(payload.ComputePayloadHash()).Encode().ShouldBe(sqlCopy.Encode());
+    }
+
+    // Seal refuses, before calling the protector, replay facts that already carry a claim-facts hash (the hash is of this
+    // payload, so it cannot be inside it) or that do not describe this claim.
+    [Theory]
+    [InlineData("hash")]
+    [InlineData("admission")]
+    [InlineData("kind")]
+    [InlineData("identities")]
+    public void Seal_RefusesAReplayImageThatIsNotThisClaims(string mismatch)
+    {
+        ClaimFacts facts = Facts(entries: 2);
+        QualifiedIdentity[] identities = [.. facts.EntryIdentities];
+        LedgerReplayFacts replay = mismatch switch
+        {
+            "hash" => Image(facts).WithClaimFactsHash(LedgerFixture.ClaimFactsHash),
+            "admission" => Image(facts, admissionId: Guid.NewGuid()),
+            "kind" => Image(facts, kind: "delete"),
+            _ => Image(facts, identities: identities[..1]),
+        };
+        var protector = new CountingProtector(keyVersion: 2);
+
+        Should.Throw<ArgumentException>(() => facts.Seal(protector, RecordKey, ActivationId, replay));
+        protector.Seals.ShouldBe(0);
+    }
+
+    // Decoding is strict about the trailing image too: an image of another claim, a damaged image or bytes after it are
+    // refused, never read as some other replay.
+    [Theory]
+    [InlineData("admission")]
+    [InlineData("kind")]
+    [InlineData("identities")]
+    [InlineData("version")]
+    [InlineData("trailing")]
+    [InlineData("missing")]
+    public void Decode_RefusesAnImageThatIsNotThisClaims(string defect)
+    {
+        ClaimFacts facts = Facts(entries: 2);
+        QualifiedIdentity[] identities = [.. facts.EntryIdentities];
+        byte[] image = Image(facts).EncodeImage();
+        byte[] encoded = facts.Encode(Image(facts));
+        byte[] withoutImage = encoded[..^(image.Length + sizeof(uint))];
+        byte[] bytes = defect switch
+        {
+            "admission" => facts.Encode(Image(facts, admissionId: Guid.NewGuid())),
+            "kind" => facts.Encode(Image(facts, kind: "delete")),
+            "identities" => facts.Encode(Image(facts, identities: identities[..1])),
+            "version" => [.. withoutImage, .. PlacementFraming.Frame(WithByte(image, 12, 2))],
+            "trailing" => [.. withoutImage, .. PlacementFraming.Frame([.. image, 0])],
+            _ => withoutImage,
+        };
+
+        Should.Throw<InvalidDataException>(() => ClaimFacts.Decode(bytes));
+        ClaimFacts.Decode(encoded).Claim.AdmissionId.ShouldBe(facts.AdmissionId);
+    }
+
+    // Opening zeroes the plaintext buffer the protector returned, image included.
+    [Fact]
+    public void Open_ZeroesThePlaintextItWasGiven()
+    {
+        ClaimFacts facts = Facts(entries: 1);
+        var protector = new CountingProtector(keyVersion: 1);
+        ProtectedPayload payload = facts.Seal(protector, RecordKey, ActivationId, Image(facts));
+
+        ClaimFacts.Open(protector, payload, RecordKey, ActivationId, facts.AdmissionId);
+
+        protector.LastOpened.ShouldNotBeNull().ShouldAllBe(b => b == 0);
     }
 
     // The map holds the entry index, element position and resolved identity only; a conditional reference is resolved
@@ -176,7 +299,7 @@ public sealed class ClaimFactsTests
         var facts = new ClaimFacts(
             Guid.NewGuid(), "update", [Map(0, 0, "p0"), Map(0, 1, "resolved-patient")], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
 
-        string plaintext = Encoding.UTF8.GetString(facts.Encode());
+        string plaintext = Encoding.UTF8.GetString(facts.Encode(Image(facts)));
 
         plaintext.ShouldNotContain("identifier=");
         plaintext.ShouldNotContain("12345");
@@ -221,6 +344,51 @@ public sealed class ClaimFactsTests
             identities,
             [.. Enumerable.Range(0, count).Select(i => new ClaimTarget(i, Target))],
             [.. Enumerable.Range(0, count).Select(i => i % 2 == 0 ? ClaimExpectation.IfMatch(i, "4") : ClaimExpectation.None(i))]);
+    }
+
+    // The replay facts of the claim's admission, as an admission builds them: no claim-facts hash yet.
+    private static LedgerReplayFacts Image(ClaimFacts facts, Guid? admissionId = null, string? kind = null, QualifiedIdentity[]? identities = null) =>
+        new(
+            Fixture.StableCaller,
+            kind ?? facts.InteractionKind,
+            Fixture.Token,
+            Fixture.Fingerprint,
+            LedgerFixture.CallerScopeHash,
+            LedgerFixture.GrantDigest,
+            admissionId ?? facts.AdmissionId,
+            identities ?? [.. facts.EntryIdentities],
+            null);
+
+    private static byte[] WithByte(byte[] bytes, int index, byte value)
+    {
+        byte[] copy = [.. bytes];
+        copy[index] = value;
+        return copy;
+    }
+
+    // Seals by copying, and counts the calls and records their associated data.
+    private sealed class CountingProtector(int keyVersion) : IReplayFactProtector
+    {
+        public int Seals { get; private set; }
+
+        public List<byte[]> AssociatedData { get; } = [];
+
+        public byte[]? LastOpened { get; private set; }
+
+        public int CurrentKeyVersion => keyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData)
+        {
+            Seals++;
+            AssociatedData.Add(associatedData.ToArray());
+            return plaintext.ToArray();
+        }
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData)
+        {
+            AssociatedData.Add(associatedData.ToArray());
+            return LastOpened = sealedFacts.ToArray();
+        }
     }
 
     // The same ciphertext under another key version: a relabelled payload.

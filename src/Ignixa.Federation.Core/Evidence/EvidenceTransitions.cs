@@ -40,7 +40,7 @@ public static class EvidenceTransitions
     /// <summary>
     /// Ledger: the claim-facts envelope record, sequence 1 on its own chain. It is the only record that carries a
     /// body, the sealed <see cref="EvidenceDraft.Payload"/>; the <see cref="Claimed"/> record binds it by the SHA-256
-    /// of its ciphertext.
+    /// of its canonical payload (<see cref="ProtectedPayload.ComputePayloadHash"/>).
     /// </summary>
     public const string ClaimFacts = "ClaimFacts";
 
