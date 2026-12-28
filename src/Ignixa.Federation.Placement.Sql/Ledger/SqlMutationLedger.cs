@@ -84,6 +84,15 @@ internal sealed class SqlMutationLedger : IMutationLedger
         WHERE [Stream] = @stream AND [Sequence] = 1 AND [RecordKey] IN (@claimed, @claimFacts);
         """;
 
+    // The frame's ledger lock K, shared, held to the end of the read's transaction; F is already held by then (the units'
+    // open-and-fence path). The wait is bounded by the units' lock timeout (@timeout).
+    private const string TakeSharedLedgerLock =
+        """
+        DECLARE @result int;
+        EXEC @result = sys.sp_getapplock @Resource = @resource, @LockMode = N'Shared', @LockOwner = N'Transaction', @LockTimeout = @timeout;
+        SELECT @result;
+        """;
+
     // Every read that feeds a replay decision is a locking read (READCOMMITTEDLOCK), never a row version: under
     // READ_COMMITTED_SNAPSHOT a row-versioned read would see a first claim still in flight as absent, and the replay would
     // report an operation in flight as absent. (It could not claim again: the claim takes UPDLOCK, HOLDLOCK.) A locking
@@ -95,24 +104,23 @@ internal sealed class SqlMutationLedger : IMutationLedger
         SELECT [IdentityKey], [AdmissionId] FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
         """;
 
-    private readonly string _connectionString;
     private readonly string _federation;
     private readonly IPlacementKeyProtector _keys;
     private readonly IReplayFactProtector _opener;
     private readonly IEvidenceWriter _evidence;
     private readonly TimeSpan _evidenceTimeout;
+    private readonly SqlPlacementUnits _units;
 
-    /// <param name="connectionString">The runtime identity's connection string.</param>
+    /// <param name="units">
+    /// The placement units of the same database and key lineage: a read opens through their one open-and-fence path (F, with
+    /// every check the fence makes), on their connection, and with their lock and command timeouts.
+    /// </param>
     /// <param name="federation">The configured federation identity, from which every read rebuilds L.</param>
-    /// <param name="keys">The federation identity key protector.</param>
+    /// <param name="keys">The federation identity key protector; its key lineage must be the units'.</param>
     /// <param name="sealing">
     /// The counted replay fact sealing; required. The ledger seals only through an allotment taken from it and opens through
     /// its open-only protector, so it has no uncounted encryption path.
     /// </param>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="connectionString"/> or <paramref name="federation"/> is empty, or the connection string sets
-    /// <c>Command Timeout=0</c> (an infinite wait).
-    /// </exception>
     /// <param name="evidence">
     /// The evidence store the claim's units write to: a read opens the claim facts from its ClaimFacts record and checks
     /// them against its Claimed record and the replay facts.
@@ -123,30 +131,34 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// returns; a store that blocks before returning it breaks the <see cref="IEvidenceWriter"/> contract and is not
     /// bounded.
     /// </param>
-    /// <exception cref="ArgumentNullException"><paramref name="keys"/> or <paramref name="evidence"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="federation"/> is empty, or <paramref name="keys"/> is of another key lineage than <paramref name="units"/>.
+    /// </exception>
+    /// <exception cref="ArgumentNullException"><paramref name="units"/>, <paramref name="keys"/> or <paramref name="evidence"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="evidenceTimeout"/> is not positive or is longer than <see cref="PlacementTimeouts.Max"/>.
     /// </exception>
     /// <exception cref="InvalidOperationException">No replay fact sealing is configured (<see cref="NoReplayFactSealing"/>).</exception>
     public SqlMutationLedger(
-        string connectionString, string federation, IPlacementKeyProtector keys, ReplayFactSealing? sealing, IEvidenceWriter evidence, TimeSpan? evidenceTimeout = null)
+        SqlPlacementUnits units,
+        string federation,
+        IPlacementKeyProtector keys,
+        ReplayFactSealing? sealing,
+        IEvidenceWriter evidence,
+        TimeSpan? evidenceTimeout = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        ArgumentNullException.ThrowIfNull(units);
         ArgumentException.ThrowIfNullOrEmpty(federation);
         ArgumentNullException.ThrowIfNull(keys);
         ArgumentNullException.ThrowIfNull(evidence);
-        _evidence = evidence;
-        _evidenceTimeout = PlacementTimeouts.Require(evidenceTimeout ?? TimeSpan.FromSeconds(30), nameof(evidenceTimeout));
-        // Never enlisted, whatever the string says: a read inside a caller's TransactionScope must not join it, see its
-        // uncommitted work or keep it, and any lock taken in it, open across the evidence reads. Never an infinite command
-        // timeout: a locking replay read waits on a claim in flight only as long as the command timeout allows.
-        var builder = new SqlConnectionStringBuilder(connectionString) { Enlist = false };
-        if (builder.CommandTimeout == 0)
+        if (!string.Equals(units.KeyId, keys.KeyId, StringComparison.Ordinal))
         {
-            throw new ArgumentException("Command Timeout=0 waits forever; the ledger needs a positive command timeout.", nameof(connectionString));
+            throw new ArgumentException("The key protector is of another key lineage than the placement units.", nameof(keys));
         }
 
-        _connectionString = builder.ConnectionString;
+        _units = units;
+        _evidence = evidence;
+        _evidenceTimeout = PlacementTimeouts.Require(evidenceTimeout ?? TimeSpan.FromSeconds(30), nameof(evidenceTimeout));
         _federation = federation;
         _keys = keys;
         Sealing = sealing ?? throw new InvalidOperationException(NoReplayFactSealing);
@@ -165,12 +177,17 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// </summary>
     /// <returns><see langword="true"/> when it inserted the claim; <see langword="false"/> when L already had a record and nothing was written.</returns>
     /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold one of the claim's locks; nothing is written and the unit is doomed.</exception>
+    /// <exception cref="PlacementSettlementRequiredException">
+    /// The unit found an unsettled attempt on one of its keys when it opened; nothing is written, and the unit is not
+    /// doomed: it keeps asking for the settlement, its commit included, so the runner settles and restarts.
+    /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// The unit is in another key lineage, or the claim failed or did not write what it should; the unit is doomed.
     /// </exception>
     /// <exception cref="PlacementDeadlockVictimException">The claim was chosen as a deadlock victim; the unit is doomed.</exception>
     /// <exception cref="ArgumentException">
-    /// The intent was built for another federation or identity key, or <paramref name="allotment"/> was not issued by
+    /// <paramref name="unit"/> was not opened by this ledger's placement units (not doomed: it is not this ledger's), the
+    /// intent was built for another federation or identity key, or <paramref name="allotment"/> was not issued by
     /// <see cref="Sealing"/>; nothing is written, and a foreign allotment dooms the unit.
     /// </exception>
     /// <param name="intent">The admission to claim.</param>
@@ -185,6 +202,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(unit);
         ArgumentNullException.ThrowIfNull(allotment);
+
+        // Before any encryption or SQL: the unit must be one this ledger's units opened. Another opener's unit (another
+        // database, perhaps, under the same activation and key lineage) would commit the claim where this ledger never
+        // reads it, and never contend with its reads on K. Not doomed: it is not this ledger's to doom.
+        if (!unit.OpenedBy(_units))
+        {
+            throw new ArgumentException("The unit was not opened by this ledger's placement units.", nameof(unit));
+        }
 
         // Before any encryption or SQL: the allotment must be this ledger's, or it would charge another counter and seal
         // facts this ledger's opener cannot read.
@@ -201,24 +226,20 @@ internal sealed class SqlMutationLedger : IMutationLedger
             throw new PlacementUnavailableException();
         }
 
-        // Everything derivable is derived before any SQL: the locks and the change a winning claim registers. A protector
-        // failure here writes nothing; it still dooms the unit, like every failure in this claim.
-        PlacementLockKey[] locks;
-        try
-        {
-            locks = ClaimLocks(intent.Facts);
-        }
-        catch
-        {
-            unit.Doom();
-            throw;
-        }
+        // Before the dooming scope, with nothing encrypted or written yet, the unit's own refusals: "no longer usable", and
+        // for a usable unit its settle-before-any-write signal, which is the runner's control signal, not a failure. Both
+        // leave the unit as it is; the unit keeps repeating the signal, its commit included. Past this check the unit has
+        // no unsettled predecessor, so nothing in the scope below can raise it.
+        unit.RequireUsable();
 
-        unit.RequireLocks(locks);
         ISqlUnitContext context = unit;
         bool won;
         try
         {
+            // Everything derivable is derived before any SQL: the locks and the change a winning claim registers. A
+            // protector failure here writes nothing; it still dooms the unit and is mapped like every failure in this
+            // claim, so a key provider cancelling itself is the payload-free 503.
+            unit.RequireLocks(ClaimLocks(intent.Facts));
             ProtectedPayload? sealedClaimFacts = await ClaimAsync(intent, allotment.Protector, context.Connection, context.Transaction, cancellationToken).ConfigureAwait(false);
             won = sealedClaimFacts is not null;
 
@@ -239,17 +260,19 @@ internal sealed class SqlMutationLedger : IMutationLedger
         }
         catch (Exception failure)
         {
-            // Every failure dooms the unit. SqlClient's failures and a cancellation that is not the caller's own (a seal
-            // whose protector cancels itself, #151) are the payload-free 503; anything else, a doomed unit's error
-            // included, propagates as it is.
+            // Every failure dooms the unit (a widening request has already doomed it itself, RequireLocks; the runner
+            // disposes it and restarts under the wider set either way). A SQL error (it can quote key values) and a
+            // cancellation that is not the caller's own (a seal or key provider cancelling itself, #151) are the
+            // payload-free 503, or the caller's cancellation; SqlClient's other failures are already 503 at the boundary.
+            // Anything else, a doomed unit's error or a widening request included, propagates as it is.
             unit.Doom();
-            Exception translated = PlacementSqlFailures.Translate(failure, cancellationToken);
-            if (ReferenceEquals(translated, failure))
+            if (failure is SqlException || (failure is OperationCanceledException && !cancellationToken.IsCancellationRequested))
             {
-                throw;
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new PlacementUnavailableException();
             }
 
-            throw translated;
+            throw;
         }
 
         return won;
@@ -283,7 +306,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
     }
 
     // The claim facts as a sealable change: genesis of the claim-facts chain over the claim's ledger frame, carrying the
-    // payload sealed once before any SQL. Its only fact is the unit binding, which the unit derives.
+    // payload sealed once before any SQL, and the common ledger facts every ledger record carries (the same values as its
+    // Claimed record), which the writer's adoption rule requires on a 412. The unit derives the unit binding.
     private UnitChange ClaimFactsChange(LedgerIntent intent, ProtectedPayload payload) =>
         new(
             EvidenceStream.Ledger,
@@ -291,9 +315,18 @@ internal sealed class SqlMutationLedger : IMutationLedger
             1,
             EvidenceTransitions.ClaimFacts,
             intent.Binding.Target,
-            new Dictionary<string, string>(StringComparer.Ordinal),
+            CommonLedgerFacts(intent),
             _keys.ProtectLock(PlacementLockClass.EvidenceHead, ClaimFactsChain(intent.Facts)),
             payload);
+
+    // The facts every ledger record carries: the keyed fingerprint, caller scope and grant digest, and the interaction kind.
+    private static Dictionary<string, string> CommonLedgerFacts(LedgerIntent intent) => new(StringComparer.Ordinal)
+    {
+        [ClaimedFactNames.Fingerprint] = intent.Binding.Fingerprint,
+        [ClaimedFactNames.CallerScopeHash] = intent.Facts.CallerScopeHash,
+        [ClaimedFactNames.GrantDigest] = intent.Facts.GrantDigest,
+        [ClaimedFactNames.InteractionKind] = intent.Facts.InteractionKind,
+    };
 
     // The claim as a sealable change: genesis of the ledger chain for the claim's ledger frame, from this store's
     // federation and protector, with the semantic facts adoption compares (IEvidenceWriter), and the hash of the claim
@@ -308,13 +341,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
             1,
             EvidenceTransitions.Claimed,
             intent.Binding.Target,
-            new Dictionary<string, string>(StringComparer.Ordinal)
+            new Dictionary<string, string>(CommonLedgerFacts(intent), StringComparer.Ordinal)
             {
                 [ClaimedFactNames.AdmissionId] = intent.Binding.AdmissionId.ToString("D"),
-                [ClaimedFactNames.Fingerprint] = intent.Binding.Fingerprint,
-                [ClaimedFactNames.CallerScopeHash] = facts.CallerScopeHash,
-                [ClaimedFactNames.GrantDigest] = facts.GrantDigest,
-                [ClaimedFactNames.InteractionKind] = facts.InteractionKind,
                 [ClaimedFactNames.ClaimFactsHash] = claimFactsHash,
             },
             _keys.ProtectLock(PlacementLockClass.EvidenceHead, LedgerChain(facts)));
@@ -326,12 +355,16 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // The claim's ledger chain: its record key names the chain, and its evidence head lock serializes the chain's head.
     private PlacementFrame LedgerChain(LedgerReplayFacts facts) => PlacementFrame.Chain(EvidenceChainKind.Ledger, LedgerFrame(facts));
 
-    private string LedgerRecordKey(LedgerReplayFacts facts) => _keys.ProtectRecordKey(LedgerChain(facts));
+    private string LedgerRecordKey(LedgerReplayFacts facts) => LedgerRecordKey(LedgerFrame(facts));
+
+    private string LedgerRecordKey(PlacementFrame ledgerFrame) => _keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Ledger, ledgerFrame));
 
     // The claim-facts chain over the same ledger frame L derives from, so its record key fixes L (#118).
     private PlacementFrame ClaimFactsChain(LedgerReplayFacts facts) => PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, LedgerFrame(facts));
 
-    private string ClaimFactsRecordKey(LedgerReplayFacts facts) => _keys.ProtectRecordKey(ClaimFactsChain(facts));
+    private string ClaimFactsRecordKey(LedgerReplayFacts facts) => ClaimFactsRecordKey(LedgerFrame(facts));
+
+    private string ClaimFactsRecordKey(PlacementFrame ledgerFrame) => _keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, ledgerFrame));
 
     /// <summary>The fact names of a <c>Claimed</c> record.</summary>
     internal static class ClaimedFactNames
@@ -395,33 +428,44 @@ internal sealed class SqlMutationLedger : IMutationLedger
         }
 
         byte[] ledgerKey = Convert.FromHexString(binding.LedgerKey);
-        await using (var insert = new SqlCommand(InsertIntent, connection, transaction))
-        {
-            insert.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
-            insert.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = binding.AdmissionId });
-            insert.Parameters.Add(new SqlParameter("@alias", SqlDbType.VarChar, 32) { Value = binding.Target.ShardAlias.Value });
-            insert.Parameters.Add(new SqlParameter("@generation", SqlDbType.BigInt) { Value = binding.Target.Generation });
-            insert.Parameters.Add(new SqlParameter("@epoch", SqlDbType.BigInt) { Value = binding.Target.PlacementEpoch });
-            insert.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = envelope.KeyVersion });
-            insert.Parameters.Add(new SqlParameter("@facts", SqlDbType.VarBinary, -1) { Value = envelope.Ciphertext.ToArray() });
-            // The inserted row decides, never a row count: a session with NOCOUNT ON reports none. No row means L already
-            // had a record and nothing was written; a row that is not this admission is an outcome that cannot be read.
-            object? inserted = await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-            if (inserted is null)
-            {
-                return null;
-            }
 
-            if (inserted is not Guid admission || admission != binding.AdmissionId)
-            {
-                throw new PlacementUnavailableException();
-            }
+        // The inserted row decides, never a row count: a session with NOCOUNT ON reports none. No row means L already had a
+        // record and nothing was written; a row that is not this admission is an outcome that cannot be read.
+        object? inserted = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand insert = Command(InsertIntent, connection, transaction);
+                    insert.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
+                    insert.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = binding.AdmissionId });
+                    insert.Parameters.Add(new SqlParameter("@alias", SqlDbType.VarChar, 32) { Value = binding.Target.ShardAlias.Value });
+                    insert.Parameters.Add(new SqlParameter("@generation", SqlDbType.BigInt) { Value = binding.Target.Generation });
+                    insert.Parameters.Add(new SqlParameter("@epoch", SqlDbType.BigInt) { Value = binding.Target.PlacementEpoch });
+                    insert.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = envelope.KeyVersion });
+                    insert.Parameters.Add(new SqlParameter("@facts", SqlDbType.VarBinary, -1) { Value = envelope.Ciphertext.ToArray() });
+                    return await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (inserted is null)
+        {
+            return null;
+        }
+
+        if (inserted is not Guid admission || admission != binding.AdmissionId)
+        {
+            throw new PlacementUnavailableException();
         }
 
         foreach (string[] batch in intent.IdentityKeys.Chunk(IdentitiesPerBatch))
         {
-            await using SqlCommand identities = InsertIdentities(connection, transaction, ledgerKey, binding.AdmissionId, batch);
-            await identities.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await PlacementSqlBoundary.RunAsync(
+                    async () =>
+                    {
+                        await using SqlCommand identities = InsertIdentities(connection, transaction, ledgerKey, binding.AdmissionId, batch);
+                        return await identities.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
 
         // The outcome, not the session's settings, decides: a nonzero SET ROWCOUNT silently truncates an INSERT, so the
@@ -435,62 +479,88 @@ internal sealed class SqlMutationLedger : IMutationLedger
         return claimFacts;
     }
 
-    private static async Task<bool> WroteExactlyAsync(
+    private async Task<bool> WroteExactlyAsync(
         SqlConnection connection, SqlTransaction transaction, byte[] ledgerKey, Guid admissionId, IReadOnlyList<string> identityKeys, CancellationToken cancellationToken)
     {
-        await using var verify = new SqlCommand(VerifyIdentities, connection, transaction);
-        verify.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
-        verify.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = admissionId });
-        await using SqlDataReader row = await verify.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await row.ReadAsync(cancellationToken).ConfigureAwait(false) || row[2] is not byte[] digest)
+        object?[]? row = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand verify = Command(VerifyIdentities, connection, transaction);
+                    verify.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
+                    verify.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = admissionId });
+                    await using SqlDataReader reader = await verify.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new object?[] { reader[0], reader[1], reader[2] } : null;
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (row is null || row[0] is not long rows || row[2] is not byte[] digest)
         {
             return false;
         }
 
         // The keys are in ordinal order of their lowercase hex, which is their byte order, as ORDER BY [IdentityKey] sorts.
         byte[] expected = SHA256.HashData(Encoding.ASCII.GetBytes(string.Concat(identityKeys).ToUpperInvariant()));
-        return row.GetInt64(0) == identityKeys.Count && Convert.ToInt64(row[1], CultureInfo.InvariantCulture) == identityKeys.Count
+        return rows == identityKeys.Count && Convert.ToInt64(row[1], CultureInfo.InvariantCulture) == identityKeys.Count
             && CryptographicOperations.FixedTimeEquals(digest, expected);
     }
 
     /// <inheritdoc/>
-    public async Task<LedgerRecord?> ReadAsync(string ledgerKey, CancellationToken cancellationToken)
+    public async Task<LedgerRecord?> ReadAsync(string stableCaller, string interactionKind, string idempotencyToken, CancellationToken cancellationToken)
     {
-        if (!IsSha256Hex(ledgerKey))
-        {
-            throw new ArgumentException("Must be 64 lowercase hex characters.", nameof(ledgerKey));
-        }
-
+        // The frame from this store's configured federation, never the caller's: L and the frame's ledger lock are derived
+        // from it here, as a claim derives them. An invalid input is the caller's ArgumentException.
+        PlacementFrame frame = PlacementFrame.Ledger(_federation, stableCaller, interactionKind, idempotencyToken);
         try
         {
-            // Every SQL read first, on a connection that is closed before either evidence read (#151): an evidence store that
-            // stalls holds no pooled connection and no SQL lock, so stalled replays cannot exhaust the pool or block writers.
-            ClaimRow? row = await ReadRowAsync(ledgerKey, cancellationToken).ConfigureAwait(false);
-            if (row is null)
+            // Every key the SQL half needs is derived from the frame before any SQL: L, the ledger lock K (whose
+            // keyed value is also the key the settlement check reads), and the record keys of the claim's two records.
+            ReadKeys keys = new(
+                _keys.ProtectLedgerLookup(frame),
+                _keys.ProtectLock(PlacementLockClass.Ledger, frame),
+                LedgerRecordKey(frame),
+                ClaimFactsRecordKey(frame));
+            string ledgerKey = keys.LedgerKey;
+
+            // Every SQL read first, under F and K, in a transaction committed and on a connection closed before anything
+            // else: no protector call and no evidence read runs while F or K is held, so a protector (a remote KMS, say) or
+            // an evidence store that stalls holds no pooled connection and no SQL lock (#151).
+            LockedRow? locked = await ReadRowAsync(keys, cancellationToken).ConfigureAwait(false);
+            if (locked is null)
             {
                 return null;
             }
 
+            // Only now, with F and K released, open the sealed replay facts. The keys the SQL half read under came from the
+            // frame, not the facts; Verify requires the facts to rebuild the frame's L, so facts of another frame are 503.
+            (LedgerReplayFacts facts, Target target) = Open(_opener, ledgerKey, locked.Stored, locked.Identities);
+            var row = new ClaimRow(locked.Stored, locked.Identities, facts, target, locked.Claimed, locked.ClaimFacts);
             ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, row, cancellationToken).ConfigureAwait(false);
             return Verify(_federation, _keys, ledgerKey, row.Stored, row.Facts, row.Target, claimFacts, row.Identities);
         }
-        catch (Exception failure)
+        catch (Exception failure) when (failure is SqlException || (failure is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            // Only the caller's own cancellation is cancellation (#151): anything else, a protector cancelling itself while
-            // opening the replay facts or the claim facts included, is the payload-free 503, as is any SqlClient failure,
-            // an exhausted pool or a broken connection's InvalidOperationException included.
-            Exception translated = PlacementSqlFailures.Translate(failure, cancellationToken);
-            if (ReferenceEquals(translated, failure))
-            {
-                throw;
-            }
-
-            throw translated;
+            // A SQL error can quote key values, so it never leaves as it is: the caller's cancellation, or the payload-free
+            // 503. So is a cancellation that is not the caller's own (#151), a protector cancelling itself while opening
+            // the replay facts or the claim facts included. SqlClient's other failures are already 503 at the boundary.
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new PlacementUnavailableException();
         }
     }
 
-    // What the SQL half of a read found: the row and its identity rows, the replay facts opened from it, and the receipts of
-    // the claim's two evidence records.
+    // The keys a read derives from its frame before any SQL: L, the frame's ledger lock K, and the record keys of the
+    // claim's Claimed and ClaimFacts records.
+    private sealed record ReadKeys(string LedgerKey, PlacementLockKey LedgerLock, string ClaimedKey, string ClaimFactsKey);
+
+    // What the SQL half of a read found under F and K, still sealed: the row and its identity rows, and the receipts of the
+    // claim's two evidence records.
+    private sealed record LockedRow(
+        StoredIntent Stored,
+        IReadOnlyList<(string Key, Guid AdmissionId)> Identities,
+        EvidenceReceipt Claimed,
+        EvidenceReceipt ClaimFacts);
+
+    // What a read found once it opened the row's replay facts, with F and K released: the row and its identity rows, the
+    // replay facts, and the receipts of the claim's two evidence records.
     private sealed record ClaimRow(
         StoredIntent Stored,
         IReadOnlyList<(string Key, Guid AdmissionId)> Identities,
@@ -499,89 +569,185 @@ internal sealed class SqlMutationLedger : IMutationLedger
         EvidenceReceipt Claimed,
         EvidenceReceipt ClaimFacts);
 
-    // The SQL half of a read, on its own connection, which is disposed (closed, and returned to the pool) when this method
-    // returns, before any evidence read. Never enlisted (see the constructor), so it runs outside any transaction and its
-    // locking reads hold nothing past their statements. A short read is never trusted: the stored identities must be
-    // exactly the ones the sealed facts recompute, so a result truncated by the session's settings is refused as
-    // unavailable, never a smaller set.
-    private async Task<ClaimRow?> ReadRowAsync(string ledgerKey, CancellationToken cancellationToken)
+    // The SQL half of a read, in a short read transaction opened through the units' one open-and-fence path, so it holds F
+    // shared with every check the fence makes (the activation, the database, the open gate, the key lineage, durability);
+    // a check that fails is 503 with nothing read. It then takes the frame's ledger lock K shared, in a unit's order (F then
+    // K), so it cannot deadlock with a unit. A claim holds K exclusively from before it seals until it commits, so the read
+    // waits for a claim in flight even before its Intent row exists. The transaction commits, releasing F and K, and the
+    // connection closes as this method returns, before any evidence read. A short read is never trusted: the stored
+    // identities must be exactly the ones the sealed facts recompute, so a result truncated by the session's settings is
+    // refused as unavailable, never a smaller set.
+    private async Task<LockedRow?> ReadRowAsync(ReadKeys keys, CancellationToken cancellationToken)
     {
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        StoredIntent? stored;
-        var identities = new List<(string Key, Guid AdmissionId)>();
-        await using (var read = new SqlCommand(ReadIntent, connection))
+        (SqlConnection connection, SqlTransaction transaction) = await _units.BeginReadAsync(cancellationToken).ConfigureAwait(false);
+        bool failed = false;
+        try
         {
-            read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(ledgerKey) });
-            await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            stored = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-                ? new StoredIntent(
-                    reader.GetString(0),
-                    reader.GetGuid(1),
-                    reader.GetString(2),
-                    reader.GetInt64(3),
-                    reader.GetInt64(4),
-                    reader.GetInt32(5),
-                    (byte[])reader.GetValue(6),
-                    BinaryPrimitives.ReadUInt64BigEndian((byte[])reader.GetValue(7)))
-                : null;
-            await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                identities.Add((Convert.ToHexStringLower((byte[])reader.GetValue(0)), reader.GetGuid(1)));
-            }
+            return await ReadUnderLocksAsync(keys, connection, transaction, cancellationToken).ConfigureAwait(false);
         }
+        catch
+        {
+            failed = true;
+            throw;
+        }
+        finally
+        {
+            await ReleaseAsync(connection, transaction, failed, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    // Disposing the transaction (a rollback, unless it committed) and then the connection is SqlClient I/O too, so it runs
+    // inside the boundary: SqlClient's own failure there is the payload-free 503, never its InvalidOperationException. The
+    // connection is disposed even when the transaction's disposal fails. After a read that already failed, a failure here
+    // never replaces the read's own.
+    private static async Task ReleaseAsync(SqlConnection connection, SqlTransaction transaction, bool readFailed, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await PlacementSqlBoundary.RunAsync(
+                    async () =>
+                    {
+                        try
+                        {
+                            await transaction.DisposeAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            await connection.DisposeAsync().ConfigureAwait(false);
+                        }
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception failure) when (readFailed && failure is PlacementUnavailableException or OperationCanceledException or SqlException)
+        {
+            // The read's own failure stands. (What leaves the boundary is a 503, the caller's cancellation or a SQL error,
+            // which ReadAsync maps.)
+        }
+    }
+
+    // The read itself, on the fenced connection and transaction: K shared, the locked reads, then COMMIT, which releases F
+    // and K before ReadRowAsync disposes the transaction and the connection. SQL only: every key was derived before, and the
+    // row is opened after, so no protector call runs while F or K is held.
+    private async Task<LockedRow?> ReadUnderLocksAsync(ReadKeys keys, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        object? locked = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand take = Command(TakeSharedLedgerLock, connection, transaction);
+                    take.Parameters.Add(new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = keys.LedgerLock.LockName });
+                    take.Parameters.Add(new SqlParameter("@timeout", SqlDbType.Int) { Value = _units.LockTimeoutMilliseconds });
+                    return await take.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        // 0 or 1 is held; a timeout (-1), a deadlock (-3), any other result or none at all is the payload-free 503.
+        if (AppLockResult.Read(locked) is not (0 or 1))
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        (StoredIntent? stored, List<(string Key, Guid AdmissionId)> identities) = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand read = Command(ReadIntent, connection, transaction);
+                    read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(keys.LedgerKey) });
+                    await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    StoredIntent? row = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                        ? new StoredIntent(
+                            reader.GetString(0),
+                            reader.GetGuid(1),
+                            reader.GetString(2),
+                            reader.GetInt64(3),
+                            reader.GetInt64(4),
+                            reader.GetInt32(5),
+                            (byte[])reader.GetValue(6),
+                            BinaryPrimitives.ReadUInt64BigEndian((byte[])reader.GetValue(7)))
+                        : null;
+                    var found = new List<(string Key, Guid AdmissionId)>();
+                    await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        found.Add((Convert.ToHexStringLower((byte[])reader.GetValue(0)), reader.GetGuid(1)));
+                    }
+
+                    return (row, found);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
 
         if (stored is null)
         {
+            await PlacementSqlBoundary.RunAsync(() => transaction.CommitAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
             return null;
         }
 
-        (LedgerReplayFacts facts, Target target) = Open(_opener, ledgerKey, stored, identities);
-
         // A record is returned only once its attempt is settled: while the latest attempt on the ledger key has no seal
         // row, the committed row may never be sealed, so the read fails closed rather than return an unsealed record.
-        await using (var latest = new SqlCommand(LatestLedgerAttempt, connection))
+        object? settled = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand latest = Command(LatestLedgerAttempt, connection, transaction);
+                    latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(keys.LedgerLock.Keyed) });
+                    return await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (settled is not 1)
         {
-            latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32)
-            {
-                Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)).Keyed),
-            });
-            if (await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not 1)
+            throw new PlacementUnavailableException();
+        }
+
+        // The receipts of both records, from one attempt: the claim's.
+        string claimedKey = keys.ClaimedKey;
+        string claimFactsKey = keys.ClaimFactsKey;
+        List<(byte[] Key, Guid Attempt, byte[] Hash)> rows = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using SqlCommand read = Command(ReadClaimReceipts, connection, transaction);
+                    read.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)EvidenceStream.Ledger });
+                    read.Parameters.Add(new SqlParameter("@claimed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimedKey) });
+                    read.Parameters.Add(new SqlParameter("@claimFacts", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimFactsKey) });
+                    await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    var found = new List<(byte[] Key, Guid Attempt, byte[] Hash)>();
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        found.Add(((byte[])reader.GetValue(0), reader.GetGuid(1), (byte[])reader.GetValue(2)));
+                    }
+
+                    return found;
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        var receipts = new Dictionary<string, EvidenceReceipt>(StringComparer.Ordinal);
+        foreach ((byte[] key, Guid attempt, byte[] hash) in rows)
+        {
+            if (!receipts.TryAdd(Convert.ToHexStringLower(key), EvidenceReceipt.ForRecord(attempt, EvidenceStream.Ledger, key, 1, Convert.ToHexStringLower(hash))))
             {
                 throw new PlacementUnavailableException();
             }
         }
 
-        // The receipts of both records, from one attempt: the claim's.
-        string claimedKey = LedgerRecordKey(facts);
-        string claimFactsKey = ClaimFactsRecordKey(facts);
-        var receipts = new Dictionary<string, EvidenceReceipt>(StringComparer.Ordinal);
-        await using (var read = new SqlCommand(ReadClaimReceipts, connection))
+        if (!receipts.TryGetValue(claimedKey, out EvidenceReceipt? claimedReceipt)
+            || !receipts.TryGetValue(claimFactsKey, out EvidenceReceipt? claimFactsReceipt)
+            || claimedReceipt.AttemptId != claimFactsReceipt.AttemptId)
         {
-            read.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)EvidenceStream.Ledger });
-            read.Parameters.Add(new SqlParameter("@claimed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimedKey) });
-            read.Parameters.Add(new SqlParameter("@claimFacts", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimFactsKey) });
-            await using SqlDataReader rows = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                byte[] key = (byte[])rows.GetValue(0);
-                EvidenceReceipt receipt = EvidenceReceipt.ForRecord(
-                    rows.GetGuid(1), EvidenceStream.Ledger, key, 1, Convert.ToHexStringLower((byte[])rows.GetValue(2)));
-                if (!receipts.TryAdd(Convert.ToHexStringLower(key), receipt))
-                {
-                    throw new PlacementUnavailableException();
-                }
-            }
+            throw new PlacementUnavailableException();
         }
 
-        return receipts.TryGetValue(claimedKey, out EvidenceReceipt? claimedReceipt)
-            && receipts.TryGetValue(claimFactsKey, out EvidenceReceipt? claimFactsReceipt)
-            && claimedReceipt.AttemptId == claimFactsReceipt.AttemptId
-            ? new ClaimRow(stored, identities, facts, target, claimedReceipt, claimFactsReceipt)
-            : throw new PlacementUnavailableException();
+        // Releases F and K; the connection then closes as this method returns, before either evidence read.
+        await PlacementSqlBoundary.RunAsync(() => transaction.CommitAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+        return new LockedRow(stored, identities, claimedReceipt, claimFactsReceipt);
     }
+
+    // Every ledger statement runs with the units' command timeout: above their server-side lock wait, and never infinite.
+    // Only this class's constant statements are passed; every value is a parameter.
+#pragma warning disable CA2100
+    private SqlCommand Command(string text, SqlConnection connection, SqlTransaction transaction) =>
+        new(text, connection, transaction) { CommandTimeout = _units.CommandTimeoutSeconds };
+#pragma warning restore CA2100
 
     // The evidence half of a read, with no SQL connection open: the claim's two records, the agreements (Agree), then the
     // claim facts opened under associated data rebuilt from the record's path (its record key), L and the stored
@@ -675,10 +841,10 @@ internal sealed class SqlMutationLedger : IMutationLedger
             : throw new PlacementUnavailableException();
     }
 
-    private static SqlCommand InsertIdentities(SqlConnection connection, SqlTransaction transaction, byte[] ledgerKey, Guid admissionId, string[] identityKeys)
+    private SqlCommand InsertIdentities(SqlConnection connection, SqlTransaction transaction, byte[] ledgerKey, Guid admissionId, string[] identityKeys)
     {
         var text = new StringBuilder("INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey]) VALUES ");
-        var command = new SqlCommand { Connection = connection, Transaction = transaction };
+        var command = new SqlCommand { Connection = connection, Transaction = transaction, CommandTimeout = _units.CommandTimeoutSeconds };
         command.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
         command.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = admissionId });
         for (int i = 0; i < identityKeys.Length; i++)
@@ -693,9 +859,6 @@ internal sealed class SqlMutationLedger : IMutationLedger
 #pragma warning restore CA2100
         return command;
     }
-
-    private static bool IsSha256Hex(string? value) =>
-        value is { Length: 64 } && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
     /// <summary>
     /// Opens a stored row's replay facts, after checking that its identity rows are all its admission's. A row that does
