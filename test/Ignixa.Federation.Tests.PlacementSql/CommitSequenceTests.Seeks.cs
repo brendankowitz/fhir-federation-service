@@ -1,0 +1,398 @@
+using System.Data;
+using System.Diagnostics;
+using System.Globalization;
+using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Ledger;
+using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Core.UnitTests.Evidence;
+using Ignixa.Federation.Core.UnitTests.Ledger;
+using Ignixa.Federation.Placement.Sql.Catalog;
+using Ignixa.Federation.Placement.Sql.Ledger;
+using Ignixa.Federation.Placement.Sql.Units;
+using Microsoft.Data.SqlClient;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.PlacementSql;
+
+/// <summary>
+/// #178: every multi-key placement read seeks by key, so it never waits on another unit's uncommitted, unrelated rows.
+/// </summary>
+/// <remarks>
+/// Each test has another transaction hold one uncommitted, unrelated row in every table the statement under test reads,
+/// against otherwise nearly empty tables, where an unhinted plan may favour a scan. The read runs in a unit whose lock
+/// timeout is <see cref="ShortLockWait"/>: a scan asks for a shared lock on the other transaction's row and waits, and
+/// the wait ends as the payload-free 503 once the lock timeout expires. A seek touches only the keys it asks for and
+/// finishes at once. The other transaction starts after the unit opens, except where opening the unit is the read under
+/// test, so a wait is attributed to the statement under test.
+/// </remarks>
+public sealed partial class CommitSequenceTests
+{
+    // The units' lock timeout in these tests: a read that waits on the other transaction fails after it.
+    private static readonly TimeSpan ShortLockWait = TimeSpan.FromSeconds(3);
+
+    // #178, item 1: the settlement barrier (SqlPlacementCatalog.Barrier) reads PendingMembership through CROSS APPLY TOP (1)
+    // and Seal through NOT EXISTS, for every key a catalog read decided on. A create read with a requested shard decides on
+    // the most keys a catalog read can (the key, its assignment and the destination identity). Each key has a committed,
+    // sealed member, so the barrier probes the seal; the other transaction holds an unrelated membership row in every key
+    // class and an unrelated seal.
+    [Fact]
+    public async Task TheSettlementBarrier_SeeksPastAnotherTransactionsUncommittedMembershipAndSeals()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var committed = new IdentityRecord(CatalogTarget, CatalogKey, 1, IdentityState.Committed, ReservationOwner.Parse(new string('a', 64)));
+        await SeedCommittedIdentityAsync(db, committed);
+        await SeedSealedMembershipAsync(
+            db,
+            [
+                LedgerFixture.Keys.ProtectLock(PlacementLockClass.Placement, PlacementFrame.Placement(CatalogKey)),
+                LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(CatalogTarget)),
+            ]);
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct);
+        await using UncommittedNeighbours neighbours = await UncommittedNeighbours.HoldAsync(db, Neighbours.Memberships | Neighbours.Seals);
+
+        (RoutingSnapshot? snapshot, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync(
+            () => catalog.ReadAsync(new CreatePlacement(CatalogTarget.Type, CatalogTarget.Id, CatalogKey, CatalogShard), unit, Ct));
+
+        failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
+        elapsed.ShouldBeLessThan(ShortLockWait);
+        snapshot!.Identities.ShouldBe([committed]);
+    }
+
+    // #178, item 2: the owner probe (SqlPlacementCatalog.OwnerProbeBranch) joins a VALUES list of one (alias, keyed id) per
+    // registered shard, 64 here, to Identity, and each identity to its key's Assignment (ia) and the CreatePair it is the
+    // target of (p). The key's owner is the last shard registered, and the destination identity is there, so every join
+    // runs; the other transaction holds an unrelated assignment, two identities and their pair.
+    [Fact]
+    public async Task TheOwnerProbe_OfManyShards_SeeksPastAnotherTransactionsUncommittedCatalogRows()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        var catalog = new SqlPlacementCatalog(units, LedgerFixture.Keys, ManyShards(63), 1);
+        var committed = new IdentityRecord(CatalogTarget, CatalogKey, 1, IdentityState.Committed, ReservationOwner.Parse(new string('a', 64)));
+        await SeedCommittedIdentityAsync(db, committed);
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct);
+        await using UncommittedNeighbours neighbours = await UncommittedNeighbours.HoldAsync(db, Neighbours.Catalog);
+
+        (RoutingSnapshot? snapshot, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync(
+            () => catalog.ReadAsync(new CreatePlacement(CatalogTarget.Type, CatalogTarget.Id, CatalogKey, null), unit, Ct));
+
+        failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
+        elapsed.ShouldBeLessThan(ShortLockWait);
+        snapshot!.Identities.ShouldBe([committed]);
+    }
+
+    public static TheoryData<string> IdentityReads => ["a lookup", "a reservation"];
+
+    // #178, item 3: the identity read (SqlPlacementCatalog.IdentityBranch) joins a VALUES list of names to Identity, with
+    // the same ia and p joins. A lookup reads one name; a reservation reads two (the target and its sentinel), the most any
+    // read binds, beside the key's assignment. The other transaction holds an unrelated assignment, two identities and
+    // their pair. A reservation then inserts its two identities and their pair, which take only their own new keys.
+    [Theory]
+    [MemberData(nameof(IdentityReads))]
+    public async Task TheIdentityRead_SeeksPastAnotherTransactionsUncommittedCatalogRows(string read)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var committed = new IdentityRecord(CatalogTarget, CatalogKey, 1, IdentityState.Committed, ReservationOwner.Parse(new string('a', 64)));
+        await SeedCommittedIdentityAsync(db, committed);
+        var reserved = new QualifiedIdentity(CatalogShard, ResourceType.Parse("Patient"), ResourceId.Parse("seek-reserve"));
+        SentinelId sentinel = SentinelId.New();
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(
+            read == "a lookup" ? CatalogLocks() : CatalogLocks(CatalogKey, reserved, sentinel), Ct);
+        await using UncommittedNeighbours neighbours = await UncommittedNeighbours.HoldAsync(db, Neighbours.Catalog);
+
+        (object? result, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync<object?>(async () => read == "a lookup"
+            ? await catalog.FindIdentityAsync(CatalogTarget, unit, Ct)
+            : await catalog.ReserveCreateAsync(reserved, sentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct));
+
+        failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
+        elapsed.ShouldBeLessThan(ShortLockWait);
+        if (read == "a lookup")
+        {
+            result.ShouldBe(committed);
+        }
+        else
+        {
+            result.ShouldBeOfType<ReservedCreate>().Target.Identity.ShouldBe(reserved);
+        }
+    }
+
+    // #178, to check: opening a unit reads the latest attempt on every locked key (SqlPlacementUnits.LatestAttempt), one
+    // key per statement, its seal through EXISTS. Sixty-four keys, each with a committed, sealed member; the other
+    // transaction, started before the unit opens, holds an unrelated membership row in every key class and an unrelated seal.
+    [Fact]
+    public async Task OpeningAUnit_OfManyKeys_SeeksPastAnotherTransactionsUncommittedMembershipAndSeals()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        PlacementLockKey[] keys =
+        [
+            .. Enumerable.Range(1, 64).Select(i => LedgerFixture.Keys.ProtectLock(
+                PlacementLockClass.Identity,
+                PlacementFrame.Exact(new QualifiedIdentity(CatalogShard, ResourceType.Parse("Patient"), ResourceId.Parse(string.Create(CultureInfo.InvariantCulture, $"seek-{i}")))))),
+        ];
+        await SeedSealedMembershipAsync(db, keys);
+        await using UncommittedNeighbours neighbours = await UncommittedNeighbours.HoldAsync(db, Neighbours.Memberships | Neighbours.Seals);
+
+        (SqlPlacementUnitOfWork? unit, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync(
+            () => units.BeginAsync(PlacementLockSet.Create(keys), Ct));
+        await using SqlPlacementUnitOfWork? opened = unit;
+
+        failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"opening failed after {elapsed}: it waited on the other transaction's rows"));
+        elapsed.ShouldBeLessThan(ShortLockWait);
+        opened.ShouldNotBeNull();
+    }
+
+    public static TheoryData<string> LedgerReadNeighbours => ["memberships and seals", "receipts"];
+
+    // #178, to check: a ledger read reads the latest attempt on its ledger key (SqlMutationLedger.LatestLedgerAttempt:
+    // PendingMembership, and Seal through EXISTS), then its claim's two receipts by position
+    // (SqlMutationLedger.ReadClaimReceipts: Receipt, IN two record keys, through UQ_Receipt_Position). One case per
+    // statement: the other transaction holds unrelated rows only in the tables that statement reads.
+    [Theory]
+    [MemberData(nameof(LedgerReadNeighbours))]
+    public async Task ALedgerRead_SeeksPastAnotherTransactionsUncommittedRows(string neighbours)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        var fixture = new LedgerFixture();
+        (await ClaimAsync(units, ledger, fixture.Intent())).Won.ShouldBe(true);
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+
+        await using UncommittedNeighbours held = await UncommittedNeighbours.HoldAsync(
+            db, neighbours == "receipts" ? Neighbours.Receipts : Neighbours.Memberships | Neighbours.Seals);
+
+        (LedgerRecord? record, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync(
+            () => ledger.ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct));
+
+        failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
+        elapsed.ShouldBeLessThan(ShortLockWait);
+        record.ShouldNotBeNull().Binding.AdmissionId.ShouldBe(fixture.AdmissionId);
+    }
+
+    // #178, to check: staging a commit reads each chain's head (SqlPlacementUnitOfWork.ReadHead: ChainHead by key, its
+    // Attempt, and its Receipt by position through UQ_Receipt_Position). A transition of a committed identity stages
+    // sequence 2 on a chain whose head is there, so both joins run. The transition's own reads run before the other
+    // transaction starts; it then holds an unrelated attempt, receipt and head while the unit commits. R2 refuses the
+    // commit after every staging statement, so a refusal at R2 is the expected outcome, and any earlier stage names the
+    // statement that waited.
+    [Fact]
+    public async Task TheChainHeadRead_SeeksPastAnotherTransactionsUncommittedRows()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var committed = new IdentityRecord(CatalogTarget, CatalogKey, 1, IdentityState.Committed, ReservationOwner.Parse(new string('a', 64)));
+        await SeedCommittedIdentityAsync(db, committed);
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct);
+        await catalog.TransitionAsync(committed, IdentityState.Retired, unit, Ct);
+        await using UncommittedNeighbours neighbours = await UncommittedNeighbours.HoldAsync(db, Neighbours.ChainHeads | Neighbours.Receipts);
+
+        (bool _, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync(async () =>
+        {
+            await unit.CommitAsync(UnitDrafts.Of(unit), Ct);
+            return true;
+        });
+
+        unit.RefusedAt.ShouldBe(
+            SqlUnitStage.CatalogCommitRefusal,
+            string.Create(CultureInfo.InvariantCulture, $"refused after {elapsed}: a stage that waited on the other transaction's rows"));
+        failure.ShouldNotBeNull("R2 refuses the catalog change");
+        elapsed.ShouldBeLessThan(ShortLockWait);
+    }
+
+    // #178, to check: settlement (SqlAttemptSettler) reads the attempt row, its membership (IX_PendingMembership_AttemptId),
+    // its receipts and its seal by attempt id, then each member's receipt by position and the manifest hash. The other
+    // transaction holds an unrelated attempt, membership in every key class, receipt and seal.
+    [Fact]
+    public async Task Settlement_SeeksPastAnotherTransactionsUncommittedRows()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        Guid attempt = await CommitSyntheticAttemptAsync(db, store, n: 0, catalogCount: 0, catalogFirst: null);
+        await using UncommittedNeighbours neighbours = await UncommittedNeighbours.HoldAsync(
+            db, Neighbours.Memberships | Neighbours.Seals | Neighbours.Receipts);
+
+        (AttemptOutcome outcome, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync(() => units.Settler.SettleAsync(attempt, Ct));
+
+        failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"settlement failed after {elapsed}: it waited on the other transaction's rows"));
+        elapsed.ShouldBeLessThan(ShortLockWait);
+        outcome.ShouldBe(AttemptOutcome.CommittedSealed);
+    }
+
+    // Units whose lock waits end after ShortLockWait. Not the shared opener: its waits are long.
+    private static SqlPlacementUnits SeekUnits(TestDatabase db, DurableEvidenceStore store) =>
+        new(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, ShortLockWait, store);
+
+    // The read under test, timed. A read that waited on the other transaction fails as the payload-free 503.
+    private static async Task<(T? Result, PlacementUnavailableException? Failure, TimeSpan Elapsed)> TimedAsync<T>(Func<Task<T>> read)
+    {
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            T result = await read();
+            return (result, null, timer.Elapsed);
+        }
+        catch (PlacementUnavailableException failure)
+        {
+            return (default, failure, timer.Elapsed);
+        }
+    }
+
+    // A registry of `others` shards and then the fixtures' target shard, last.
+    private static ShardRegistry ManyShards(int others) => ShardRegistry.Create(
+        [
+            .. Enumerable.Range(1, others).Select(i => Shard(
+                string.Create(CultureInfo.InvariantCulture, $"shard{i}"), string.Create(CultureInfo.InvariantCulture, $"s{i}"))),
+            Shard("east", LedgerFixture.Alias),
+        ],
+        [new BackendProfile("MicrosoftFhirServer", SupportsPostSearch: true, MaxCount: 1000, NextLinkRedemption.RepostToSearch, null)]);
+
+    private static ShardOptions Shard(string id, string alias) => new()
+    {
+        Id = id,
+        Alias = alias,
+        BaseUrl = string.Create(CultureInfo.InvariantCulture, $"https://{alias}.example/fhir"),
+        Profile = "MicrosoftFhirServer",
+        Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example" },
+    };
+
+    // One committed, sealed attempt that is a member on every given key, so a read of the latest attempt on any of them
+    // finds a settled one and probes its seal.
+    private static async Task SeedSealedMembershipAsync(TestDatabase db, IEnumerable<PlacementLockKey> keys)
+    {
+        Guid attempt = Guid.NewGuid();
+        long sequence = await db.ScalarAsync<long>(
+            "INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]) OUTPUT INSERTED.[AttemptSeq] VALUES (@a, @activation, @hash, @hash, 0, NULL);",
+            new SqlParameter("@a", attempt),
+            new SqlParameter("@activation", Activation),
+            Binary("@hash", 0x5c));
+        foreach (PlacementLockKey key in keys)
+        {
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[PendingMembership] ([KeyClass], [Keyed], [AttemptSeq], [AttemptId]) VALUES (@class, @keyed, @seq, @a);",
+                new SqlParameter("@class", SqlDbType.TinyInt) { Value = (byte)key.Class },
+                new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(key.Keyed) },
+                new SqlParameter("@seq", SqlDbType.BigInt) { Value = sequence },
+                new SqlParameter("@a", attempt));
+        }
+
+        await db.ExecuteAsync(
+            "INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) VALUES (@a, @hash, @hash);",
+            new SqlParameter("@a", attempt),
+            Binary("@hash", 0x5c));
+    }
+
+    /// <summary>The tables in which <see cref="UncommittedNeighbours"/> holds an unrelated row.</summary>
+    [Flags]
+    private enum Neighbours
+    {
+        /// <summary>An assignment, two identities under it and their create pair.</summary>
+        Catalog = 1,
+
+        /// <summary>A receipt. Every unit-table row belongs to one unrelated attempt row, also held.</summary>
+        Receipts = 2,
+
+        /// <summary>A chain head.</summary>
+        ChainHeads = 4,
+
+        /// <summary>A pending membership row in each of the four key classes.</summary>
+        Memberships = 8,
+
+        /// <summary>A seal.</summary>
+        Seals = 16,
+    }
+
+    /// <summary>
+    /// Another transaction's uncommitted rows, on keys no test reads, held until disposed (rolled back). A read that scans
+    /// a table holding one asks for a shared lock on it and waits.
+    /// </summary>
+    private sealed class UncommittedNeighbours : IAsyncDisposable
+    {
+        private const string Hold =
+            """
+            IF @catalog = 1
+            BEGIN
+                INSERT INTO [placement].[Assignment] ([PlacementKeyId], [PlacementKey], [ShardAlias], [PlacementEpoch], [Version]) VALUES (@a, 0x01, 'k7q2', 1, 1);
+                INSERT INTO [placement].[Identity] ([IdentityKeyId], [ShardAlias], [ResourceType], [ResourceId], [PlacementKeyId], [PlacementEpoch], [State], [ReservationOwner])
+                VALUES (@t, 'k7q2', 'Patient', 'neighbour-target', @a, 1, 0, @o), (@s, 'k7q2', 'Patient', 'neighbour-other', @a, 1, 0, @o);
+                INSERT INTO [placement].[CreatePair] ([TargetKeyId], [SentinelKeyId], [ExpectedOwner]) VALUES (@t, @s, @o);
+            END;
+            IF (@receipts | @heads | @memberships | @seals) = 1
+            BEGIN
+                INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
+                VALUES (@attempt, NEWID(), @o, @o, 0, NULL);
+                DECLARE @seq bigint = SCOPE_IDENTITY();
+                IF @receipts = 1
+                    INSERT INTO [unit].[Receipt] ([AttemptId], [Ordinal], [Stream], [RecordKey], [Sequence], [ContentHash]) VALUES (@attempt, 0, 1, @k, 1, @o);
+                IF @heads = 1
+                    INSERT INTO [unit].[ChainHead] ([Stream], [RecordKey], [Sequence], [ContentHash], [AttemptId]) VALUES (1, @k, 1, @o, @attempt);
+                IF @memberships = 1
+                    INSERT INTO [unit].[PendingMembership] ([KeyClass], [Keyed], [AttemptSeq], [AttemptId])
+                    VALUES (1, @k, @seq, @attempt), (2, @k, @seq, @attempt), (3, @k, @seq, @attempt), (4, @k, @seq, @attempt);
+                IF @seals = 1
+                    INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) VALUES (@attempt, @o, @o);
+            END;
+            """;
+
+        private readonly SqlConnection _connection;
+        private readonly SqlTransaction _transaction;
+
+        private UncommittedNeighbours(SqlConnection connection, SqlTransaction transaction)
+        {
+            _connection = connection;
+            _transaction = transaction;
+        }
+
+        public static async Task<UncommittedNeighbours> HoldAsync(TestDatabase db, Neighbours tables)
+        {
+            var connection = new SqlConnection(db.ConnectionString);
+            await connection.OpenAsync(Ct);
+            var transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct);
+            await using (var hold = new SqlCommand(Hold, connection, transaction))
+            {
+                hold.Parameters.Add(Flag("@catalog", tables.HasFlag(Neighbours.Catalog)));
+                hold.Parameters.Add(Flag("@receipts", tables.HasFlag(Neighbours.Receipts)));
+                hold.Parameters.Add(Flag("@heads", tables.HasFlag(Neighbours.ChainHeads)));
+                hold.Parameters.Add(Flag("@memberships", tables.HasFlag(Neighbours.Memberships)));
+                hold.Parameters.Add(Flag("@seals", tables.HasFlag(Neighbours.Seals)));
+                hold.Parameters.Add(Binary("@a", 0xf1));
+                hold.Parameters.Add(Binary("@t", 0xf2));
+                hold.Parameters.Add(Binary("@s", 0xf3));
+                hold.Parameters.Add(Binary("@k", 0xf4));
+                hold.Parameters.Add(Binary("@o", 0xbb));
+                hold.Parameters.Add(new SqlParameter("@attempt", Guid.NewGuid()));
+                await hold.ExecuteNonQueryAsync(Ct);
+            }
+
+            return new UncommittedNeighbours(connection, transaction);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _transaction.RollbackAsync(CancellationToken.None);
+            await _transaction.DisposeAsync();
+            await _connection.DisposeAsync();
+        }
+
+        private static SqlParameter Flag(string name, bool value) => new(name, SqlDbType.Bit) { Value = value };
+    }
+}
