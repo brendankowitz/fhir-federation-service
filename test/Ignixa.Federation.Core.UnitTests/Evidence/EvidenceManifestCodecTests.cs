@@ -1,8 +1,11 @@
 using System.Globalization;
 using System.Text;
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Core.UnitTests.Ledger;
 using Shouldly;
 using static Ignixa.Federation.Core.UnitTests.Evidence.EvidenceRecordCodecTests;
 
@@ -218,15 +221,22 @@ public sealed class EvidenceManifestCodecTests
     [Fact]
     public void ABundleOfOneThousandCreates_FitsTheCaps()
     {
-        // The largest supported unit. These counts are hard-coded from the current derivations, not from a contract:
-        // SqlPlacementCatalog.ReserveInAsync and ClaimInAsync (each create of an unassigned key writes three records,
-        // its placement record and two identity records, under six locks: its placement key, two identities and three
-        // evidence heads) and SqlMutationLedger.ClaimLocks (the claim writes Claimed and ClaimFacts under the ledger lock,
-        // its identity locks and two evidence heads). Its identities are capped at 1,000, so with 1,000 creates they are
-        // the targets, already counted. So 3,002 members and 1 + 1,000 + 2,000 + 3,002 = 6,003 affected keys; a create of
-        // an assigned key needs fewer, and even identities that did not overlap the targets would make only 7,003. C2
-        // rebuilds this test on the derivation itself once it moves into Core.
-        const int creates = 1000;
+        // The largest supported unit. The claim's locks are the ledger's own derivation (ClaimEvidence.ClaimLocks: the
+        // ledger lock, an identity lock per exact identity and the evidence heads of its two chains, Claimed and
+        // ClaimFacts), over the 1,000 identities the replay facts cap. The creates are modelled from the catalog's
+        // derivation (SqlPlacementCatalog.ReserveInAsync and ClaimInAsync), which is not in Core: each create of an
+        // unassigned key writes three records, its placement record and two identity records, under six locks: its
+        // placement key, two identities and three evidence heads. One of each create's identities is a claimed target,
+        // whose lock the claim already holds. So 3,002 members and 1 + 1,000 + 2,000 + 3,002 = 6,003 affected keys; a
+        // create of an assigned key needs fewer, and even identities that did not overlap the targets would make only 7,003.
+        const int creates = LedgerReplayFacts.MaxIdentities;
+        HmacPlacementKeyProtector protector = LedgerFixture.Keys;
+        QualifiedIdentity[] targets =
+        [
+            .. Enumerable.Range(0, creates).Select(i => new QualifiedIdentity(
+                ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse("Patient"), ResourceId.Parse(FormattableString.Invariant($"p{i}")))),
+        ];
+        PlacementLockKey[] claim = ClaimEvidence.ClaimLocks(LedgerFixture.Federation, protector, new LedgerFixture().Facts(identities: targets));
         ManifestMember[] members =
         [
             new ManifestMember(Receipt(Attempt, "ledger", 0, 1), null),
@@ -235,16 +245,19 @@ public sealed class EvidenceManifestCodecTests
         ];
         PlacementLockKey[] keys =
         [
-            Key(PlacementLockClass.Ledger, 0),
-            .. Enumerable.Range(0, creates).Select(i => Key(PlacementLockClass.Placement, i)),
-            .. Enumerable.Range(0, 2 * creates).Select(i => Key(PlacementLockClass.Identity, i)),
-            .. Enumerable.Range(0, members.Length).Select(i => Key(PlacementLockClass.EvidenceHead, i)),
+            .. claim,
+            .. targets.Select(target => protector.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(target))),
+            .. Enumerable.Range(0, creates).Select(i => Key(PlacementLockClass.Placement, i, protector.KeyId)),
+            .. Enumerable.Range(0, creates).Select(i => Key(PlacementLockClass.Identity, i, protector.KeyId)),
+            .. Enumerable.Range(0, 3 * creates).Select(i => Key(PlacementLockClass.EvidenceHead, i, protector.KeyId)),
         ];
 
+        claim.Length.ShouldBe(1 + creates + 2);
         members.Length.ShouldBe(3002);
-        keys.Length.ShouldBe(6003);
+        PlacementLockSet affected = PlacementLockSet.Create(keys);
+        affected.Keys.Count.ShouldBe(6003);
         EvidenceManifest.ComputeUnitBinding([.. Enumerable.Range(0, members.Length).Select(i => Draft(EvidenceStream.Placement, i))]).Length.ShouldBe(64);
-        var manifest = new EvidenceManifest(Attempt, Activation, Binding, members, PlacementLockSet.Create(keys).Keys, []);
+        var manifest = new EvidenceManifest(Attempt, Activation, Binding, members, affected.Keys, []);
         byte[] bytes = manifest.Encode();
         bytes.Length.ShouldBeLessThanOrEqualTo(EvidenceManifest.MaxManifestBytes);
         EvidenceManifest.Decode(bytes, new ManifestReceipt(Attempt, Hash(bytes))).Members.Count.ShouldBe(3002);
