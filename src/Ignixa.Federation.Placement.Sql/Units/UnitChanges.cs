@@ -54,14 +54,14 @@ internal static class UnitChanges
 
     /// <summary>
     /// The fact a ledger <see cref="EvidenceTransitions.Claimed"/> record carries: the SHA-256 (lowercase hex) of the
-    /// ciphertext of the claim's <see cref="EvidenceTransitions.ClaimFacts"/> record.
+    /// canonical payload of the claim's <see cref="EvidenceTransitions.ClaimFacts"/> record.
     /// </summary>
     internal const string ClaimFactsHashFact = ClaimedFactNames.ClaimFactsHash;
 
     /// <summary>
     /// Checks, before the first append, that the bound drafts pair every ledger <see cref="EvidenceTransitions.ClaimFacts"/>
     /// record with the <see cref="EvidenceTransitions.Claimed"/> record that follows it, the k-th with the k-th, and that
-    /// each <c>Claimed</c>'s <see cref="ClaimFactsHashFact"/> is its <c>ClaimFacts</c> payload's ciphertext hash. A unit
+    /// each <c>Claimed</c>'s <see cref="ClaimFactsHashFact"/> is its <c>ClaimFacts</c> payload's hash. A unit
     /// with neither passes. The facts come from the provider, so a disagreement is the unit's fault, not the caller's.
     /// </summary>
     public static bool ClaimFactsAgree(IReadOnlyList<EvidenceDraft> drafts)
