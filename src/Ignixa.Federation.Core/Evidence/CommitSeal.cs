@@ -197,7 +197,8 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
     /// The members, in this order: <c>formatVersion</c>, <c>attemptId</c>, <c>activationId</c>, <c>manifest</c> (its
     /// <c>name</c> and <c>contentHash</c>), <c>range</c> (<c>first</c>, omitted when the range is empty, then
     /// <c>count</c>) and <c>mutations</c> (each mutation's blob name, in version order). There is no time, so two seals
-    /// of one attempt are byte-identical. The text rules are <see cref="EvidenceFormat"/>'s; version 1 is NOT FROZEN.
+    /// of one attempt are byte-identical. The text rules are <see cref="EvidenceFormat"/>'s; version 1 is a stable
+    /// candidate, changed only by an explicit design ruling with updated vectors and an impact assessment.
     /// </remarks>
     /// <returns>The canonical bytes, owned by the caller.</returns>
     public byte[] Encode()

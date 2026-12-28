@@ -16,12 +16,13 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// The manifest's canonical bytes (<see cref="EvidenceManifest.Encode"/>), its strict decoder and the unit caps.
 /// </summary>
 /// <remarks>
-/// The known-answer vector is evidence format version 1, which is NOT FROZEN: it may change until v1 freeze, and is
+/// The known-answer vector is evidence format version 1, a stable candidate (see <see cref="EvidenceFormat"/>): until the
+/// final freeze it changes only by an explicit design ruling with an updated vector and an impact assessment, and it is
 /// immutable after it.
 /// </remarks>
 public sealed class EvidenceManifestCodecTests
 {
-    // KAT (may change until v1 freeze): a ledger genesis member, a placement member whose predecessor another attempt
+    // KAT (changes only by an explicit v1 ruling): a ledger genesis member, a placement member whose predecessor another attempt
     // wrote (so that attempt is a dependency) and the next placement member on the same chain.
     private const string Kat =
         """{"formatVersion":1,"attemptId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","activationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","unitBinding":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","members":[{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/ledger/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/0000000001.json","contentHash":"1111111111111111111111111111111111111111111111111111111111111111"},{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000003.json","contentHash":"3333333333333333333333333333333333333333333333333333333333333333","predecessor":{"blobName":"attempts/cccccccc-cccc-4ccc-8ccc-cccccccccccc/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000002.json","contentHash":"2222222222222222222222222222222222222222222222222222222222222222"}},{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000004.json","contentHash":"4444444444444444444444444444444444444444444444444444444444444444","predecessor":{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000003.json","contentHash":"3333333333333333333333333333333333333333333333333333333333333333"}}],"affectedKeys":[{"class":1,"keyed":"1111111111111111111111111111111111111111111111111111111111111111","keyId":"lineage-1","keyFormatVersion":1},{"class":2,"keyed":"2222222222222222222222222222222222222222222222222222222222222222","keyId":"lineage-1","keyFormatVersion":1},{"class":4,"keyed":"3333333333333333333333333333333333333333333333333333333333333333","keyId":"lineage-1","keyFormatVersion":1}],"dependencies":[{"attemptId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","contentHash":"5555555555555555555555555555555555555555555555555555555555555555"}]}""";

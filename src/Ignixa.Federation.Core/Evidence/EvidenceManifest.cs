@@ -380,7 +380,8 @@ public sealed class EvidenceManifest
     /// <c>members</c> (each <c>blobName</c>, <c>contentHash</c>, then <c>predecessor</c> with its own <c>blobName</c> and
     /// <c>contentHash</c>, omitted at genesis), <c>affectedKeys</c> in canonical lock order (each <c>class</c> as its
     /// number, <c>keyed</c>, <c>keyId</c> and <c>keyFormatVersion</c>) and <c>dependencies</c> (each <c>attemptId</c>
-    /// and <c>contentHash</c>). The text rules are <see cref="EvidenceFormat"/>'s; version 1 is NOT FROZEN.
+    /// and <c>contentHash</c>). The text rules are <see cref="EvidenceFormat"/>'s; version 1 is a stable candidate,
+    /// changed only by an explicit design ruling with updated vectors and an impact assessment.
     /// </para>
     /// <para>Every manifest the constructor accepts encodes within <see cref="MaxManifestBytes"/>.</para>
     /// </remarks>
