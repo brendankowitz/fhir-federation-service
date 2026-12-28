@@ -272,9 +272,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   reads only one `service` segment and refuses a reserved `subject` segment or any other profile as unsupported.
   `claimFactsHash` is the SHA-256 of the whole canonical payload, not of the ciphertext alone. Each segment's
   associated data appends its frame (scope, key id, key version, index, count), and so does the SQL copy of the replay
-  facts (no schema change). A claim still spends two counted encryptions, one per segment. The erasure gate
-  (Unapproved by default) and its enforcement belong to the admission and recovery PRs. See
-  [Claim facts](docs/vnext/write-placement.md#claim-facts).
+  facts (no schema change). A claim still spends two counted encryptions, one per segment of each copy (SQL and
+  evidence). The erasure gate (Unapproved by default) and its enforcement belong to the admission and recovery PRs.
+  See [Claim facts](docs/vnext/write-placement.md#claim-facts).
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
