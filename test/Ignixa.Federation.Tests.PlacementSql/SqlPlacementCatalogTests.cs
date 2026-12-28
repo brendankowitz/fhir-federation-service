@@ -73,11 +73,14 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             (await InUnitCountAsync(unit, "Assignment")).ShouldBe(1);
             (await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct)).Assignments.ShouldBe([claimed]);
 
-            // C1: the catalog version range this change needs is A3.3c's; the commit refuses, payload-free.
+            // R2: the commit refuses, payload-free. Since A3.3c-2a it does so just before COMMIT, after the unit appended its
+            // evidence and allocated its range: the rollback leaves no row and the counter unchanged, and the appended
+            // evidence stays in the store as orphans (asserted in CommitSequenceTests.ACatalogChange_IsRefused_...).
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
 
         (await CountAsync(db, "Assignment")).ShouldBe(0);
+        (await CounterValueAsync(db)).ShouldBe(0);
     }
 
     [Fact]
@@ -635,10 +638,14 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
             retired.ShouldBe(new IdentityRecord(Target, KeyA, 1, IdentityState.Retired, Owner));
             (await catalog.FindIdentityAsync(Target, unit, Ct)).ShouldBe(retired);
+
+            // Refused before any append: the seeded chain head has no receipt row, so the head read at freeze fails closed,
+            // and R2 (now after the appends) is never reached. The state is unchanged and the counter too.
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
 
         (await catalog.FindIdentityAsync(Target, cancellationToken: Ct)).ShouldBe(expected);
+        (await CounterValueAsync(db)).ShouldBe(0);
     }
 
     [Fact]
@@ -1183,7 +1190,8 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
                     break;
             }
 
-            // The write succeeded and left the unit usable; C1 refuses its commit.
+            // The write succeeded and left the unit usable; its commit is refused at the freeze-time match (its reserved pair
+            // has no create claim), before any append, so nothing is appended and R2 is never reached.
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
     }
@@ -1268,7 +1276,10 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         var committed = new IdentityRecord(Target, KeyA, 1, IdentityState.Committed, Owner);
         QualifiedIdentity created = new(East, Patient, ResourceId.Parse("p2"));
 
-        // Every operation runs; each mutating unit is refused at commit by C1, not by a grant.
+        // Every operation runs; each mutating unit is refused at commit by the catalog refusal, not by a grant: the claim by
+        // R2 just before COMMIT, after its appends and its attempt insert (which these grants allow), the reservation at the
+        // freeze-time match, and the transition when it reads its seeded chain head, which has no receipt row. Each leaves
+        // no row and the counter unchanged.
         (await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), cancellationToken: Ct)).Identities.ShouldBe([committed]);
         (await catalog.FindIdentityAsync(Target, cancellationToken: Ct)).ShouldBe(committed);
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyB), Ct))
@@ -1289,11 +1300,13 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
         }
 
+        (await CounterValueAsync(db)).ShouldBe(0);
         await using var connection = new SqlConnection(runtime);
         await connection.OpenAsync(Ct);
         await Should.NotThrowAsync(() => TestDatabase.ExecuteAsync(connection, "UPDATE [placement].[Identity] SET [State] = [State] WHERE 1 = 0;"));
 
-        // Insert-only but for an identity row's state; the counter is SELECT only (it advances in A3.3c, never by UPDATE).
+        // Insert-only but for an identity row's state; the counter is SELECT only (it advances only through the attempt
+        // insert procedure, A3.3c-2a, never by UPDATE).
         foreach (string statement in new[]
         {
             "UPDATE [placement].[Assignment] SET [Version] = [Version];",
@@ -1503,6 +1516,8 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             new SqlParameter("@sequence", sequence),
             new SqlParameter("@hash", Manifest),
             new SqlParameter("@attempt", await SeedAttemptAsync(db, @sealed: true)));
+
+    private static Task<long> CounterValueAsync(TestDatabase db) => db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;");
 
     private static Task<int> CountAsync(TestDatabase db, string table) => db.ScalarAsync<int>($"SELECT COUNT(*) FROM [placement].[{table}];");
 

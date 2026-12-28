@@ -69,7 +69,9 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(1);
     }
 
-    // No switch or seam lets a catalog change commit: A3.3a seals ledger changes only.
+    // No switch or seam lets a catalog change commit. An effective change registered with no evidence is refused at freeze
+    // by the permanent guard (A3.3c-2a), before any append or attempt insert: nothing is appended, no SQL row is left and
+    // the counter is unchanged; R2, which now runs after the appends, is never reached.
     [Fact]
     public async Task AUnitWithAnEffectiveChange_IsRefused_RolledBack_AndNeverRestarted()
     {
@@ -100,6 +102,8 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         commitStarted.ShouldBeTrue();
         commit.ShouldBe(SqlUnitCommit.RolledBack);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
+        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(0);
     }
 
     internal const string LockSetFromAnotherLineage = "a lock set from another lineage";

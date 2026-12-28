@@ -456,10 +456,15 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
             unit.CreatePairsMatched.ShouldBe(false, "the reserved pair has no create entry to match");
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+            unit.AllocatedCatalogFirst.ShouldBeNull("refused before the attempt insert");
         }
 
+        // A3.3c-2a: the match runs at freeze, before any append, so this refusal still appends nothing: unlike R2, which
+        // now runs after the appends, it leaves no orphan evidence. No SQL row, and the counter is unchanged.
         (await RowsAsync(db)).ShouldBe(NoRows);
         store.Count(Boundary.Record).ShouldBe(0);
+        store.Count(Boundary.Manifest).ShouldBe(0);
+        (await CounterAsync(db)).ShouldBe(0);
     }
 
     public static TheoryData<string> CatalogChangeKinds =>
@@ -516,7 +521,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }
 
         (await CatalogRowsAsync(db)).ShouldBe(before);
-        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(0);
+        (await CounterAsync(db)).ShouldBe(0);
     }
 
     // #161 (Copilot): settlement reads a ledger-only attempt's empty range and later inserts its seal, in one transaction.
@@ -1255,8 +1260,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }
     }
 
-    // A3.3c-1: the unit derives n from its frozen manifest; with no catalog range to allocate yet (the refusal stays), a unit
-    // with a Placement member is refused before COMMIT, so no attempt row can claim a range it does not have.
+    // A3.3c-1: the unit derives n from its frozen manifest, so a unit with a Placement member must allocate exactly n
+    // versions. Since A3.3c-2a it does, at its attempt insert (version 1 here), and is then refused by R2 just before COMMIT:
+    // the rollback leaves no SQL row and the counter unchanged. R2 now runs after the appends, so the unit's record and
+    // manifest stay in the store as orphans, noncanonical because no attempt row refers to them.
     [Fact]
     public async Task AUnitWithACatalogMember_IsRefusedBeforeCommit()
     {
@@ -1264,17 +1271,30 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var store = new DurableEvidenceStore();
         (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
         Target target = new LedgerFixture().Target;
+        long? allocated = null;
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db, store).RunAsync(locks, async (unit, token) =>
         {
             unit.RecordChange(new UnitChange(EvidenceStream.Placement, recordKey, 1, EvidenceTransitions.Reserved, target, NoFacts, headLock));
-            await unit.CommitAsync(
-                [new EvidenceDraft(EvidenceStream.Placement, recordKey, EvidenceTransitions.Reserved, target, unit.ActivationId, 1, DateTimeOffset.UtcNow, NoFacts)],
-                token);
+            try
+            {
+                await unit.CommitAsync(
+                    [new EvidenceDraft(EvidenceStream.Placement, recordKey, EvidenceTransitions.Reserved, target, unit.ActivationId, 1, DateTimeOffset.UtcNow, NoFacts)],
+                    token);
+            }
+            finally
+            {
+                allocated = unit.AllocatedCatalogFirst;
+            }
+
             return 0;
         }, Ct));
 
+        allocated.ShouldBe(1L, "the attempt insert allocated the range before R2 refused it");
         (await RowsAsync(db)).ShouldBe(NoRows);
+        (await CounterAsync(db)).ShouldBe(0);
+        store.Count(Boundary.Record).ShouldBe(1, "the orphan record R2 leaves behind");
+        store.Count(Boundary.Manifest).ShouldBe(1, "the orphan manifest R2 leaves behind");
     }
 
     // A3.3c-1 (Addendum 9 R3): at freeze, before any evidence append, a reserved create pair that no create entry of the
@@ -1328,7 +1348,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             commit.ShouldBe(SqlUnitCommit.Committed);
         }
 
+        // A3.3c-2a: the match runs at freeze, before any append, so the refused unit still appends nothing (R2, which now
+        // runs after the appends, is never reached); the unit without the pair has no change to append.
         store.Count(Boundary.Record).ShouldBe(0);
+        store.Count(Boundary.Manifest).ShouldBe(0);
     }
 
     // Writes one committed attempt directly: a ledger member, then n Placement members on one chain, appended to the store
@@ -1487,6 +1510,8 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             new SqlParameter("@key", recordKey),
             new SqlParameter("@hash", Enumerable.Repeat((byte)0x5a, 32).ToArray()));
     }
+
+    private static Task<long> CounterAsync(TestDatabase db) => db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;");
 
     // The attempt and assignment counts and every identity's state: what a refused catalog unit must leave as it was.
     private static async Task<(int Attempts, int Assignments, string States)> CatalogRowsAsync(TestDatabase db) =>
