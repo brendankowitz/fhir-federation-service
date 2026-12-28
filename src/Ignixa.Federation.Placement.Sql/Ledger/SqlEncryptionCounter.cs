@@ -68,6 +68,12 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
         _connectionString = new SqlConnectionStringBuilder(connectionString) { Enlist = false, ApplicationName = "Ignixa encryption counter" }.ConnectionString;
     }
 
+    /// <summary>
+    /// Test instrumentation only, null in production: awaited right after the reservation's <c>OUTPUT</c> row is read and
+    /// before the rest of its reply. A cut-reply test uses it to break the connection only once that row was consumed.
+    /// </summary>
+    internal Func<Task>? AfterOutputRowRead { get; init; }
+
     /// <inheritdoc/>
     public async Task<EncryptionReservation> ReserveAsync(int keyVersion, int count, CancellationToken cancellationToken)
     {
@@ -88,6 +94,10 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
             if (await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 granted = rows[0] is long value ? value : throw new PlacementUnavailableException();
+                if (AfterOutputRowRead is { } instrumentation)
+                {
+                    await instrumentation().ConfigureAwait(false);
+                }
             }
 
             if (await rows.NextResultAsync(cancellationToken).ConfigureAwait(false) && await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
