@@ -124,6 +124,52 @@ public sealed partial class CommitSequenceTests
         ranges.ShouldBe([new VersionRange(Activation, counterBefore + 1, 3), new VersionRange(Activation, counterBefore + 4, 2)]);
     }
 
+    // c, deterministically: the first create under a new key commits but its seal fails, so its attempt stays unsettled on
+    // the key. The second create under the same key opens over that attempt, so the runner settles it and restarts before
+    // any body runs. The witness: when the second's only body starts, the first's attempt already has its SQL seal row,
+    // which nothing but that settlement wrote. The second then finds the first's assignment, a decided loss, commits under
+    // it and seals, with versions 4 and 5 after the first's 1 to 3.
+    [Fact]
+    public async Task ASecondCreateUnderAKeyWhoseFirstCreateIsUnsettled_SettlesItAndRestarts_ThenCommitsUnderItsAssignment()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        var first = new LedgerFixture(suffix: "d1", interactionKind: "create");
+        var second = new LedgerFixture(suffix: "d2", interactionKind: "create", key: first.Key);
+        long counterBefore = await CounterAsync(db);
+        store.FailNext(Boundary.Seal, Fault.FailBeforeWrite);
+
+        ClaimRun unsettled = await CreateAsync(units, ledger, first, CreateIntentFor(first, new Target(CatalogShard, 1, 1)));
+        unsettled.Commit.ShouldBe(SqlUnitCommit.Committed);
+        unsettled.Assigned.ShouldBeTrue();
+        Guid firstAttempt = (await AttemptsAsync(db)).ShouldHaveSingleItem();
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(0, "the first create's attempt is unsettled");
+        bool? firstSealedAtBodyStart = null;
+
+        ClaimRun restarted = await CreateAsync(
+            units,
+            ledger,
+            second,
+            CreateIntentFor(second, new Target(CatalogShard, 1, 1)),
+            atBodyStart: async () => firstSealedAtBodyStart ??= await db.ScalarAsync<int>(
+                "SELECT COUNT(*) FROM [unit].[Seal] WHERE [AttemptId] = @a;", new Microsoft.Data.SqlClient.SqlParameter("@a", firstAttempt)) == 1);
+
+        firstSealedAtBodyStart.ShouldBe(true, "the runner settled the first create's attempt, then restarted, before the body ran");
+        restarted.Bodies.ShouldBe(1, "the unit that found the unsettled attempt ran no body; only the restart's did");
+        restarted.Failure.ShouldBeNull();
+        restarted.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        restarted.Assigned.ShouldBeFalse("the key's assignment is the first create's");
+        restarted.Assignment.ShouldBe(unsettled.Assignment);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [placement].[Assignment];")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [placement].[CreatePair];")).ShouldBe(2);
+        (await CounterAsync(db)).ShouldBe(counterBefore + 5);
+        (await store.VerifySealAsync(firstAttempt, Ct)).ShouldNotBeNull().Seal.Range.ShouldBe(new VersionRange(Activation, counterBefore + 1, 3));
+        Guid secondAttempt = (await AttemptsAsync(db)).Except([firstAttempt]).ShouldHaveSingleItem();
+        (await store.VerifySealAsync(secondAttempt, Ct)).ShouldNotBeNull().Seal.Range.ShouldBe(new VersionRange(Activation, counterBefore + 4, 2));
+    }
+
     // d: the same create submitted twice, the second after the first committed and sealed: it replays, adding no catalog
     // row, no ledger or unit row and no version.
     [Fact]
@@ -185,7 +231,7 @@ public sealed partial class CommitSequenceTests
     // at that assignment's epoch; then the commit with the ledger's drafts for the claim and the catalog's for its changes,
     // or with no evidence when the claim loses. Failures are captured with what the unit reported.
     private static async Task<ClaimRun> CreateAsync(
-        SqlPlacementUnits units, SqlMutationLedger ledger, LedgerFixture fixture, LedgerIntent intent, Action? beforeCommit = null)
+        SqlPlacementUnits units, SqlMutationLedger ledger, LedgerFixture fixture, LedgerIntent intent, Action? beforeCommit = null, Func<Task>? atBodyStart = null)
     {
         var run = new ClaimRun();
         SqlPlacementCatalog catalog = Catalog(units);
@@ -196,6 +242,11 @@ public sealed partial class CommitSequenceTests
             await units.RunAsync(CatalogLocks(fixture.Key, target, fixture.Sentinel).Union(ClaimLocks(intent)), async (unit, token) =>
             {
                 run.Bodies++;
+                if (atBodyStart is not null)
+                {
+                    await atBodyStart();
+                }
+
                 run.Won = await ledger.TryClaimAsync(intent, unit, allotment, token);
                 if (run.Won == true)
                 {
