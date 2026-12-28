@@ -797,6 +797,47 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(new LedgerFixture().LedgerKey, Ct).WaitAsync(Long, Ct));
     }
 
+    // #118 follow-up (Juniper): the claim derives its locks inside the scope that dooms the unit and maps failures, so a key
+    // provider that cancels itself (its own token, never the caller's) fails the claim with 503 and the unit cannot commit.
+    [Fact]
+    public async Task AClaimWhoseKeyProviderCancelsItself_Is503_AndDoomsTheUnit()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        LedgerIntent intent = new LedgerFixture().Intent();
+        var keys = new SelfCancellingKeys(LedgerFixture.Keys);
+        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, keys, Sealing(db.ConnectionString), StoreFor(db.ConnectionString));
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            keys.Cancel = true;
+            await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(intent, unit, allotment, Ct));
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+    }
+
+    // A key provider whose lock derivation cancels itself once Cancel is set; everything else is the inner provider's.
+    private sealed class SelfCancellingKeys(IPlacementKeyProtector inner) : IPlacementKeyProtector
+    {
+        public bool Cancel { get; set; }
+
+        public string KeyId => inner.KeyId;
+
+        public PlacementLockKey ProtectLock(PlacementLockClass lockClass, PlacementFrame frame) =>
+            Cancel ? throw new OperationCanceledException(new CancellationToken(canceled: true)) : inner.ProtectLock(lockClass, frame);
+
+        public string ProtectRecordKey(PlacementFrame chainFrame) => inner.ProtectRecordKey(chainFrame);
+
+        public string ProtectFingerprint(ReadOnlySpan<byte> canonicalRequest) => inner.ProtectFingerprint(canonicalRequest);
+
+        public string ProtectLedgerLookup(PlacementFrame ledgerFrame) => inner.ProtectLedgerLookup(ledgerFrame);
+
+        public string ProtectIdempotencyKey(ReadOnlySpan<byte> idempotencyKey) => inner.ProtectIdempotencyKey(idempotencyKey);
+    }
+
     // A protector that cancels itself (its own token, never the caller's) whenever it seals.
     private sealed class SelfCancellingSealer(IReplayFactProtector inner) : IReplayFactProtector
     {
