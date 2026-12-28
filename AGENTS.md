@@ -16,6 +16,7 @@ src/
   Ignixa.Federation.Shards/          HTTP access to backend shards
   Ignixa.Federation.Api/             ASP.NET Core host
   Ignixa.Federation.Placement.Sql/   Placement store SQL schema: embedded migrations and verification
+  Ignixa.Federation.Evidence.Blob/   Internal Azure Blob evidence writer; not registrable by any host
 test/
   Ignixa.Federation.Core.UnitTests/
   Ignixa.Federation.Shards.UnitTests/
@@ -23,6 +24,7 @@ test/
   Ignixa.Federation.SampleClient.UnitTests/
   Ignixa.Federation.Placement.Sql.UnitTests/
   Ignixa.Federation.Tests.PlacementSql/   Needs Docker; not in the solution; runs in .github/workflows/placement-sql.yml
+  Ignixa.Federation.Tests.EvidenceBlob/   Needs Docker; not in the solution; runs in .github/workflows/evidence-blob.yml
 deploy/    Dockerfile and compose.yaml
 docs/      Documentation and the design spec
 samples/
@@ -37,6 +39,7 @@ tools/     Dev scripts
 * `Api` is the host. Endpoints, authentication, dependency injection, and response shaping live here.
 * Dependencies point one way: `Api` references `Shards` and `Core`, and `Shards` references `Core`.
 * `Placement.Sql` references `Core` only; it has no ASP.NET dependency.
+* `Evidence.Blob` references `Core` only. No `src/` project references it, so no host can register it; `EvidenceBlobIsolationTests` in `Core.UnitTests` checks the references in the source tree, and `BlobEvidenceWriterAssemblyTests` in `Tests.EvidenceBlob` checks that the built assembly exports no type.
 * The sample client in `samples/` uses only the public HTTP wire contract. It references no `src/` project.
 * Parse external data into domain types at the boundary. Inside the boundary, trust the types and do not re-validate.
 

@@ -46,7 +46,7 @@ public sealed class UnitBindingTests
             EvidenceManifest.ComputeUnitBinding([Draft(EvidenceStream.Ledger, KeyA, "Claimed", 3), drafts[1]]),
             EvidenceManifest.ComputeUnitBinding([Draft(EvidenceStream.Placement, new string('c', 64), "Assigned", 3), drafts[1]]),
             EvidenceManifest.ComputeUnitBinding([Draft(EvidenceStream.Placement, KeyA, "Assigned", 4), drafts[1]]),
-            EvidenceManifest.ComputeUnitBinding([Draft(EvidenceStream.Placement, KeyA, "Reserved", 3), drafts[1]]),
+            EvidenceManifest.ComputeUnitBinding([Draft(EvidenceStream.Placement, KeyA, "Committed", 3), drafts[1]]),
         ];
 
         variants.ShouldNotContain(binding);

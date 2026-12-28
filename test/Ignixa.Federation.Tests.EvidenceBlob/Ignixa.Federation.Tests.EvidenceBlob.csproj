@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The evidence writer contract suite, plus the Blob writer's own race, survival and missing-container tests, run against
+    Azurite (mcr.microsoft.com/azure-storage/azurite, pinned by digest in AzuriteBlobStorage) through Testcontainers, with a
+    fresh container per test and no Azure. Its stub-transport and built-assembly tests need no Azurite, but the assembly
+    fixture starts it for any run of this project.
+    Not in Ignixa.Federation.slnx, like the other container projects: it needs Docker, and runs in
+    .github/workflows/evidence-blob.yml.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <RootNamespace>Ignixa.Federation.Tests.EvidenceBlob</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="Testcontainers.Azurite" />
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Ignixa.Federation.Evidence.Blob\Ignixa.Federation.Evidence.Blob.csproj" />
+  </ItemGroup>
+
+  <!-- The evidence writer contract suite and its fixtures, shared with the Core unit tests, which run it over the fake. -->
+  <ItemGroup>
+    <Compile Include="..\Ignixa.Federation.Core.UnitTests\Evidence\EvidenceWriterContract.cs" Link="Evidence\EvidenceWriterContract.cs" />
+    <Compile Include="..\Ignixa.Federation.Core.UnitTests\Evidence\EvidenceWriterFixtures.cs" Link="Evidence\EvidenceWriterFixtures.cs" />
+  </ItemGroup>
+
+</Project>

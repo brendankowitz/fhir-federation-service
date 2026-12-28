@@ -426,6 +426,36 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   is written until then, freezing v1 before any shard is write-activated or any `IEvidenceWriter` ships is listed as a
   provider obligation, and after the freeze a shape change ships as v2. See
   [Protected claim-facts payload](docs/vnext/write-placement.md#protected-claim-facts-payload).
+- **Census and import placement contract, `Registered`, `Administered` and the evidence sequence rule (#169).** Two
+  evidence transitions join the closed sets: placement `Registered`, a census genesis that enters an identity already on
+  the shard directly as committed with no sentinel (named and decodable; nothing writes it yet), and ledger
+  `Administered`, the census claim's terminal. The census kind and `Administered` go together both ways:
+  `AdministeredClaims.AgreeAtFreeze` refuses, at freeze before any append, a census claim not administered in its own
+  unit and an `Administered` on any other kind (refusal stage `AdministeredAgreement`, `503`); `DispatchState.Restore`
+  refuses `Administered`, so it can never be authorized. `census` and `import` claims stay inadmissible.
+  `EvidenceDraft`, and so the decoder, now refuses placement `Reserved` and `Registered` after sequence 1, placement
+  `Committed`, `Retired`, `Quarantined` and `QuarantineCleared` at sequence 1, and `Administered` anywhere but sequence
+  2; `Assigned` is exempt, because rebalancing moves an assignment on its existing chain. write-placement.md records
+  Addendum 12 (census runs as chunked ledger entries, and the separate census-owner derivation is retired), the tag 2
+  `Register` and tag 3 `ReserveExplicit` bodies with the genesis-coverage and count rules as contract only, and the
+  two-part completion: the outer evidence format becomes a stable candidate,
+  the claim-facts plaintext layout completes once the census and import codecs exist, and both harden together in one
+  final freeze before any production evidence. Until both parts have passed and the final freeze is explicitly recorded,
+  v1 may change only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors
+  and passing compatibility and recovery tests.
+
+- **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
+  `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
+  (`If-None-Match: *`), a conflict (including an immutability-policy or legal-hold 409) adopts only what the evidence
+  writer contract allows and refuses everything else with the stored bytes untouched, nothing is deleted or
+  overwritten, and the container is never created. A stored blob over its document's size cap is refused without its
+  content being read, and every store failure leaves the writer as the payload-free
+  `PlacementUnavailableException`, a truncated body included; only the caller's own cancellation propagates, and a
+  token already cancelled sends nothing. Every call returns its task before doing any work. The container client must
+  read from the primary only. Every type is internal and no host references it, so nothing can register it; a Core
+  unit test and the writer's test project guard that. The production erasure profile (#157) still blocks production
+  evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race, oversized-blob and
+  missing-container tests against Azurite, and its stub-transport tests.
 
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled

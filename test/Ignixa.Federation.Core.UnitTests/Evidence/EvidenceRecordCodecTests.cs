@@ -177,6 +177,60 @@ public sealed class EvidenceRecordCodecTests
         Should.Throw<ArgumentNullException>(() => EvidenceRecord.Decode(Encoding.UTF8.GetBytes(PlacementKat), null!));
 
     [Fact]
+    public void Decode_RefusesAReservedRecordAtSequenceTwo_UnderItsOwnHashAndPath()
+    {
+        // The sequence rule (#169) is the draft's, and every decode rebuilds the draft, so a stored image the rule forbids
+        // never reads: here a well-formed, canonical Reserved record at sequence 2, at its own path and hash.
+        byte[] bytes = PlacementImage(EvidenceTransitions.Reserved, 2);
+
+        ShouldBeMalformed(() => EvidenceRecord.Decode(bytes, PlacementReceiptAt(2, Hash(bytes))), "Reserved at sequence 2");
+    }
+
+    [Theory]
+    [InlineData(EvidenceTransitions.Reserved, 3)]
+    [InlineData(EvidenceTransitions.Registered, 2)]
+    [InlineData(EvidenceTransitions.Committed, 1)]
+    [InlineData(EvidenceTransitions.Retired, 1)]
+    [InlineData(EvidenceTransitions.Quarantined, 1)]
+    [InlineData(EvidenceTransitions.QuarantineCleared, 1)]
+    public void Decode_RefusesAPlacementTransitionAtASequenceTheRuleForbids(string transition, long sequence)
+    {
+        byte[] bytes = PlacementImage(transition, sequence);
+
+        ShouldBeMalformed(() => EvidenceRecord.Decode(bytes, PlacementReceiptAt(sequence, Hash(bytes))), $"{transition} at {sequence}");
+    }
+
+    [Theory]
+    [InlineData(EvidenceTransitions.Assigned, 1)]
+    [InlineData(EvidenceTransitions.Assigned, 2)]
+    [InlineData(EvidenceTransitions.Assigned, 5)]
+    [InlineData(EvidenceTransitions.Reserved, 1)]
+    [InlineData(EvidenceTransitions.Registered, 1)]
+    [InlineData(EvidenceTransitions.Committed, 2)]
+    [InlineData(EvidenceTransitions.Retired, 3)]
+    [InlineData(EvidenceTransitions.Quarantined, 3)]
+    [InlineData(EvidenceTransitions.QuarantineCleared, 4)]
+    public void Decode_ReadsAPlacementTransitionAtASequenceTheRuleAllows(string transition, long sequence)
+    {
+        // The positive control of the refusals above, Assigned after genesis included: it still decodes (#169).
+        byte[] bytes = PlacementImage(transition, sequence);
+
+        EvidenceRecord decoded = EvidenceRecord.Decode(bytes, PlacementReceiptAt(sequence, Hash(bytes)));
+
+        decoded.Transition.ShouldBe(transition);
+        decoded.Sequence.ShouldBe(sequence);
+    }
+
+    // The placement KAT's bytes with another transition at another sequence, with a zero predecessor exactly at genesis.
+    private static byte[] PlacementImage(string transition, long sequence) => Encoding.UTF8.GetBytes(PlacementKat
+        .Replace("\"sequence\":2,", $"\"sequence\":{sequence},", StringComparison.Ordinal)
+        .Replace("\"transition\":\"Committed\"", $"\"transition\":\"{transition}\"", StringComparison.Ordinal)
+        .Replace(string.Concat(Enumerable.Repeat("ab", 32)), sequence == 1 ? new string('0', 64) : string.Concat(Enumerable.Repeat("ab", 32)), StringComparison.Ordinal));
+
+    private static EvidenceReceipt PlacementReceiptAt(long sequence, string hash) =>
+        EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Placement, Convert.FromHexString(PlacementKey), sequence, hash);
+
+    [Fact]
     public void TheLargestLegalRecord_FitsTheCap_AndRoundTrips()
     {
         var facts = new Dictionary<string, string>(StringComparer.Ordinal);

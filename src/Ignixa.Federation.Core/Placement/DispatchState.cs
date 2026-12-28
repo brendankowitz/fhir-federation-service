@@ -431,6 +431,8 @@ public sealed class LateAppliedProof
 /// barriers across transactions and recovery. Invalid transitions are refused, not alternative send paths.
 /// The state table in docs/vnext/write-placement.md (Dispatch state machine) is the contract: the live holder goes
 /// Claimed → Dispatched → Completed; otherwise Dispatched → Unknown → Resolved. Completed and Resolved are terminal.
+/// The census terminal <see cref="EvidenceTransitions.Administered"/> is not a dispatch state: <see cref="Restore"/>
+/// refuses it, so a census claim, which is never dispatchable, can never reach <see cref="Authorize"/>.
 /// </remarks>
 public sealed class DispatchState
 {

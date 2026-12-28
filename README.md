@@ -218,6 +218,7 @@ src/
   Ignixa.Federation.Shards/   Backend transport (verified HTTPS shard backend)
   Ignixa.Federation.Api/      ASP.NET Core host (search and health endpoints)
   Ignixa.Federation.Placement.Sql/   vNext: placement store SQL schema (migrations and verification)
+  Ignixa.Federation.Evidence.Blob/   vNext: internal Azure Blob evidence writer; no host references it
 test/
   Ignixa.Federation.Core.UnitTests/
   Ignixa.Federation.Shards.UnitTests/
@@ -225,6 +226,7 @@ test/
   Ignixa.Federation.SampleClient.UnitTests/
   Ignixa.Federation.Placement.Sql.UnitTests/   vNext
   Ignixa.Federation.Tests.PlacementSql/        vNext; needs Docker, not in the solution
+  Ignixa.Federation.Tests.EvidenceBlob/        vNext; needs Docker (Azurite), not in the solution
 tools/         Developer scripts
 ```
 
