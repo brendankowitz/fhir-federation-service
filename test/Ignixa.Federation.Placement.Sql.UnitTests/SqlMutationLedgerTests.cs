@@ -61,6 +61,20 @@ public sealed class SqlMutationLedgerTests
         _ = new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence);
     }
 
+    // #118 follow-up (Ja9p3): the read's lock timeout is checked against the same bound.
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(6_000_000_001L)]
+    [InlineData(long.MaxValue)]
+    public void ALockTimeoutOutsideTheBound_IsRefused(long ticks)
+    {
+        var sealing = new ReplayFactSealing(new NoProtector(), new NoCounter());
+
+        Should.Throw<ArgumentOutOfRangeException>(
+            () => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence, lockTimeout: TimeSpan.FromTicks(ticks)))
+            .ParamName.ShouldBe("lockTimeout");
+    }
+
     // #151 (Copilot JagkD): an evidence timeout outside the placement timeout bound (above zero, at most ten minutes) is
     // refused at construction, never when a read first uses it, where TimeSpan.MaxValue would escape as
     // ArgumentOutOfRangeException instead of the 503.
