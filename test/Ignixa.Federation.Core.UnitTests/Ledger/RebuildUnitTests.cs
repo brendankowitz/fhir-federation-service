@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Ledger;
@@ -184,6 +185,19 @@ public sealed class RebuildUnitTests
         ShouldBeRefused(unit);
     }
 
+    [Fact]
+    public void RebuildUnit_TwoClaimsSharingAnAdmissionId_AreRefused()
+    {
+        // Each claim alone is valid (its own ledger key, its facts sealed under the shared id), but the ledger holds an
+        // admission once ([ledger].[Intent] UQ_Intent_AdmissionId), so the unit could not be restored.
+        UnitClaim first = UnitClaim.Of("1", "update");
+        var second = new UnitClaim(new LedgerFixture("2", admissionId: first.Fixture.AdmissionId), first.Target);
+        var alone = new SealedUnit(second);
+        Rebuild(alone.Commit(), alone.Protector).Claims.ShouldHaveSingleItem();
+
+        ShouldBeRefused(new SealedUnit(first, second));
+    }
+
     [Theory]
     [InlineData("transaction")]
     [InlineData("batch")]
@@ -237,6 +251,8 @@ public sealed class RebuildUnitTests
     [InlineData("member-duplicated")]
     [InlineData("member-bytes-of-another-member")]
     [InlineData("member-bytes-tampered")]
+    [InlineData("manifest-rehashed:claim-dropped")]
+    [InlineData("manifest-rehashed:catalog-reordered")]
     [InlineData("another-federation")]
     public void RebuildUnit_EvidenceThatDisagrees_IsRefusedWithoutDetail(string refusal)
     {
@@ -376,8 +392,36 @@ public sealed class RebuildUnitTests
             {
                 Members = [.. own.Members.Take(own.Members.Count - 1), new StoredMember(own.Members[^1].Receipt, Flipped(own.Members[^1].Bytes.ToArray()))],
             },
+
+            // A manifest rewritten from the stored members, rehashed, with the seal its committed range then allows: the
+            // update's ClaimFacts and Claimed records left out (the stored members with them), or the target's and the
+            // sentinel's Reserved swapped, which swaps their catalog versions. Every record still names the stored binding,
+            // which the remaining members, in their new order, no longer compute.
+            "manifest-rehashed" => Rehashed(own, parts[1] == "claim-dropped"
+                ? members => members.Where((_, i) => i is not (2 or 3))
+                : members => [.. members.Take(5), members[6], members[5]]),
             "another-federation" => own with { Federation = "federation-other" },
             _ => throw new ArgumentOutOfRangeException(nameof(refusal), refusal, "Unknown refusal."),
+        };
+    }
+
+    private static SealedInputs Rehashed(SealedInputs own, Func<IReadOnlyList<ManifestMember>, IEnumerable<ManifestMember>> members)
+    {
+        EvidenceManifest original = own.DecodedManifest;
+        ManifestMember[] kept = [.. members(original.Members)];
+        var manifest = new EvidenceManifest(
+            original.AttemptId, original.ActivationId, original.UnitBinding, kept, original.AffectedKeys.Keys, original.Dependencies);
+        byte[] bytes = manifest.Encode();
+        var receipt = new ManifestReceipt(manifest.AttemptId, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+        int n = manifest.CatalogMutations.Count;
+        long? first = CommitSeal.Decode(own.Seal, original, own.ManifestReceipt).Range.First;
+        CommitSeal seal = CommitSeal.FromCommitted(manifest, receipt, n, n == 0 ? null : first).ShouldNotBeNull();
+        return own with
+        {
+            Manifest = bytes,
+            ManifestReceipt = receipt,
+            Seal = seal.Encode(),
+            Members = [.. own.Members.Where(member => kept.Any(k => k.Receipt == member.Receipt))],
         };
     }
 

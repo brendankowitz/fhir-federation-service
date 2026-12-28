@@ -136,6 +136,27 @@ public sealed class PlacementCoverageTests
         RebuildUnitTests.ShouldBeRefused(unit);
     }
 
+    [Theory]
+    [InlineData("identity")]
+    [InlineData("sentinel")]
+    public void TwoCreatesReservingOneIdentityOrSentinel_AreRefused(string shared)
+    {
+        // Two creates under their own ledger keys that would reserve one identity, or one sentinel: the catalog holds each
+        // once ([placement].[Identity] and [placement].[CreatePair] keys), so the unit could not be restored. Their two
+        // Reserved records of the shared chain cannot both be geneses of one manifest, so the unit holds one, and the
+        // second create has no genesis of its own to explain its pair.
+        var at = new Target(UnitClaim.Alias, 3, 7);
+        var first = new UnitClaim(new LedgerFixture("1", "create"), at);
+        var second = new UnitClaim(
+            shared == "identity" ? new LedgerFixture("2", "create", resource: "1") : new LedgerFixture("2", "create", sentinel: first.Fixture.Sentinel), at);
+        var unit = new SealedUnit(first, second) { Placements = changes => changes.DistinctBy(change => change.RecordKey) };
+        unit.Commit().DecodedManifest.CatalogMutations.Count.ShouldBe(3);
+        var alone = new SealedUnit(second);
+        RebuildUnitTests.Rebuild(alone.Commit(), alone.Protector).Pairs.ShouldBe([second.Pair()]);
+
+        RebuildUnitTests.ShouldBeRefused(unit);
+    }
+
     [Fact]
     public void ACreateWithNoPlacementGenesisAtAll_IsRefused()
     {

@@ -20,7 +20,10 @@ public static partial class ClaimEvidence
     /// committed range allows (<see cref="CommitSeal.FromCommitted"/>), so it maps every catalog member to a version;</item>
     /// <item>the stored members are exactly the manifest's members, each once, and each decodes against its receipt (its
     /// hash, path and position) under the manifest's activation, carrying the manifest's unit binding
-    /// (<see cref="EvidenceRecord.UnitBindingFact"/>);</item>
+    /// (<see cref="EvidenceRecord.UnitBindingFact"/>); and that binding is the one the members compute, in manifest order
+    /// (<see cref="EvidenceManifest.ComputeUnitBinding"/>), as the writer computed it over the same changes in the same
+    /// order. A manifest rewritten to leave out members or reorder them, rehashed and resealed, so disagrees with the
+    /// binding every record still names;</item>
     /// <item>no member is of the census chain, as no census code writes a unit yet: no member is <c>Registered</c>, and no
     /// ledger member is <c>Administered</c> or of interaction kind <see cref="AdministeredClaims.CensusKind"/>;</item>
     /// <item>every ledger member is the genesis of its chain, <c>Claimed</c> or <c>ClaimFacts</c>;</item>
@@ -29,9 +32,13 @@ public static partial class ClaimEvidence
     /// <item>each <c>ClaimFacts</c> record pairs with exactly one <c>Claimed</c> record, the one whose
     /// <c>claimFactsHash</c> is the SHA-256 of its payload, and no record is left unpaired;</item>
     /// <item>each pair rebuilds as <see cref="Rebuild"/> rebuilds a claim (steps 2 to 8), creates included;</item>
+    /// <item>no two claims share an admission id, which the ledger holds once (<c>[ledger].[Intent]</c>'s
+    /// <c>UQ_Intent_AdmissionId</c>), so such a unit could not be restored. Two claims cannot share a ledger key: their
+    /// records would be two geneses of the same chains, which the manifest refuses;</item>
     /// <item>the placement members are exactly the changes the claims' creates derive (<see cref="CreateEvidence.Reserved"/>,
     /// <see cref="CreateEvidence.Assigned"/>), each once: the target's and the sentinel's <c>Reserved</c> of every pair, and
-    /// an <c>Assigned</c> only for a key that a pair places by. Every pair under one placement key pins one common shard
+    /// an <c>Assigned</c> only for a key that a pair places by. So no two pairs reserve one identity or one sentinel (the
+    /// catalog holds each once), and no key is assigned twice. Every pair under one placement key pins one common shard
     /// and placement epoch, whether or not the unit created that key's assignment; only when it did must that epoch be
     /// 1;</item>
     /// <item>the manifest's affected keys cover the locks each pair is reserved under (<see cref="CreateEvidence.ReserveLocks"/>)
@@ -145,7 +152,7 @@ public static partial class ClaimEvidence
                 claims.Add(Claim(federation, keys, opener, unit, claimed, envelope));
             }
 
-            if (claimedByHash.Count != 0)
+            if (claimedByHash.Count != 0 || claims.DistinctBy(claim => claim.Binding.AdmissionId).Count() != claims.Count)
             {
                 throw new PlacementUnavailableException();
             }
@@ -171,7 +178,11 @@ public static partial class ClaimEvidence
     }
 
     // Each manifest member's record, in manifest order, decoded from its stored bytes against its receipt under the unit's
-    // activation and binding: the stored members are exactly the manifest's, each once.
+    // activation and binding: the stored members are exactly the manifest's, each once, and the binding is the one their
+    // changes compute in that order. The writer (UnitChanges) computes it over its drafts in the order it lists them as
+    // members; each record's draft is that draft, and the binding reads only its stream, record key, sequence and
+    // transition. The seal is unkeyed and derives from the manifest, so without the recomputation a rewritten manifest,
+    // rehashed and resealed, could drop a claim's records or reorder the catalog members (and so their versions).
     private static EvidenceRecord[] Records(EvidenceManifest unit, IReadOnlyList<StoredMember> members)
     {
         var stored = new Dictionary<EvidenceReceipt, ReadOnlyMemory<byte>>();
@@ -180,7 +191,7 @@ public static partial class ClaimEvidence
             throw new PlacementUnavailableException();
         }
 
-        return [.. unit.Members.Select(member =>
+        EvidenceRecord[] records = [.. unit.Members.Select(member =>
         {
             EvidenceRecord record = stored.TryGetValue(member.Receipt, out ReadOnlyMemory<byte> bytes)
                 ? EvidenceRecord.Decode(bytes.Span, member.Receipt)
@@ -189,6 +200,9 @@ public static partial class ClaimEvidence
                 ? record
                 : throw new PlacementUnavailableException();
         })];
+        return EvidenceManifest.ComputeUnitBinding([.. records.Select(record => record.Draft)]) == unit.UnitBinding
+            ? records
+            : throw new PlacementUnavailableException();
     }
 
     // A placement member a create unit writes: the genesis of its chain, Assigned or Reserved, with no fact but the unit
