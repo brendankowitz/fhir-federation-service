@@ -49,12 +49,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         WHERE h.[Stream] = @stream AND h.[RecordKey] = @key;
         """;
 
-    private const string InsertAttempt =
-        """
-        INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
-        OUTPUT INSERTED.[AttemptSeq]
-        VALUES (@attempt, @activation, @binding, @manifest, 0, NULL);
-        """;
+    // The runtime's only way to insert an attempt (placement/0004): the row and, for a catalog count of at least 1, its
+    // range in the same call, which takes C. Its results are OUTPUT parameters, never a result set.
+    private const string InsertAttempt = "[placement].[InsertAttempt]";
 
     private const string InsertReceipt =
         """
@@ -338,9 +335,10 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
-        if (_hasEffectiveChange)
+        if (_hasEffectiveChange && _changes.Count == 0)
         {
-            // A catalog change or identity reservation needs a catalog range in its seal, which A3.3a cannot allocate.
+            // A permanent guard, not the catalog commit refusal: an effective change registered without its evidence
+            // would otherwise take the no-change commit path below and commit unsealed.
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -555,15 +553,16 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
-        // n, derived from the frozen manifest (its Placement-stream members), is what the attempt row's committed range must
-        // cover exactly, or settlement can never seal it. No catalog range is allocated yet (A3.3c-1 keeps the refusal), so
-        // a unit with catalog members cannot commit, and the ledger-only 0/NULL range persisted below must give the seal.
-        if (manifest.CatalogMutations.Count != 0 || CommitSeal.FromCommitted(manifest, manifestReceipt, 0, null) is null)
+        await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
+
+        // The catalog commit refusal (Addendum 9 R2), last before COMMIT: nothing runs between it and COMMIT, and its
+        // failure rolls everything back, the attempt, its allocated range and the counter included. A catalog unit has
+        // appended its evidence by now, which stays in the store as orphans, noncanonical because no attempt row refers to
+        // them. Lifting R2 deletes this check.
+        if (manifest.CatalogMutations.Count != 0 || _hasEffectiveChange)
         {
             throw new PlacementUnavailableException();
         }
-
-        await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
     }
 
     // The same manifest: attempt, activation, binding, ordered members with their predecessors, affected keys and dependencies.
@@ -607,16 +606,37 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         EvidenceManifest manifest, ManifestReceipt manifestReceipt, EvidenceDraft[] bound, HeadStep[] steps, CancellationToken cancellationToken)
     {
         Guid attemptId = manifest.AttemptId;
+
+        // The attempt and, for n >= 1, its range in one call: n is derived from the frozen manifest (its Placement-stream
+        // members), never supplied by a caller, so the range covers exactly the members settlement will seal. C, taken
+        // inside the call for n >= 1, is held until COMMIT or rollback; after it the unit takes only row locks on its own
+        // new rows and on chain heads its own K guards. ExecuteNonQuery reads past any result set a trigger returns; a
+        // NULL sequence is a failure.
+        int catalogCount = manifest.CatalogMutations.Count;
         long attemptSeq;
+        long? catalogFirst;
         await using (SqlCommand attempt = Command(InsertAttempt))
         {
-            attempt.Parameters.Add(new SqlParameter("@attempt", SqlDbType.UniqueIdentifier) { Value = attemptId });
-            attempt.Parameters.Add(new SqlParameter("@activation", SqlDbType.UniqueIdentifier) { Value = ActivationId });
-            attempt.Parameters.Add(Hash("@binding", manifest.UnitBinding));
-            attempt.Parameters.Add(Hash("@manifest", manifestReceipt.ContentHash));
-            attemptSeq = await attempt.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long seq
-                ? seq
-                : throw new PlacementUnavailableException();
+            attempt.CommandType = CommandType.StoredProcedure;
+            attempt.Parameters.Add(new SqlParameter("@attemptId", SqlDbType.UniqueIdentifier) { Value = attemptId });
+            attempt.Parameters.Add(new SqlParameter("@activationId", SqlDbType.UniqueIdentifier) { Value = ActivationId });
+            attempt.Parameters.Add(Hash("@unitBinding", manifest.UnitBinding));
+            attempt.Parameters.Add(Hash("@manifestContentHash", manifestReceipt.ContentHash));
+            attempt.Parameters.Add(new SqlParameter("@catalogCount", SqlDbType.Int) { Value = catalogCount });
+            SqlParameter seq = attempt.Parameters.Add(new SqlParameter("@attemptSeq", SqlDbType.BigInt) { Direction = ParameterDirection.Output });
+            SqlParameter first = attempt.Parameters.Add(new SqlParameter("@catalogFirst", SqlDbType.BigInt) { Direction = ParameterDirection.Output });
+            await attempt.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            attemptSeq = seq.Value is long inserted ? inserted : throw new PlacementUnavailableException();
+            catalogFirst = first.Value as long?;
+        }
+
+        AllocatedCatalogFirst = catalogFirst;
+
+        // The persisted range must give the seal settlement expects: exactly n versions for the manifest's n catalog
+        // members (none for a ledger-only unit), and the manifest's own receipt (checked first, before the range).
+        if (CommitSeal.FromCommitted(manifest, manifestReceipt, catalogCount, catalogFirst) is null)
+        {
+            throw new PlacementUnavailableException();
         }
 
         for (int i = 0; i < manifest.Members.Count; i++)
