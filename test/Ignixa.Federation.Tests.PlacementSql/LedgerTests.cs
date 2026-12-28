@@ -1472,6 +1472,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "SELECT COUNT(*) FROM [unit].[Publication];",
             "INSERT INTO [unit].[Publication] ([ActivationId], [Watermark]) VALUES (NEWID(), 0);",
             "DELETE FROM [unit].[Publication];",
+            "DECLARE @v bigint; EXEC [unit].[BootstrapActivation] @transitionId = NULL, @activationId = NULL, @databaseName = NULL, @keyId = NULL, @gateVersion = @v OUTPUT;",
+            "DECLARE @v bigint; EXEC [unit].[CloseActivation] @transitionId = NULL, @activationId = NULL, @recoveryId = NULL, @expectedGateVersion = NULL, @databaseName = NULL, @gateVersion = @v OUTPUT;",
             "UPDATE [unit].[Attempt] SET [CatalogCount] = 0;",
             "DELETE FROM [unit].[Attempt];",
             "UPDATE [unit].[Receipt] SET [ContentHash] = [ContentHash];",
