@@ -115,6 +115,10 @@ public sealed class LedgerIntentTests
     [InlineData("transaction", DispatchInteraction.Transaction)]
     [InlineData("patch", DispatchInteraction.Update)]
     [InlineData("Update", DispatchInteraction.Update)]
+    [InlineData("census", DispatchInteraction.Create)]
+    [InlineData("census", DispatchInteraction.Transaction)]
+    [InlineData("import", DispatchInteraction.Create)]
+    [InlineData("import", DispatchInteraction.Transaction)]
     public void Create_RefusesAKindNoClaimAdmits(string kind, DispatchInteraction interaction)
     {
         var fixture = new LedgerFixture(interactionKind: kind);
@@ -159,6 +163,7 @@ public sealed class LedgerIntentTests
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, Guid.NewGuid(), fixture.Facts(), fixture.ClaimFactsFor(), keys, 1, LedgerFixture.Keys));
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), [new string('f', 64)], 1, LedgerFixture.Keys));
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Dispatched, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), keys, 1, LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Administered, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), keys, 2, LedgerFixture.Keys));
     }
 
     // The stored kind is the binding's frozen top-level interaction, so a restored update stays eligible for the
@@ -186,6 +191,8 @@ public sealed class LedgerIntentTests
     [InlineData("DELETE")]
     [InlineData("CREATE")]
     [InlineData(" update")]
+    [InlineData("census")]
+    [InlineData("import")]
     public void Restore_RefusesAStoredKindNoClaimAdmits(string kind)
     {
         var fixture = new LedgerFixture(interactionKind: kind);

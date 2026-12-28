@@ -40,6 +40,7 @@ public sealed class EvidenceTransitionsTests
     public void CensusTransitionNames_ArePinned_BecauseTheyAreWrittenToTheCanonicalBody()
     {
         EvidenceTransitions.Registered.ShouldBe("Registered");
+        EvidenceTransitions.Administered.ShouldBe("Administered");
     }
 
     [Fact]
@@ -47,6 +48,24 @@ public sealed class EvidenceTransitionsTests
     {
         EvidenceTransitions.IsKnown(EvidenceStream.Placement, EvidenceTransitions.Registered).ShouldBeTrue();
         EvidenceTransitions.IsKnown(EvidenceStream.Ledger, EvidenceTransitions.Registered).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Administered_BelongsToTheLedgerStreamOnly()
+    {
+        EvidenceTransitions.IsKnown(EvidenceStream.Ledger, EvidenceTransitions.Administered).ShouldBeTrue();
+        EvidenceTransitions.IsKnown(EvidenceStream.Placement, EvidenceTransitions.Administered).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData("administered")]
+    [InlineData("ADMINISTERED")]
+    [InlineData("Administer")]
+    [InlineData("Administrated")]
+    [InlineData(null)]
+    public void LedgerStream_RefusesAnyOtherSpelling(string? transition)
+    {
+        EvidenceTransitions.IsKnown(EvidenceStream.Ledger, transition).ShouldBeFalse();
     }
 
     [Fact]
@@ -58,8 +77,8 @@ public sealed class EvidenceTransitionsTests
             EvidenceTransitions.Assigned, EvidenceTransitions.Reserved, EvidenceTransitions.Registered,
             EvidenceTransitions.Committed, EvidenceTransitions.Retired, EvidenceTransitions.Quarantined,
             EvidenceTransitions.QuarantineCleared, EvidenceTransitions.Claimed, EvidenceTransitions.ClaimFacts,
-            EvidenceTransitions.Dispatched, EvidenceTransitions.Completed, EvidenceTransitions.Unknown,
-            EvidenceTransitions.Resolved,
+            EvidenceTransitions.Administered, EvidenceTransitions.Dispatched, EvidenceTransitions.Completed,
+            EvidenceTransitions.Unknown, EvidenceTransitions.Resolved,
         ];
 
         all.Where(t => EvidenceTransitions.IsKnown(EvidenceStream.Placement, t)).ShouldBe(
@@ -68,7 +87,7 @@ public sealed class EvidenceTransitionsTests
         ]);
         all.Where(t => EvidenceTransitions.IsKnown(EvidenceStream.Ledger, t)).ShouldBe(
         [
-            "Claimed", "ClaimFacts", "Dispatched", "Completed", "Unknown", "Resolved",
+            "Claimed", "ClaimFacts", "Administered", "Dispatched", "Completed", "Unknown", "Resolved",
         ]);
     }
 }

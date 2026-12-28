@@ -60,6 +60,14 @@ public static class EvidenceTransitions
     /// <summary>Ledger: the single send was durably authorised (sequence 2).</summary>
     public const string Dispatched = "Dispatched";
 
+    /// <summary>
+    /// Ledger: the terminal of a census claim (#169, Addendum 12). A census claim is administered, never dispatched:
+    /// exactly sequence 2 (<see cref="EvidenceDraft"/> refuses any other), directly after its <see cref="Claimed"/>
+    /// in the same unit, and nothing follows it. Freeze binds it to the census interaction kind in both directions
+    /// (<see cref="Ledger.AdministeredClaims.AgreeAtFreeze"/>), and it is not a dispatch state.
+    /// </summary>
+    public const string Administered = "Administered";
+
     /// <summary>Ledger: the outcome was recorded (sequence 3).</summary>
     public const string Completed = "Completed";
 
@@ -80,7 +88,7 @@ public static class EvidenceTransitions
     public static bool IsKnown(EvidenceStream stream, string? transition) => stream switch
     {
         EvidenceStream.Placement => transition is Assigned or Reserved or Registered or Committed or Retired or Quarantined or QuarantineCleared,
-        EvidenceStream.Ledger => transition is ClaimFacts or Claimed or Dispatched or Completed or Unknown or Resolved,
+        EvidenceStream.Ledger => transition is ClaimFacts or Claimed or Administered or Dispatched or Completed or Unknown or Resolved,
         _ => false,
     };
 }

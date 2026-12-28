@@ -83,6 +83,8 @@ public sealed class EvidenceRecordTests
         {
             Make(EvidenceStream.Ledger, transition: t).Transition.ShouldBe(t);
         }
+
+        Make(EvidenceStream.Ledger, transition: "Administered", sequence: 2).Transition.ShouldBe("Administered");
     }
 
     [Theory]
@@ -121,6 +123,17 @@ public sealed class EvidenceRecordTests
         foreach (long sequence in new[] { 1L, 2L, 9L })
         {
             Make(EvidenceStream.Placement, transition: EvidenceTransitions.Assigned, sequence: sequence).Sequence.ShouldBe(sequence);
+        }
+    }
+
+    [Fact]
+    public void SequenceRule_Administered_IsOnlyAtSequenceTwo_DirectlyAfterItsClaimed()
+    {
+        Make(EvidenceStream.Ledger, transition: EvidenceTransitions.Administered, sequence: 2).Sequence.ShouldBe(2);
+        foreach (long sequence in new[] { 1L, 3L, long.MaxValue })
+        {
+            Should.Throw<ArgumentOutOfRangeException>(() => Make(EvidenceStream.Ledger, transition: EvidenceTransitions.Administered, sequence: sequence))
+                .ParamName.ShouldBe("Sequence");
         }
     }
 

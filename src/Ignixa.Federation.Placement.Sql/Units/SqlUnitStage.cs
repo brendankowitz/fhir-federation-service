@@ -23,6 +23,13 @@ internal enum SqlUnitStage
     /// <summary>A <c>Claimed</c> record did not name the payload hash of the <c>ClaimFacts</c> record before it.</summary>
     ClaimFactsAgreement,
 
+    /// <summary>
+    /// The census interaction kind and its <c>Administered</c> terminal did not agree in both directions: a census
+    /// <c>Claimed</c> without exactly one <c>Administered</c> after it in the unit, or an <c>Administered</c> without an
+    /// in-unit census <c>Claimed</c> before it (#169, Addendum 12).
+    /// </summary>
+    AdministeredAgreement,
+
     /// <summary>A chain head did not read as its position's canonical receipt, or a record did not follow its head.</summary>
     ChainHeadRead,
 

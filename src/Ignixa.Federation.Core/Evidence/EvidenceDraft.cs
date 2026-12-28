@@ -27,7 +27,8 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </param>
 /// <param name="Sequence">
 /// The positive position of the record in its chain, legal for its transition: a placement Reserved or Registered at 1
-/// only, a placement Committed, Retired, Quarantined or QuarantineCleared never at 1 (see <see cref="Sequence"/>).
+/// only, a placement Committed, Retired, Quarantined or QuarantineCleared never at 1, a ledger Administered at 2 only
+/// (see <see cref="Sequence"/>).
 /// </param>
 /// <param name="Utc">The time of the decision; its offset is zero.</param>
 /// <param name="Facts">
@@ -87,8 +88,10 @@ public sealed record EvidenceDraft(
     /// placement genesis (<see cref="EvidenceTransitions.Reserved"/>, <see cref="EvidenceTransitions.Registered"/>) is
     /// sequence 1 only; <see cref="EvidenceTransitions.Committed"/>, <see cref="EvidenceTransitions.Retired"/>,
     /// <see cref="EvidenceTransitions.Quarantined"/> and <see cref="EvidenceTransitions.QuarantineCleared"/> are never
-    /// sequence 1; <see cref="EvidenceTransitions.Assigned"/> is exempt, since an assignment may move to a new epoch.
-    /// The rule does not prove the predecessor's transition: the unit binds a record to its actual predecessor.
+    /// sequence 1; <see cref="EvidenceTransitions.Assigned"/> is exempt, since an assignment may move to a new epoch; a
+    /// ledger <see cref="EvidenceTransitions.Administered"/> is sequence 2 only, directly after its
+    /// <see cref="EvidenceTransitions.Claimed"/>. The rule does not prove the predecessor's transition: the unit binds
+    /// a record to its actual predecessor, and freeze checks the census binding.
     /// </remarks>
     public long Sequence { get; } = PositionRefusal(Stream, Transition, Sequence) is { } refusal
         ? throw new ArgumentOutOfRangeException(nameof(Sequence), Sequence, refusal)
@@ -191,6 +194,8 @@ public sealed record EvidenceDraft(
         (EvidenceStream.Placement, EvidenceTransitions.Committed or EvidenceTransitions.Retired
             or EvidenceTransitions.Quarantined or EvidenceTransitions.QuarantineCleared) when sequence == 1 =>
             "This placement transition is never a chain's genesis.",
+        (EvidenceStream.Ledger, EvidenceTransitions.Administered) when sequence != 2 =>
+            "Administered is sequence 2 only, directly after its Claimed.",
         _ => null,
     };
 
