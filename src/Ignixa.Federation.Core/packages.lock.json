@@ -4,15 +4,15 @@
     "net11.0": {
       "Ignixa.Search": {
         "type": "Direct",
-        "requested": "[0.6.82, )",
-        "resolved": "0.6.82",
-        "contentHash": "lHNIJzqY5K9NaY6iQ0sTYelxYxVseRWeRGBKOO+5eS2u7XkZgQEwgfyyd+mMtbClxWw11/Z0kqwViBhWq7jEbw==",
+        "requested": "[0.6.110, )",
+        "resolved": "0.6.110",
+        "contentHash": "W0yu/ov5FMQktcLmsp+fJe0Jf1+1Ps+hgucZ6e0GVAzra0/F8r7ncU9UujfEGAbbZYMItoRPXDrtMXUEmL3gUQ==",
         "dependencies": {
           "Ensure.That": "10.1.0",
           "Fhir.Metrics": "1.3.1",
-          "Ignixa.FhirPath": "0.6.82",
-          "Ignixa.Serialization": "0.6.82",
-          "Ignixa.Specification": "0.6.82",
+          "Ignixa.FhirPath": "0.6.110",
+          "Ignixa.Serialization": "0.6.110",
+          "Ignixa.Specification": "0.6.110",
           "Microsoft.AspNetCore.Http.Abstractions": "2.3.9",
           "Microsoft.IO.RecyclableMemoryStream": "3.0.1",
           "NuGet.Versioning": "6.14.0",
@@ -31,37 +31,37 @@
       },
       "Ignixa.Abstractions": {
         "type": "Transitive",
-        "resolved": "0.6.82",
-        "contentHash": "xReV7bhDR856b2uE5yfXhYt/HOM2YCofeL/C4qD0qYcDEzhXUGN7DVG5fCETvlX3L4QjOucSkKPgtaz+wyLodA=="
+        "resolved": "0.6.110",
+        "contentHash": "y46ndgHsI2ZjMq3NVmbEQrL0n6KpP0hm/NBbGXz20OXFW0fckZWcj+QEQJ4B0entT7W5WngmT9fnr4Ej8nlzBQ=="
       },
       "Ignixa.FhirPath": {
         "type": "Transitive",
-        "resolved": "0.6.82",
-        "contentHash": "KM2W7gbY5enSa+PEJq3QSAwz72YD3VPWkx6z2U7l0s0t2KZ5+1JNHDZIqNzjZz2buevn5oIEyDnFIZ8Ckmi5iQ==",
+        "resolved": "0.6.110",
+        "contentHash": "1JVCHX9E4BeRLzOzTIdOTQ28iGreDTGRSW+gkyjab/T0+QETNLSU/uHyU1Rd9T5Kn5qUMkf1KkFZwmokVbtDhQ==",
         "dependencies": {
           "Fhir.Metrics": "1.3.1",
-          "Ignixa.Abstractions": "0.6.82",
+          "Ignixa.Abstractions": "0.6.110",
           "Superpower": "3.1.0"
         }
       },
       "Ignixa.Serialization": {
         "type": "Transitive",
-        "resolved": "0.6.82",
-        "contentHash": "otVALFwp2HeiDYhrdolwuoQ1Fe9KzuD8lp4w9z0w6WP9wGl24S3G4NMxcXegqcOalTSijuJ//DeyACoV/WWcpQ==",
+        "resolved": "0.6.110",
+        "contentHash": "tHEnnYQgzKZ8ce6N19del4RbhOQxbTsWZ5mihaeM82NGpw5a6csmDDASCuWXaGplTX+paQI/J9M5z3nTkN9Huw==",
         "dependencies": {
           "Ensure.That": "10.1.0",
-          "Ignixa.Abstractions": "0.6.82",
+          "Ignixa.Abstractions": "0.6.110",
           "Microsoft.IO.RecyclableMemoryStream": "3.0.1"
         }
       },
       "Ignixa.Specification": {
         "type": "Transitive",
-        "resolved": "0.6.82",
-        "contentHash": "rcrMJoPf1eajif/dA6vwZ16FKXE8rKHBkL6VKFNP7MiHLR5EDjnoV2zbj2L9pqqw6LoEqwIvolJaIU0GQkz6jw==",
+        "resolved": "0.6.110",
+        "contentHash": "P3epnM8V3AXXn8mnUYLyf12//N6vF3U4VupNqdgK2/sgiCi1mLSmb+I5R+2273Hdr7/J4uIDIKIRB8DMOC9qIg==",
         "dependencies": {
           "Ensure.That": "10.1.0",
-          "Ignixa.Abstractions": "0.6.82",
-          "Ignixa.Serialization": "0.6.82",
+          "Ignixa.Abstractions": "0.6.110",
+          "Ignixa.Serialization": "0.6.110",
           "Microsoft.IO.RecyclableMemoryStream": "3.0.1"
         }
       },
