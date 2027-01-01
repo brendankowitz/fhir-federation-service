@@ -8,7 +8,7 @@
   <ItemGroup>
     <PackageVersion Include="Azure.Identity" Version="1.21.0" />
     <PackageVersion Include="Azure.Storage.Blobs" Version="12.30.2" />
-    <PackageVersion Include="Ignixa.Search" Version="0.6.82" />
+    <PackageVersion Include="Ignixa.Search" Version="0.6.110" />
     <PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="11.0.0" />
     <PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="11.0.0" />
     <!-- Transitive pin (via Microsoft.IdentityModel.Tokens): GHSA-jhxf-6qff-p2jg / CVE-2026-128145, patched in 10.0.16. -->
@@ -26,7 +26,7 @@
     <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.22.0" />
     <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.22.0" />
     <PackageVersion Include="Shouldly" Version="4.3.0" />
-    <PackageVersion Include="StackExchange.Redis" Version="3.4.35" />
+    <PackageVersion Include="StackExchange.Redis" Version="3.6.0" />
     <PackageVersion Include="xunit.v3" Version="4.0.4" />
     <PackageVersion Include="Testcontainers" Version="4.17.0" />
     <!-- Test-only: Azurite for the Blob evidence writer's container tests. Keep it on Testcontainers' version. -->
